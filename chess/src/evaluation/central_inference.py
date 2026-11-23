@@ -193,12 +193,14 @@ class CentralInferenceSession:
             )
             or 256
         )
-        central_cfg["flush_ms"] = float(
-            self._option(
-                "central_inference_flush_ms",
-                central_cfg.get("flush_ms", 2.0),
-            )
-            or 2.0
+        flush_default = central_cfg.get("flush_ms", 2.0)
+        try:
+            flush_default = float(flush_default)
+        except (TypeError, ValueError):
+            flush_default = 2.0
+        central_cfg["flush_ms"] = max(
+            0.0,
+            self._float_option("central_inference_flush_ms", flush_default),
         )
         central_cfg["cache_enabled"] = bool(
             self._option("central_inference_cache_enabled", False)

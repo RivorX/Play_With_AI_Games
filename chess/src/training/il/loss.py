@@ -38,30 +38,49 @@ def sparse_policy_cross_entropy(
 ):
     """Sparse empirical policy CE in the full policy index space."""
     num_classes = int(policy_logits.size(1))
-    target_dist = torch.zeros_like(policy_logits.float())
     target_policy_indices = target_policy_indices.to(device=policy_logits.device, dtype=torch.long)
-    target_policy_values = target_policy_values.to(device=policy_logits.device, dtype=target_dist.dtype)
+    logits_fp32 = policy_logits.float()
+    # Center by a detached row maximum before the partition reduction.  The
+    # detached offset preserves the exact softmax gradient while keeping the
+    # sparse CE backward well-conditioned for very large v10 policy logits.
+    # Keeping the log-partition and target term explicit also avoids the
+    # compiled log_softmax+gather backward path that can lose the CE
+    # zero-sum gradient invariant under Inductor.
+    row_max = logits_fp32.detach().amax(dim=1, keepdim=True)
+    centered_logits = logits_fp32 - row_max
+    log_partition = torch.logsumexp(centered_logits, dim=1)
+    target_policy_values = target_policy_values.to(device=policy_logits.device, dtype=logits_fp32.dtype)
     valid = (target_policy_indices >= 0) & (target_policy_indices < num_classes) & (target_policy_values > 0)
     safe_indices = target_policy_indices.clamp(0, num_classes - 1)
-    target_dist.scatter_add_(1, safe_indices, target_policy_values * valid.to(target_dist.dtype))
-    mass = target_dist.sum(dim=1, keepdim=True)
-    has_mass = mass > 0.0
-    fallback = F.one_hot(target_policy_indices[:, 0].clamp(0, num_classes - 1), num_classes=num_classes)
-    fallback = fallback.to(dtype=target_dist.dtype, device=target_dist.device)
-    target_dist = torch.where(has_mass, target_dist, fallback)
-    mass = target_dist.sum(dim=1, keepdim=True)
-    target_dist = target_dist / mass.clamp_min(1.0e-8)
+    target_mass = (target_policy_values * valid.to(logits_fp32.dtype)).sum(dim=1)
+    has_mass = target_mass > 0.0
+    contributing_values = torch.where(
+        valid & has_mass.unsqueeze(1),
+        target_policy_values,
+        torch.zeros_like(target_policy_values),
+    )
+    safe_target_mass = torch.where(
+        has_mass,
+        target_mass,
+        torch.ones_like(target_mass),
+    ).clamp_min(1.0e-8)
+    target_logits = centered_logits.gather(1, safe_indices)
+    partition_mass = torch.where(has_mass, target_mass, torch.zeros_like(target_mass))
+    log_partition_weight = partition_mass / safe_target_mass
+    sparse_loss = log_partition * log_partition_weight - (
+        target_logits * contributing_values
+    ).sum(dim=1) / safe_target_mass
+    fallback_indices = target_policy_indices[:, 0].clamp(0, num_classes - 1)
+    fallback_loss = log_partition - centered_logits.gather(
+        1, fallback_indices.unsqueeze(1)
+    ).squeeze(1)
+    sparse_loss = torch.where(has_mass, sparse_loss, fallback_loss)
     smoothing = max(0.0, min(0.5, float(label_smoothing or 0.0)))
-    log_probs = F.log_softmax(policy_logits.float(), dim=1)
-    sparse_losses = -(target_dist.to(log_probs.dtype) * log_probs).sum(dim=1)
     if smoothing > 0.0:
-        # Dense sparse-target smoothing is equivalent to mixing with uniform CE.
-        # Keep it algebraic so v9.4 calibration does not add another full
-        # target_dist write over large IL batches.
-        uniform_losses = -log_probs.mean(dim=1)
-        losses = sparse_losses.mul(1.0 - smoothing).add(uniform_losses, alpha=smoothing)
+        uniform_losses = log_partition - centered_logits.mean(dim=1)
+        losses = sparse_loss.mul(1.0 - smoothing).add(uniform_losses, alpha=smoothing)
     else:
-        losses = sparse_losses
+        losses = sparse_loss
     return _weighted_mean(losses, sample_weight)
 
 
@@ -90,7 +109,7 @@ class WDLLoss(nn.Module):
             debug: If True, print one-time diagnostics about target distribution
         """
         super().__init__()
-        self.label_smoothing = label_smoothing
+        self.label_smoothing = max(0.0, min(1.0, float(label_smoothing or 0.0)))
         self.debug = bool(debug)
     
     def targets_to_classes(self, target_values):
@@ -206,7 +225,14 @@ class CombinedLoss(nn.Module):
             float(config['imitation_learning'].get('moves_left_loss_weight', 0.05)),
         )
     
-    def forward(self, predictions, targets, *, include_scalar_metrics=True):
+    def forward(
+        self,
+        predictions,
+        targets,
+        *,
+        include_scalar_metrics=True,
+        include_detached_scalar_metrics=False,
+    ):
         """
         Compute combined loss
         
@@ -244,11 +270,16 @@ class CombinedLoss(nn.Module):
             )
         
         target_wdl = targets.get('value_wdl')
+        scalar_target_wdl = None
         if target_wdl is not None:
             target_wdl = target_wdl.to(device=predictions['value'].device, dtype=torch.float32)
             target_wdl = target_wdl / target_wdl.sum(dim=1, keepdim=True).clamp_min(1.0e-8)
+            # Label smoothing regularizes the WDL classification target. The
+            # scalar auxiliary target must remain the empirical E[W-L], not a
+            # shrunk expectation induced by that regularizer.
+            scalar_target_wdl = target_wdl
             if self.value_loss_fn.label_smoothing > 0:
-                smoothing = max(0.0, min(1.0, float(self.value_loss_fn.label_smoothing)))
+                smoothing = self.value_loss_fn.label_smoothing
                 target_wdl = target_wdl * (1.0 - smoothing) + smoothing / 3.0
             value_log_probs = F.log_softmax(predictions['value'].float(), dim=1)
             value_losses = -(target_wdl.to(value_log_probs.dtype) * value_log_probs).sum(dim=1)
@@ -274,10 +305,10 @@ class CombinedLoss(nn.Module):
                     targets['values']
                 )
         if self.value_scalar_aux_loss_weight > 0.0:
-            wdl_probs = torch.softmax(predictions['value'], dim=1)
+            wdl_probs = F.softmax(predictions['value'].float(), dim=1)
             value_scalar = self.value_loss_fn.wdl_to_scalar(wdl_probs)
-            if target_wdl is not None:
-                target_values = target_wdl[:, 0] - target_wdl[:, 2]
+            if scalar_target_wdl is not None:
+                target_values = scalar_target_wdl[:, 0] - scalar_target_wdl[:, 2]
             else:
                 target_values = targets['values']
                 if target_values.dim() > 1:
@@ -320,6 +351,16 @@ class CombinedLoss(nn.Module):
                 'value': value_loss.item(),
                 'moves_left': moves_left_loss.item(),
             })
+        if include_detached_scalar_metrics:
+            # Callers that log from a hot loop can defer synchronization and
+            # transfer these scalars together. Keep them detached so this
+            # telemetry never extends the autograd graph's lifetime.
+            loss_dict['_scalar_metrics'] = {
+                'policy': policy_loss.detach(),
+                'value': value_loss.detach(),
+                'moves_left': moves_left_loss.detach(),
+                'total': total_loss.detach(),
+            }
         if self.capture_task_objectives:
             # Training diagnostics consume these tensors before backward.  They
             # are deliberately absent from validation to avoid retaining graphs.

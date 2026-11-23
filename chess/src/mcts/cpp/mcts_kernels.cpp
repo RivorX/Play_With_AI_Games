@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr std::int32_t kApiVersion = 17;
+constexpr std::int32_t kApiVersion = 25;
 
 inline bool valid_size(std::int32_t size) noexcept {
     return size > 0;
@@ -102,6 +102,471 @@ inline std::uint16_t float_to_half(const float value) noexcept {
     }
     return static_cast<std::uint16_t>(
         sign | (static_cast<std::uint32_t>(exponent) << 10) | half_mantissa
+    );
+}
+
+constexpr std::uint64_t kFileA = UINT64_C(0x0101010101010101);
+constexpr std::uint64_t kFileB = UINT64_C(0x0202020202020202);
+constexpr std::uint64_t kFileG = UINT64_C(0x4040404040404040);
+constexpr std::uint64_t kFileH = UINT64_C(0x8080808080808080);
+
+inline std::uint64_t shift_squares(
+    const std::uint64_t squares,
+    const int rank_delta,
+    const int file_delta
+) noexcept {
+    std::uint64_t valid_sources = squares;
+    if (file_delta < 0) {
+        valid_sources &= file_delta == -1 ? ~kFileA : ~(kFileA | kFileB);
+    } else if (file_delta > 0) {
+        valid_sources &= file_delta == 1 ? ~kFileH : ~(kFileG | kFileH);
+    }
+    const int offset = rank_delta * 8 + file_delta;
+    return offset > 0
+        ? valid_sources << offset
+        : valid_sources >> -offset;
+}
+
+inline std::uint64_t leaper_attacks(
+    const std::uint64_t pieces,
+    const std::pair<int, int>* deltas,
+    const std::size_t delta_count
+) noexcept {
+    std::uint64_t attacks = 0;
+    for (std::size_t index = 0; index < delta_count; ++index) {
+        attacks |= shift_squares(
+            pieces,
+            deltas[index].first,
+            deltas[index].second
+        );
+    }
+    return attacks;
+}
+
+inline std::uint64_t slider_attacks(
+    const std::uint64_t sliders,
+    const std::uint64_t occupancy,
+    const std::pair<int, int>* directions,
+    const std::size_t direction_count
+) noexcept {
+    std::uint64_t attacks = 0;
+    for (std::size_t direction = 0; direction < direction_count; ++direction) {
+        std::uint64_t ray = sliders;
+        for (int distance = 0; distance < 7; ++distance) {
+            ray = shift_squares(
+                ray,
+                directions[direction].first,
+                directions[direction].second
+            );
+            attacks |= ray;
+            ray &= ~occupancy;
+        }
+    }
+    return attacks;
+}
+
+inline std::uint64_t piece_attacks(
+    const std::uint64_t* piece_bitboards,
+    const std::size_t side_offset,
+    const std::uint64_t occupancy,
+    const bool own_side,
+    std::uint64_t& slider_attacks_out
+) noexcept {
+    constexpr std::array<std::pair<int, int>, 8> knight_deltas{{
+        {2, 1}, {2, -1}, {1, 2}, {1, -2},
+        {-1, 2}, {-1, -2}, {-2, 1}, {-2, -1},
+    }};
+    constexpr std::array<std::pair<int, int>, 8> king_deltas{{
+        {1, 0}, {1, 1}, {0, 1}, {-1, 1},
+        {-1, 0}, {-1, -1}, {0, -1}, {1, -1},
+    }};
+    constexpr std::array<std::pair<int, int>, 4> bishop_directions{{
+        {1, 1}, {-1, 1}, {-1, -1}, {1, -1},
+    }};
+    constexpr std::array<std::pair<int, int>, 4> rook_directions{{
+        {1, 0}, {0, 1}, {-1, 0}, {0, -1},
+    }};
+
+    const std::uint64_t pawns = piece_bitboards[side_offset];
+    const int pawn_rank_delta = own_side ? 1 : -1;
+    std::uint64_t attacks = leaper_attacks(
+        pawns,
+        std::array<std::pair<int, int>, 2>{{
+            {pawn_rank_delta, -1}, {pawn_rank_delta, 1},
+        }}.data(),
+        2U
+    );
+    attacks |= leaper_attacks(
+        piece_bitboards[side_offset + 1U],
+        knight_deltas.data(),
+        knight_deltas.size()
+    );
+    attacks |= leaper_attacks(
+        piece_bitboards[side_offset + 5U],
+        king_deltas.data(),
+        king_deltas.size()
+    );
+
+    const auto bishop_attacks = slider_attacks(
+        piece_bitboards[side_offset + 2U] | piece_bitboards[side_offset + 4U],
+        occupancy,
+        bishop_directions.data(),
+        bishop_directions.size()
+    );
+    const auto rook_attacks = slider_attacks(
+        piece_bitboards[side_offset + 3U] | piece_bitboards[side_offset + 4U],
+        occupancy,
+        rook_directions.data(),
+        rook_directions.size()
+    );
+    slider_attacks_out = bishop_attacks | rook_attacks;
+    return attacks | slider_attacks_out;
+}
+
+template <typename Output, typename Convert>
+inline void write_v10_history_pair_planes(
+    const std::uint64_t* piece_bitboards,
+    const float repetition_value,
+    Output* output,
+    Convert convert
+) noexcept {
+    constexpr std::size_t kSquares = 64U;
+    constexpr std::size_t kPlanesPerFrame = 13U;
+    Output* const white = output;
+    Output* const black = output + kPlanesPerFrame * kSquares;
+    for (std::size_t square = 0; square < kSquares; ++square) {
+        const auto rotated_square = square ^ 63U;
+        for (std::size_t piece = 0; piece < 6U; ++piece) {
+            white[piece * kSquares + square] = convert(
+                (piece_bitboards[piece] >> square) & UINT64_C(1) ? 1.0F : 0.0F
+            );
+            white[(piece + 6U) * kSquares + square] = convert(
+                (piece_bitboards[piece + 6U] >> square) & UINT64_C(1) ? 1.0F : 0.0F
+            );
+            black[piece * kSquares + square] = convert(
+                (piece_bitboards[piece + 6U] >> rotated_square) & UINT64_C(1) ? 1.0F : 0.0F
+            );
+            black[(piece + 6U) * kSquares + square] = convert(
+                (piece_bitboards[piece] >> rotated_square) & UINT64_C(1) ? 1.0F : 0.0F
+            );
+        }
+        white[12U * kSquares + square] = convert(repetition_value);
+        black[12U * kSquares + square] = convert(repetition_value);
+    }
+}
+
+template <typename Output, typename Convert>
+inline void write_v10_history_frame_planes(
+    const std::uint64_t* piece_bitboards,
+    const bool black_pov,
+    const float repetition_value,
+    Output* output,
+    Convert convert
+) noexcept {
+    constexpr std::size_t kSquares = 64U;
+    const std::size_t own_offset = black_pov ? 6U : 0U;
+    const std::size_t opponent_offset = black_pov ? 0U : 6U;
+    const std::uint64_t rotation = black_pov ? 63U : 0U;
+    for (std::size_t square = 0; square < kSquares; ++square) {
+        const auto source_square = static_cast<std::uint64_t>(square) ^ rotation;
+        for (std::size_t piece = 0; piece < 6U; ++piece) {
+            output[piece * kSquares + square] = convert(
+                (piece_bitboards[own_offset + piece] >> source_square) & UINT64_C(1)
+                    ? 1.0F : 0.0F
+            );
+            output[(piece + 6U) * kSquares + square] = convert(
+                (piece_bitboards[opponent_offset + piece] >> source_square) & UINT64_C(1)
+                    ? 1.0F : 0.0F
+            );
+        }
+        output[12U * kSquares + square] = convert(repetition_value);
+    }
+}
+
+inline bool compact_v10_piece_bitboards(
+    const std::uint8_t* compact_board,
+    std::uint64_t* piece_bitboards
+) noexcept {
+    if (compact_board == nullptr || piece_bitboards == nullptr) {
+        return false;
+    }
+    std::fill(piece_bitboards, piece_bitboards + 12U, UINT64_C(0));
+    for (std::size_t pair_index = 0; pair_index < 32U; ++pair_index) {
+        const auto packed = compact_board[pair_index];
+        const std::uint8_t piece_codes[2]{
+            static_cast<std::uint8_t>((packed >> 4U) & 0x0FU),
+            static_cast<std::uint8_t>(packed & 0x0FU),
+        };
+        for (std::size_t offset = 0; offset < 2U; ++offset) {
+            const auto code = piece_codes[offset];
+            if (code == 0U) {
+                continue;
+            }
+            if (code > 12U) {
+                return false;
+            }
+            const auto square = pair_index * 2U + offset;
+            piece_bitboards[static_cast<std::size_t>(code - 1U)]
+                |= UINT64_C(1) << square;
+        }
+    }
+    if ((compact_board[32] & 0xF0U) != 0U) {
+        return false;
+    }
+    if (compact_board[33] != 255U && compact_board[33] > 63U) {
+        return false;
+    }
+    return true;
+}
+
+inline std::int64_t compact_v10_halfmove_clock(
+    const std::uint8_t* compact_board
+) noexcept {
+    return (static_cast<std::int64_t>(compact_board[34]) << 8U)
+        | static_cast<std::int64_t>(compact_board[35]);
+}
+
+inline std::int32_t compact_v10_en_passant_square(
+    const std::uint8_t* compact_board
+) noexcept {
+    return compact_board[33] == 255U
+        ? -1
+        : static_cast<std::int32_t>(compact_board[33]);
+}
+
+inline std::uint64_t king_attacks_from(const std::uint64_t king) noexcept {
+    constexpr std::array<std::pair<int, int>, 8> deltas{{
+        {1, 0}, {1, 1}, {0, 1}, {-1, 1},
+        {-1, 0}, {-1, -1}, {0, -1}, {1, -1},
+    }};
+    return leaper_attacks(king, deltas.data(), deltas.size());
+}
+
+inline std::uint64_t knight_attacks_from(const std::uint64_t king) noexcept {
+    constexpr std::array<std::pair<int, int>, 8> deltas{{
+        {2, 1}, {2, -1}, {1, 2}, {1, -2},
+        {-1, 2}, {-1, -2}, {-2, 1}, {-2, -1},
+    }};
+    return leaper_attacks(king, deltas.data(), deltas.size());
+}
+
+inline std::uint64_t checker_sources(
+    const std::uint64_t* pieces,
+    const std::size_t attacker_offset,
+    const std::uint64_t king,
+    const bool attacker_is_white,
+    const std::uint64_t occupancy
+) noexcept {
+    if (king == 0U) {
+        return 0U;
+    }
+    constexpr std::array<std::pair<int, int>, 4> bishop_directions{{
+        {1, 1}, {-1, 1}, {-1, -1}, {1, -1},
+    }};
+    constexpr std::array<std::pair<int, int>, 4> rook_directions{{
+        {1, 0}, {0, 1}, {-1, 0}, {0, -1},
+    }};
+    // Pawn attacks are reversed from the target king square to locate sources.
+    const int pawn_rank_delta = attacker_is_white ? -1 : 1;
+    std::uint64_t sources = pieces[attacker_offset]
+        & leaper_attacks(
+            king,
+            std::array<std::pair<int, int>, 2>{{
+                {pawn_rank_delta, -1}, {pawn_rank_delta, 1},
+            }}.data(),
+            2U
+        );
+    sources |= pieces[attacker_offset + 1U] & knight_attacks_from(king);
+    sources |= pieces[attacker_offset + 5U] & king_attacks_from(king);
+    const auto bishop_rays = slider_attacks(
+        king, occupancy, bishop_directions.data(), bishop_directions.size()
+    );
+    const auto rook_rays = slider_attacks(
+        king, occupancy, rook_directions.data(), rook_directions.size()
+    );
+    sources |= (pieces[attacker_offset + 2U] | pieces[attacker_offset + 4U])
+        & bishop_rays;
+    sources |= (pieces[attacker_offset + 3U] | pieces[attacker_offset + 4U])
+        & rook_rays;
+    return sources;
+}
+
+inline unsigned int popcount_u64(std::uint64_t value) noexcept {
+    unsigned int count = 0U;
+    while (value != 0U) {
+        value &= value - 1U;
+        ++count;
+    }
+    return count;
+}
+
+struct V10CurrentFeatures {
+    std::uint64_t occupancy[2]{};
+    std::uint64_t attacks[2]{};
+    std::uint64_t sliders[2]{};
+    // [white king checked by black, black king checked by white]
+    std::uint64_t checkers[2]{};
+    float material[2][5]{};
+};
+
+inline V10CurrentFeatures compute_v10_current_features(
+    const std::uint64_t* pieces
+) noexcept {
+    V10CurrentFeatures result{};
+    for (std::size_t side = 0; side < 2U; ++side) {
+        for (std::size_t piece = 0; piece < 6U; ++piece) {
+            result.occupancy[side] |= pieces[side * 6U + piece];
+        }
+    }
+    const auto occupancy = result.occupancy[0] | result.occupancy[1];
+    result.attacks[0] = piece_attacks(pieces, 0U, occupancy, true, result.sliders[0]);
+    result.attacks[1] = piece_attacks(pieces, 6U, occupancy, false, result.sliders[1]);
+    result.checkers[0] = checker_sources(
+        pieces, 6U, pieces[5], false, occupancy
+    );
+    result.checkers[1] = checker_sources(
+        pieces, 0U, pieces[11], true, occupancy
+    );
+    for (std::size_t piece = 0; piece < 5U; ++piece) {
+        const float white = static_cast<float>(popcount_u64(pieces[piece]));
+        const float black = static_cast<float>(popcount_u64(pieces[piece + 6U]));
+        result.material[0][piece] = (white - black) * (1.0F / 16.0F);
+        result.material[1][piece] = -result.material[0][piece];
+    }
+    return result;
+}
+
+template <typename Output, typename Convert>
+inline void write_v10_current_pov(
+    const std::uint64_t* pieces,
+    const V10CurrentFeatures& features,
+    const bool black_pov,
+    Output* output,
+    Convert convert
+) noexcept {
+    constexpr std::size_t kSquares = 64U;
+    const std::size_t own = black_pov ? 1U : 0U;
+    const std::size_t opponent = 1U - own;
+    const std::uint64_t source_rotation = black_pov ? 63U : 0U;
+    const std::size_t own_offset = own * 6U;
+    const std::size_t opponent_offset = opponent * 6U;
+    for (std::size_t square = 0; square < kSquares; ++square) {
+        const auto source_square = static_cast<std::uint64_t>(square) ^ source_rotation;
+        for (std::size_t piece = 0; piece < 6U; ++piece) {
+            output[piece * kSquares + square] = convert(
+                (pieces[own_offset + piece] >> source_square) & 1U ? 1.0F : 0.0F
+            );
+            output[(piece + 6U) * kSquares + square] = convert(
+                (pieces[opponent_offset + piece] >> source_square) & 1U ? 1.0F : 0.0F
+            );
+        }
+    }
+    const std::array<std::uint64_t, 7> masks{{
+        features.attacks[own], features.attacks[opponent],
+        features.sliders[own], features.sliders[opponent],
+        features.occupancy[own], features.occupancy[opponent],
+        features.checkers[black_pov ? 1U : 0U],
+    }};
+    for (std::size_t plane = 0; plane < masks.size(); ++plane) {
+        Output* destination = output + (20U + plane) * kSquares;
+        for (std::size_t square = 0; square < kSquares; ++square) {
+            const auto source_square = static_cast<std::uint64_t>(square) ^ source_rotation;
+            destination[square] = convert((masks[plane] >> source_square) & 1U ? 1.0F : 0.0F);
+        }
+    }
+    for (std::size_t piece = 0; piece < 5U; ++piece) {
+        const Output value = convert(features.material[own][piece]);
+        Output* destination = output + (27U + piece) * kSquares;
+        std::fill(destination, destination + kSquares, value);
+    }
+}
+
+template <typename Output, typename Convert>
+inline void write_v10_current_metadata(
+    const bool black_pov,
+    const std::uint8_t castling_flags,
+    const std::int32_t en_passant_square,
+    const std::int64_t halfmove_clock,
+    const float repetition_value,
+    Output* output,
+    Convert convert
+) noexcept {
+    constexpr std::size_t kSquares = 64U;
+    std::fill(output + 12U * kSquares, output + 13U * kSquares, convert(repetition_value));
+
+    const std::uint8_t own_kingside = black_pov ? 0x02U : 0x08U;
+    const std::uint8_t own_queenside = black_pov ? 0x01U : 0x04U;
+    const std::uint8_t opponent_kingside = black_pov ? 0x08U : 0x02U;
+    const std::uint8_t opponent_queenside = black_pov ? 0x04U : 0x01U;
+    const std::array<float, 4> rights{{
+        (castling_flags & own_kingside) != 0U ? 1.0F : 0.0F,
+        (castling_flags & own_queenside) != 0U ? 1.0F : 0.0F,
+        (castling_flags & opponent_kingside) != 0U ? 1.0F : 0.0F,
+        (castling_flags & opponent_queenside) != 0U ? 1.0F : 0.0F,
+    }};
+    for (std::size_t index = 0; index < rights.size(); ++index) {
+        Output* const plane = output + (13U + index) * kSquares;
+        std::fill(plane, plane + kSquares, convert(rights[index]));
+    }
+
+    Output* const en_passant = output + 17U * kSquares;
+    std::fill(en_passant, en_passant + kSquares, convert(0.0F));
+    if (en_passant_square >= 0) {
+        const std::uint32_t oriented_square = static_cast<std::uint32_t>(en_passant_square)
+            ^ (black_pov ? 63U : 0U);
+        en_passant[oriented_square] = convert(1.0F);
+    }
+
+    const auto clipped_halfmove = std::min<std::int64_t>(halfmove_clock, 150);
+    const Output halfmove_value = convert(static_cast<float>(clipped_halfmove) / 150.0F);
+    std::fill(output + 18U * kSquares, output + 19U * kSquares, halfmove_value);
+    std::fill(output + 19U * kSquares, output + 20U * kSquares, convert(1.0F));
+}
+
+template <typename Output, typename Convert>
+inline void write_v10_current_planes(
+    const std::uint64_t* pieces,
+    const bool black_to_move,
+    const std::uint8_t castling_flags,
+    const std::int32_t en_passant_square,
+    const std::int64_t halfmove_clock,
+    const float repetition_value,
+    Output* output,
+    Convert convert
+) noexcept {
+    const auto features = compute_v10_current_features(pieces);
+    write_v10_current_pov(pieces, features, black_to_move, output, convert);
+    write_v10_current_metadata(
+        black_to_move,
+        castling_flags,
+        en_passant_square,
+        halfmove_clock,
+        repetition_value,
+        output,
+        convert
+    );
+}
+
+template <typename Output, typename Convert>
+inline void write_v10_current_pair_planes(
+    const std::uint64_t* pieces,
+    const std::uint8_t castling_flags,
+    const std::int32_t en_passant_square,
+    const std::int64_t halfmove_clock,
+    const float repetition_value,
+    Output* output,
+    Convert convert
+) noexcept {
+    const auto features = compute_v10_current_features(pieces);
+    write_v10_current_pov(pieces, features, false, output, convert);
+    write_v10_current_pov(pieces, features, true, output + 32U * 64U, convert);
+    write_v10_current_metadata(
+        false, castling_flags, en_passant_square, halfmove_clock, repetition_value,
+        output, convert
+    );
+    write_v10_current_metadata(
+        true, castling_flags, en_passant_square, halfmove_clock, repetition_value,
+        output + 32U * 64U, convert
     );
 }
 
@@ -828,6 +1293,399 @@ MCTS_API std::int32_t mcts_encode_board_planes_f16(
         fullmove_values,
         batch_size,
         output_stride,
+        output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_compact_history_frame_f32(
+    const std::uint8_t* compact_board,
+    const std::int32_t black_pov,
+    const float repetition_value,
+    float* output
+) noexcept {
+    std::uint64_t piece_bitboards[12]{};
+    if (output == nullptr || (black_pov != 0 && black_pov != 1)
+        || !compact_v10_piece_bitboards(compact_board, piece_bitboards)) {
+        return -1;
+    }
+    write_v10_history_frame_planes(
+        piece_bitboards,
+        black_pov != 0,
+        repetition_value,
+        output,
+        [](const float value) noexcept { return value; }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_compact_history_frame_f16(
+    const std::uint8_t* compact_board,
+    const std::int32_t black_pov,
+    const float repetition_value,
+    std::uint16_t* output
+) noexcept {
+    std::uint64_t piece_bitboards[12]{};
+    if (output == nullptr || (black_pov != 0 && black_pov != 1)
+        || !compact_v10_piece_bitboards(compact_board, piece_bitboards)) {
+        return -1;
+    }
+    write_v10_history_frame_planes(
+        piece_bitboards,
+        black_pov != 0,
+        repetition_value,
+        output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_compact_current_frame_f32(
+    const std::uint8_t* compact_board,
+    const std::int32_t black_to_move,
+    const float repetition_value,
+    float* output
+) noexcept {
+    std::uint64_t piece_bitboards[12]{};
+    if (output == nullptr || (black_to_move != 0 && black_to_move != 1)
+        || !compact_v10_piece_bitboards(compact_board, piece_bitboards)) {
+        return -1;
+    }
+    write_v10_current_planes(
+        piece_bitboards,
+        black_to_move != 0,
+        compact_board[32],
+        compact_v10_en_passant_square(compact_board),
+        compact_v10_halfmove_clock(compact_board),
+        repetition_value,
+        output,
+        [](const float value) noexcept { return value; }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_compact_current_frame_f16(
+    const std::uint8_t* compact_board,
+    const std::int32_t black_to_move,
+    const float repetition_value,
+    std::uint16_t* output
+) noexcept {
+    std::uint64_t piece_bitboards[12]{};
+    if (output == nullptr || (black_to_move != 0 && black_to_move != 1)
+        || !compact_v10_piece_bitboards(compact_board, piece_bitboards)) {
+        return -1;
+    }
+    write_v10_current_planes(
+        piece_bitboards,
+        black_to_move != 0,
+        compact_board[32],
+        compact_v10_en_passant_square(compact_board),
+        compact_v10_halfmove_clock(compact_board),
+        repetition_value,
+        output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
+    return 0;
+}
+
+template <typename Output, typename Convert>
+static std::int32_t write_v10_compact_stack(
+    const std::uint8_t* records,
+    const std::int64_t record_count,
+    const std::int64_t record_stride,
+    const std::int64_t current_index,
+    const std::int32_t history_count,
+    const std::int32_t history_capacity,
+    const std::int32_t black_pov,
+    const std::uint8_t* repetitions,
+    const std::int64_t repetition_count,
+    Output* output,
+    Convert convert
+) noexcept {
+    if (records == nullptr || output == nullptr || record_count <= 0
+        || record_stride < 52 || current_index < 0 || current_index >= record_count
+        || history_count < 0 || history_capacity < history_count
+        || history_count > current_index || (black_pov != 0 && black_pov != 1)
+        || (repetitions != nullptr && repetition_count <= current_index)
+        || (repetitions == nullptr && repetition_count != 0)) {
+        return -1;
+    }
+
+    constexpr std::size_t kSquares = 64U;
+    constexpr std::size_t kHistoryPlanes = 13U;
+    const std::int64_t first_history = current_index - history_count;
+    const std::int32_t padding = history_capacity - history_count;
+    for (std::int32_t index = 0; index < padding; ++index) {
+        Output* frame = output + static_cast<std::size_t>(index) * kHistoryPlanes * kSquares;
+        std::fill(frame, frame + kHistoryPlanes * kSquares, convert(0.0F));
+        std::fill(frame + 12U * kSquares, frame + 13U * kSquares, convert(-1.0F));
+    }
+
+    const auto repetition_at = [repetitions](const std::int64_t index) noexcept {
+        if (repetitions == nullptr) {
+            return -1.0F;
+        }
+        const std::uint8_t value = repetitions[index];
+        return value == 255U
+            ? -1.0F
+            : static_cast<float>(std::min<std::uint8_t>(2U, value)) / 2.0F;
+    };
+
+    for (std::int32_t index = 0; index < history_count; ++index) {
+        const std::int64_t row = first_history + index;
+        const auto* compact = records + row * record_stride;
+        std::uint64_t piece_bitboards[12]{};
+        if (!compact_v10_piece_bitboards(compact, piece_bitboards)) {
+            return -1;
+        }
+        Output* frame = output
+            + static_cast<std::size_t>(padding + index) * kHistoryPlanes * kSquares;
+        write_v10_history_frame_planes(
+            piece_bitboards,
+            black_pov != 0,
+            repetition_at(row),
+            frame,
+            convert
+        );
+    }
+
+    const auto* current = records + current_index * record_stride;
+    std::uint64_t current_bitboards[12]{};
+    if (!compact_v10_piece_bitboards(current, current_bitboards)) {
+        return -1;
+    }
+    Output* current_output = output
+        + static_cast<std::size_t>(history_capacity) * kHistoryPlanes * kSquares;
+    write_v10_current_planes(
+        current_bitboards,
+        black_pov != 0,
+        current[32],
+        compact_v10_en_passant_square(current),
+        compact_v10_halfmove_clock(current),
+        repetition_at(current_index),
+        current_output,
+        convert
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_compact_stack_f32(
+    const std::uint8_t* records,
+    const std::int64_t record_count,
+    const std::int64_t record_stride,
+    const std::int64_t current_index,
+    const std::int32_t history_count,
+    const std::int32_t history_capacity,
+    const std::int32_t black_pov,
+    const std::uint8_t* repetitions,
+    const std::int64_t repetition_count,
+    float* output
+) noexcept {
+    return write_v10_compact_stack(
+        records, record_count, record_stride, current_index, history_count,
+        history_capacity, black_pov, repetitions, repetition_count, output,
+        [](const float value) noexcept { return value; }
+    );
+}
+
+MCTS_API std::int32_t mcts_v10_compact_stack_f16(
+    const std::uint8_t* records,
+    const std::int64_t record_count,
+    const std::int64_t record_stride,
+    const std::int64_t current_index,
+    const std::int32_t history_count,
+    const std::int32_t history_capacity,
+    const std::int32_t black_pov,
+    const std::uint8_t* repetitions,
+    const std::int64_t repetition_count,
+    std::uint16_t* output
+) noexcept {
+    return write_v10_compact_stack(
+        records, record_count, record_stride, current_index, history_count,
+        history_capacity, black_pov, repetitions, repetition_count, output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
+}
+
+MCTS_API std::int32_t mcts_v10_history_pair_f32(
+    const std::uint64_t* piece_bitboards,
+    const float repetition_value,
+    float* output
+) noexcept {
+    if (piece_bitboards == nullptr || output == nullptr) {
+        return -1;
+    }
+    write_v10_history_pair_planes(
+        piece_bitboards,
+        repetition_value,
+        output,
+        [](const float value) noexcept { return value; }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_history_pair_f16(
+    const std::uint64_t* piece_bitboards,
+    const float repetition_value,
+    std::uint16_t* output
+) noexcept {
+    if (piece_bitboards == nullptr || output == nullptr) {
+        return -1;
+    }
+    write_v10_history_pair_planes(
+        piece_bitboards,
+        repetition_value,
+        output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_history_frame_f32(
+    const std::uint64_t* piece_bitboards,
+    const std::int32_t black_pov,
+    const float repetition_value,
+    float* output
+) noexcept {
+    if (piece_bitboards == nullptr || output == nullptr
+        || (black_pov != 0 && black_pov != 1)) {
+        return -1;
+    }
+    write_v10_history_frame_planes(
+        piece_bitboards,
+        black_pov != 0,
+        repetition_value,
+        output,
+        [](const float value) noexcept { return value; }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_history_frame_f16(
+    const std::uint64_t* piece_bitboards,
+    const std::int32_t black_pov,
+    const float repetition_value,
+    std::uint16_t* output
+) noexcept {
+    if (piece_bitboards == nullptr || output == nullptr
+        || (black_pov != 0 && black_pov != 1)) {
+        return -1;
+    }
+    write_v10_history_frame_planes(
+        piece_bitboards,
+        black_pov != 0,
+        repetition_value,
+        output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_current_frame_f32(
+    const std::uint64_t* piece_bitboards,
+    const std::int32_t black_to_move,
+    const std::int32_t castling_flags,
+    const std::int32_t en_passant_square,
+    const std::int64_t halfmove_clock,
+    const float repetition_value,
+    float* output
+) noexcept {
+    if (piece_bitboards == nullptr || output == nullptr
+        || (black_to_move != 0 && black_to_move != 1)
+        || castling_flags < 0 || castling_flags > 15
+        || en_passant_square < -1 || en_passant_square > 63
+        || halfmove_clock < 0) {
+        return -1;
+    }
+    write_v10_current_planes(
+        piece_bitboards,
+        black_to_move != 0,
+        static_cast<std::uint8_t>(castling_flags),
+        en_passant_square,
+        halfmove_clock,
+        repetition_value,
+        output,
+        [](const float value) noexcept { return value; }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_current_frame_f16(
+    const std::uint64_t* piece_bitboards,
+    const std::int32_t black_to_move,
+    const std::int32_t castling_flags,
+    const std::int32_t en_passant_square,
+    const std::int64_t halfmove_clock,
+    const float repetition_value,
+    std::uint16_t* output
+) noexcept {
+    if (piece_bitboards == nullptr || output == nullptr
+        || (black_to_move != 0 && black_to_move != 1)
+        || castling_flags < 0 || castling_flags > 15
+        || en_passant_square < -1 || en_passant_square > 63
+        || halfmove_clock < 0) {
+        return -1;
+    }
+    write_v10_current_planes(
+        piece_bitboards,
+        black_to_move != 0,
+        static_cast<std::uint8_t>(castling_flags),
+        en_passant_square,
+        halfmove_clock,
+        repetition_value,
+        output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_current_frame_pair_f32(
+    const std::uint64_t* piece_bitboards,
+    const std::int32_t castling_flags,
+    const std::int32_t en_passant_square,
+    const std::int64_t halfmove_clock,
+    const float repetition_value,
+    float* output
+) noexcept {
+    if (piece_bitboards == nullptr || output == nullptr
+        || castling_flags < 0 || castling_flags > 15
+        || en_passant_square < -1 || en_passant_square > 63
+        || halfmove_clock < 0) {
+        return -1;
+    }
+    write_v10_current_pair_planes(
+        piece_bitboards,
+        static_cast<std::uint8_t>(castling_flags),
+        en_passant_square,
+        halfmove_clock,
+        repetition_value,
+        output,
+        [](const float value) noexcept { return value; }
+    );
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_current_frame_pair_f16(
+    const std::uint64_t* piece_bitboards,
+    const std::int32_t castling_flags,
+    const std::int32_t en_passant_square,
+    const std::int64_t halfmove_clock,
+    const float repetition_value,
+    std::uint16_t* output
+) noexcept {
+    if (piece_bitboards == nullptr || output == nullptr
+        || castling_flags < 0 || castling_flags > 15
+        || en_passant_square < -1 || en_passant_square > 63
+        || halfmove_clock < 0) {
+        return -1;
+    }
+    write_v10_current_pair_planes(
+        piece_bitboards,
+        static_cast<std::uint8_t>(castling_flags),
+        en_passant_square,
+        halfmove_clock,
+        repetition_value,
         output,
         [](const float value) noexcept { return float_to_half(value); }
     );

@@ -8,6 +8,20 @@ from src.models.data.registry import (
     get_policy_codec,
     validate_data_contract,
 )
+from src.models.data.nested_cnn_v10.encoder import (
+    CASTLING_RIGHTS_PLANES,
+    CURRENT_ATTACK_OFFSET,
+    CURRENT_ATTACK_PLANES,
+    CURRENT_METADATA_PLANES,
+    CURRENT_POSITION_PLANES,
+    CURRENT_METADATA_START,
+    EN_PASSANT_PLANE_OFFSET,
+    HALFMOVE_CLOCK_OFFSET,
+    PLANES_PER_POSITION,
+    REPETITION_PLANE_OFFSET,
+    current_attack_plane_start,
+    history_positions_from_input_planes,
+)
 
 
 def process_pgn_files(pgn_files, config):
@@ -30,4 +44,16 @@ __all__ = [
     "validate_data_contract",
     "create_dataloaders",
     "process_pgn_files",
+    "CASTLING_RIGHTS_PLANES",
+    "CURRENT_ATTACK_OFFSET",
+    "CURRENT_ATTACK_PLANES",
+    "CURRENT_METADATA_PLANES",
+    "CURRENT_POSITION_PLANES",
+    "CURRENT_METADATA_START",
+    "EN_PASSANT_PLANE_OFFSET",
+    "HALFMOVE_CLOCK_OFFSET",
+    "PLANES_PER_POSITION",
+    "REPETITION_PLANE_OFFSET",
+    "current_attack_plane_start",
+    "history_positions_from_input_planes",
 ]

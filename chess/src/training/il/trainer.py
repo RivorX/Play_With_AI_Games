@@ -5,23 +5,407 @@ Training and evaluation functions for IL with WDL and move-weighted losses
 import queue
 import threading
 import time
+import math
+from contextlib import nullcontext
 import torch
+import torch.nn.functional as F
 from tqdm import tqdm
 
 from src.models.data.se_cnn_v9.helpers import (
     ACTION_SIZE,
     build_hflip_inverse_index_map,
 )
-
-from .loss import CombinedLoss
-from src.common.metrics import MetricsCalculator
-from src.training.soft_policy import (
-    legal_masked_soft_policy_loss_from_prepared,
-    prepare_legal_masked_soft_policy_target,
+from src.models.data.nested_cnn_v10.encoder import (
+    CASTLING_RIGHTS_PLANES,
+    CURRENT_METADATA_START,
 )
+
+from .objectives import (
+    ILTrainingObjective,
+    ILEvaluationObjective,
+    prepare_il_soft_policy_objective_target,
+)
+from src.common.metrics import MetricsCalculator
 
 
 _IL_HFLIP_FORWARD_INDEX_MAP = None
+_IL_SOFT_POLICY_ROW_BUCKET = 128
+_IL_REPLY_POLICY_ROW_BUCKET = 128
+
+# Ordinary IL cross entropy is in the single digits. These generous ceilings
+# catch corrupt targets or exploding activations while allowing noisy batches.
+IL_STABILITY_MAX_LOSS = 100.0
+IL_STABILITY_MAX_GRAD_NORM = 1_000.0
+IL_STABILITY_MAX_POLICY_BIAS_GRAD_SUM_RATIO = 0.05
+IL_STABILITY_MIN_POLICY_BIAS_GRAD_SUM_ABS = 1.0e-4
+
+
+class ILTrainingStabilityError(RuntimeError):
+    """Raised before an unstable IL batch can update model parameters."""
+
+
+def _check_il_training_batch_stability(
+    loss, scalar_metrics, grad_norm, epoch, batch_idx, learning_rate,
+    allow_scaler_overflow=False, main_policy_bias_grad_stats=None,
+):
+    """Synchronize the safety scalars once, then reject non-finite/extreme batches."""
+    keys = ('total', 'policy', 'value', 'moves_left')
+    scalar_values = [
+        loss.detach().float(),
+        *(scalar_metrics[key].detach().float() for key in keys),
+        grad_norm.detach().float(),
+    ]
+    if main_policy_bias_grad_stats is not None:
+        scalar_values.extend(main_policy_bias_grad_stats)
+    values = torch.stack(scalar_values).cpu().tolist()
+    objective_loss, total_loss, policy_loss, value_loss, moves_left_loss, grad_norm_value = values[:6]
+    loss_values = {
+        'objective': objective_loss,
+        'total': total_loss,
+        'policy': policy_loss,
+        'value': value_loss,
+        'moves_left': moves_left_loss,
+    }
+    bad_losses = {
+        name: value for name, value in loss_values.items()
+        if not math.isfinite(value) or abs(value) > IL_STABILITY_MAX_LOSS
+    }
+    if bad_losses:
+        raise ILTrainingStabilityError(
+            f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
+            f"before optimizer update: lr={learning_rate:.6g}, losses={loss_values}, "
+            f"grad_norm={grad_norm_value:.6g}; "
+            f"limits are |loss| <= {IL_STABILITY_MAX_LOSS:g}, "
+            f"grad_norm <= {IL_STABILITY_MAX_GRAD_NORM:g}."
+        )
+    if not math.isfinite(grad_norm_value) and allow_scaler_overflow:
+        # A finite loss with non-finite aggregate norm can result from a norm
+        # reduction overflow even when GradScaler did not flag individual grads.
+        return True
+    if main_policy_bias_grad_stats is not None:
+        bias_grad_sum, bias_grad_l1 = values[6:8]
+        bias_grad_ratio = (
+            abs(bias_grad_sum) / bias_grad_l1
+            if bias_grad_l1 > 1.0e-12
+            else 0.0
+        )
+        if (
+            not math.isfinite(bias_grad_sum)
+            or not math.isfinite(bias_grad_l1)
+            or (
+                bias_grad_ratio > IL_STABILITY_MAX_POLICY_BIAS_GRAD_SUM_RATIO
+                and abs(bias_grad_sum) > IL_STABILITY_MIN_POLICY_BIAS_GRAD_SUM_ABS
+            )
+        ):
+            raise ILTrainingStabilityError(
+                f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
+                f"before optimizer update: lr={learning_rate:.6g}, "
+                f"main_policy_bias_grad_sum={bias_grad_sum:.6g}, "
+                f"l1={bias_grad_l1:.6g}, ratio={bias_grad_ratio:.6g}; "
+                "cross-entropy action-logit gradients must sum to approximately "
+                f"zero (ratio limit={IL_STABILITY_MAX_POLICY_BIAS_GRAD_SUM_RATIO:g}, "
+                f"absolute sum floor={IL_STABILITY_MIN_POLICY_BIAS_GRAD_SUM_ABS:g})."
+            )
+    if not math.isfinite(grad_norm_value) or grad_norm_value > IL_STABILITY_MAX_GRAD_NORM:
+        raise ILTrainingStabilityError(
+            f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
+            f"before optimizer update: lr={learning_rate:.6g}, "
+            f"losses={loss_values}, grad_norm={grad_norm_value:.6g}; "
+            f"limits are |loss| <= {IL_STABILITY_MAX_LOSS:g}, "
+            f"grad_norm <= {IL_STABILITY_MAX_GRAD_NORM:g}."
+        )
+    return False
+
+
+def validate_il_epoch_losses(losses, phase, enabled=True):
+    """Reject extreme epoch-level metrics before logging or checkpoint selection."""
+    if not enabled:
+        return
+    checked = {key: float(losses[key]) for key in ('total', 'policy', 'value', 'moves_left')}
+    invalid = {
+        name: value for name, value in checked.items()
+        if not math.isfinite(value) or abs(value) > IL_STABILITY_MAX_LOSS
+    }
+    if invalid:
+        raise ILTrainingStabilityError(
+            f"IL stability guard rejected {phase} epoch losses: {invalid}; "
+            f"each must be finite and have magnitude <= {IL_STABILITY_MAX_LOSS:g}."
+        )
+
+
+def _format_il_stability_batch_diagnostics(policy_logits, boards, targets, top_rows=5):
+    """Report data and per-row logit/loss scale only when a v10 batch trips the guard."""
+    try:
+        logits = policy_logits.detach().float()
+        log_probs = F.log_softmax(logits, dim=1)
+        target_indices = targets.get('policy_indices')
+        target_values = targets.get('policy_values')
+        if target_indices is not None and target_values is not None:
+            indices = target_indices.to(device=logits.device, dtype=torch.long)
+            values = target_values.to(device=logits.device, dtype=logits.dtype)
+            valid = (indices >= 0) & (indices < logits.size(1)) & (values > 0)
+            safe_indices = indices.clamp(0, logits.size(1) - 1)
+            target_mass = (values * valid.to(values.dtype)).sum(dim=1)
+            row_loss = -(
+                log_probs.gather(1, safe_indices)
+                * torch.where(valid, values, torch.zeros_like(values))
+            ).sum(dim=1) / target_mass.clamp_min(1.0e-8)
+            fallback = -log_probs.gather(
+                1, indices[:, :1].clamp(0, logits.size(1) - 1)
+            ).squeeze(1)
+            row_loss = torch.where(target_mass > 0.0, row_loss, fallback)
+        else:
+            moves = targets['moves'].reshape(-1).to(device=logits.device, dtype=torch.long)
+            row_loss = F.cross_entropy(logits, moves, reduction='none')
+
+        amplitude = logits.amax(dim=1) - logits.amin(dim=1)
+        peak_abs_logit = logits.abs().amax(dim=1)
+        quantiles = torch.tensor([0.5, 0.9, 0.99, 1.0], device=logits.device)
+        loss_quantiles = torch.quantile(row_loss.float(), quantiles)
+        amplitude_quantiles = torch.quantile(amplitude.float(), quantiles)
+        peak_quantiles = torch.quantile(peak_abs_logit.float(), quantiles)
+        top_count = min(max(1, int(top_rows)), int(row_loss.numel()))
+        top_values, top_indices = torch.topk(row_loss, top_count)
+        board_float = boards.detach().float()
+        summary = torch.cat((torch.stack((
+            board_float.amin(),
+            board_float.amax(),
+            (~torch.isfinite(board_float)).sum().float(),
+        )), loss_quantiles, amplitude_quantiles, peak_quantiles,
+            top_indices.float(), top_values.float(),
+        )).cpu().tolist()
+        board_min, board_max, board_nonfinite = summary[:3]
+        cursor = 3
+        loss_q = summary[cursor:cursor + 4]
+        cursor += 4
+        amplitude_q = summary[cursor:cursor + 4]
+        cursor += 4
+        peak_q = summary[cursor:cursor + 4]
+        cursor += 4
+        top_ids = summary[cursor:cursor + top_count]
+        top_losses = summary[cursor + top_count:cursor + 2 * top_count]
+        labels = ('p50', 'p90', 'p99', 'max')
+        return (
+            f"board[min={board_min:.6g}, max={board_max:.6g}, nonfinite={int(board_nonfinite)}]; "
+            f"row_policy_ce={dict(zip(labels, (round(x, 6) for x in loss_q)))}; "
+            f"logit_range={dict(zip(labels, (round(x, 6) for x in amplitude_q)))}; "
+            f"row_peak_abs_logit={dict(zip(labels, (round(x, 6) for x in peak_q)))}; "
+            f"worst_rows={[(int(i), round(v, 6)) for i, v in zip(top_ids, top_losses)]}"
+        )
+    except Exception as exc:
+        return f"batch diagnostics unavailable ({type(exc).__name__}: {exc})"
+
+
+def _task_gradient_probe_enabled(config):
+    """Return whether IL should run the extra retained task-gradient probe."""
+    debug_cfg = config.get("debug", {}) or {}
+    il_debug_cfg = debug_cfg.get("il", {}) or {}
+    if not isinstance(il_debug_cfg, dict):
+        return False
+    return bool(il_debug_cfg.get("task_gradient_probe", False))
+
+
+class _DeferredILTelemetry:
+    """Collect detached scalar telemetry and synchronize it in bounded groups."""
+
+    _LOSS_KEYS = ('total', 'policy', 'value', 'moves_left')
+
+    def __init__(self, clip_limit=None):
+        self.clip_limit = clip_limit
+        self.pending = []
+        self.loss_totals = {key: 0.0 for key in self._LOSS_KEYS}
+        self.grad_total_norm_sum = 0.0
+        self.grad_clip_scale_sum = 0.0
+        self.grad_clipped_batches = 0
+        self.grad_scaler_skipped_batches = 0
+
+    def append(self, scalar_metrics, grad_norm=None, grad_scaler_skipped=False):
+        row = [scalar_metrics[key].detach() for key in self._LOSS_KEYS]
+        if self.clip_limit is not None:
+            row.append(
+                torch.zeros_like(grad_norm.detach())
+                if grad_scaler_skipped else grad_norm.detach()
+            )
+            self.grad_scaler_skipped_batches += int(bool(grad_scaler_skipped))
+        self.pending.append(row)
+
+    def flush(self):
+        if not self.pending:
+            return
+        # A single packed transfer replaces per-component/per-batch .item()
+        # calls. Float64 conversion retains each source scalar's exact value.
+        flat_values = [value for row in self.pending for value in row]
+        packed = torch.stack(flat_values).reshape(len(self.pending), -1)
+        rows = packed.cpu().tolist()
+        self.pending.clear()
+        for row in rows:
+            for index, key in enumerate(self._LOSS_KEYS):
+                self.loss_totals[key] += row[index]
+            if self.clip_limit is not None:
+                total_grad_norm = row[4]
+                clip_scale = min(
+                    1.0,
+                    self.clip_limit / max(total_grad_norm, 1.0e-12),
+                )
+                self.grad_total_norm_sum += total_grad_norm
+                self.grad_clip_scale_sum += clip_scale
+                self.grad_clipped_batches += int(clip_scale < 1.0 - 1.0e-6)
+
+
+def _prepare_il_aux_row_metadata(
+    batch_data,
+    *,
+    include_soft_policy=True,
+    include_reply_policy=True,
+    soft_row_bucket=_IL_SOFT_POLICY_ROW_BUCKET,
+):
+    """Attach CPU-side compact-row selections before batches are copied to CUDA.
+
+    Soft rows follow the shared loss helper's exact eligibility rules: at least
+    two distinct in-range positive target actions and a positive finite row
+    weight. Bucket padding repeats an already active row; companion tensor
+    masks exclude padding without a data-dependent Python slice.
+    """
+    if not isinstance(batch_data, dict):
+        return batch_data
+
+    prepared = dict(batch_data)
+    policy_indices = prepared.get('policy_indices')
+    policy_values = prepared.get('policy_values')
+    soft_present = bool(
+        include_soft_policy
+        and torch.is_tensor(policy_indices)
+        and torch.is_tensor(policy_values)
+    )
+    if soft_present:
+        indices = policy_indices.detach().to(device='cpu', dtype=torch.long)
+        values = policy_values.detach().to(device='cpu', dtype=torch.float32)
+        if indices.ndim != 2 or tuple(indices.shape) != tuple(values.shape):
+            raise ValueError(
+                "IL sparse policy indices and values must share shape (batch, support)"
+            )
+        positive = (
+            (indices >= 0)
+            & (indices < int(ACTION_SIZE))
+            & torch.isfinite(values)
+            & (values > 0.0)
+        )
+        sortable = torch.where(positive, indices, int(ACTION_SIZE))
+        sorted_indices = torch.sort(sortable, dim=1).values
+        distinct_positive = sorted_indices < int(ACTION_SIZE)
+        if sorted_indices.size(1) > 1:
+            distinct_positive[:, 1:] &= (
+                sorted_indices[:, 1:] != sorted_indices[:, :-1]
+            )
+        active_soft = distinct_positive.sum(dim=1) >= 2
+
+        row_weights = prepared.get(
+            'policy_sample_weight', prepared.get('sample_weight')
+        )
+        if row_weights is not None:
+            weights = torch.as_tensor(row_weights).detach().to(
+                device='cpu', dtype=torch.float32
+            ).reshape(-1)
+            if weights.numel() != indices.size(0):
+                raise ValueError(
+                    "IL policy row weights must contain one value per batch row"
+                )
+            # The shared helper maps all non-finite values to zero, then clips
+            # negative weights to zero.
+            active_soft &= torch.isfinite(weights) & (weights > 0.0)
+
+        soft_rows = torch.nonzero(active_soft, as_tuple=False).flatten()
+        soft_count = int(soft_rows.numel())
+        bucket_size = max(0, int(soft_row_bucket or 0))
+        if soft_count == int(indices.size(0)):
+            # None tells the model to use its existing full-batch features
+            # directly, avoiding an identity gather and target reindex.
+            soft_rows = None
+        elif soft_count and bucket_size > 0:
+            desired_size = min(
+                int(indices.size(0)),
+                ((soft_count + bucket_size - 1) // bucket_size) * bucket_size,
+            )
+            if desired_size > soft_count:
+                soft_rows = torch.cat(
+                    (soft_rows, soft_rows[-1:].expand(desired_size - soft_count))
+                )
+        prepared['_il_soft_policy_row_indices'] = soft_rows
+        prepared['_il_soft_policy_row_count'] = soft_count
+        if soft_rows is None:
+            prepared['_il_soft_policy_row_mask'] = None
+        else:
+            prepared['_il_soft_policy_row_mask'] = torch.arange(
+                soft_rows.numel(), dtype=torch.long
+            ) < soft_count
+        prepared['_il_soft_policy_targets_present'] = True
+    else:
+        prepared['_il_soft_policy_row_indices'] = torch.empty(0, dtype=torch.long)
+        prepared['_il_soft_policy_row_count'] = 0
+        prepared['_il_soft_policy_targets_present'] = False
+
+    reply_actions = prepared.get('reply_action_indices')
+    reply_targets = prepared.get('reply_target_indices')
+    reply_present = bool(
+        include_reply_policy
+        and torch.is_tensor(reply_actions)
+        and torch.is_tensor(reply_targets)
+    )
+    if reply_present:
+        actions = reply_actions.detach().to(device='cpu', dtype=torch.long).reshape(-1)
+        targets = reply_targets.detach().to(device='cpu', dtype=torch.long).reshape(-1)
+        if actions.numel() != targets.numel():
+            raise ValueError("IL reply actions and targets must have the same row count")
+        active_reply = (
+            (actions >= 0)
+            & (actions < int(ACTION_SIZE))
+            & (targets >= 0)
+            & (targets < int(ACTION_SIZE))
+        )
+        reply_rows = torch.nonzero(active_reply, as_tuple=False).flatten()
+        reply_count = int(reply_rows.numel())
+        if reply_count == int(actions.numel()):
+            prepared['_il_reply_policy_row_indices'] = None
+            prepared['_il_reply_policy_row_mask'] = None
+        elif reply_count == 0:
+            prepared['_il_reply_policy_row_indices'] = reply_rows
+            prepared['_il_reply_policy_row_mask'] = torch.empty(0, dtype=torch.bool)
+        else:
+            bucket_size = max(1, int(soft_row_bucket or _IL_REPLY_POLICY_ROW_BUCKET))
+            desired_size = min(
+                int(actions.numel()),
+                ((reply_count + bucket_size - 1) // bucket_size) * bucket_size,
+            )
+            if desired_size > reply_count:
+                reply_rows = torch.cat(
+                    (reply_rows, reply_rows[-1:].expand(desired_size - reply_count))
+                )
+            prepared['_il_reply_policy_row_indices'] = reply_rows
+            prepared['_il_reply_policy_row_mask'] = torch.arange(
+                desired_size, dtype=torch.long
+            ) < reply_count
+        prepared['_il_reply_policy_row_count'] = reply_count
+        prepared['_il_reply_policy_targets_present'] = True
+    else:
+        prepared['_il_reply_policy_row_indices'] = torch.empty(0, dtype=torch.long)
+        prepared['_il_reply_policy_row_mask'] = torch.empty(0, dtype=torch.bool)
+        prepared['_il_reply_policy_row_count'] = 0
+        prepared['_il_reply_policy_targets_present'] = False
+
+    return prepared
+
+
+def _il_retained_gradient_runtime_context(enabled=True):
+    """Scope PyTorch's AOT donation guard exception to IL's retained-grad pass."""
+    if not enabled:
+        return nullcontext()
+    try:
+        return torch._functorch.config.patch(donated_buffer=False)
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Compiled IL task-gradient diagnostics require PyTorch's "
+            "functorch donated_buffer configuration"
+        ) from exc
 
 
 def _unwrap_model_for_training_capabilities(model):
@@ -33,6 +417,8 @@ def _unwrap_model_for_training_capabilities(model):
         next_model = getattr(current, "_orig_mod", None)
         if next_model is None:
             next_model = getattr(current, "module", None)
+        if next_model is None and getattr(current, "_il_joint_objective", False):
+            next_model = getattr(current, "model", None)
         if next_model is None:
             break
         current = next_model
@@ -41,18 +427,6 @@ def _unwrap_model_for_training_capabilities(model):
 
 def _supports_training_aux(model):
     return bool(getattr(_unwrap_model_for_training_capabilities(model), "supports_training_aux", False))
-
-
-def _branch_predictions(outputs):
-    """Translate a model's four-head training tuple to CombinedLoss inputs."""
-    if not isinstance(outputs, (tuple, list)) or len(outputs) < 3:
-        raise TypeError("V10 training branches must return policy, WDL, and moves-left outputs")
-    policy_logits, value_logits, moves_left = outputs[:3]
-    return {
-        "policy": policy_logits,
-        "value": value_logits,
-        "moves_left": moves_left,
-    }
 
 
 def _gradient_family(name):
@@ -222,18 +596,25 @@ def _il_hflip_forward_index_map(device):
     return _IL_HFLIP_FORWARD_INDEX_MAP.to(device=device, non_blocking=True)
 
 
-def _maybe_augment_il_batch(boards, moves, policy_indices, config):
+def _maybe_augment_il_batch(
+    boards,
+    moves,
+    policy_indices,
+    config,
+    reply_action_indices=None,
+    reply_target_indices=None,
+):
     """Apply exact horizontal board/policy symmetry to a random train subset."""
     aug_cfg = (config.get('imitation_learning', {}) or {}).get('augmentation', {}) or {}
     if not aug_cfg.get('enabled', False):
-        return boards, moves, policy_indices
+        return boards, moves, policy_indices, reply_action_indices, reply_target_indices
     try:
         probability = float(aug_cfg.get('horizontal_flip_prob', 0.0) or 0.0)
     except (TypeError, ValueError):
         probability = 0.0
     probability = max(0.0, min(1.0, probability))
     if probability <= 0.0 or boards.size(0) <= 0:
-        return boards, moves, policy_indices
+        return boards, moves, policy_indices, reply_action_indices, reply_target_indices
 
     flip_mask = torch.rand(boards.size(0), device=boards.device) < probability
     if boards.dim() == 4:
@@ -241,8 +622,8 @@ def _maybe_augment_il_batch(boards, moves, policy_indices, config):
         encoder_id = str(model_cfg.get("input_encoder_id", "planes_history_v1"))
         if encoder_id == "planes_history_v2":
             history_positions = int(model_cfg.get("history_positions", 0) or 0)
-            castling_start = 13 * (history_positions + 1)
-            castling_end = castling_start + 4
+            castling_start = CURRENT_METADATA_START(history_positions)
+            castling_end = castling_start + CASTLING_RIGHTS_PLANES
             if int(boards.size(1)) < castling_end:
                 raise ValueError(
                     "V10 IL augmentation expected four current castling-right planes "
@@ -260,7 +641,7 @@ def _maybe_augment_il_batch(boards, moves, policy_indices, config):
             has_castling_rights = castling_planes.abs().flatten(1).amax(dim=1) > 0
             flip_mask &= ~has_castling_rights
     if not bool(flip_mask.any()):
-        return boards, moves, policy_indices
+        return boards, moves, policy_indices, reply_action_indices, reply_target_indices
 
     boards[flip_mask] = torch.flip(boards[flip_mask], dims=[3])
     forward_map = _il_hflip_forward_index_map(boards.device)
@@ -276,10 +657,28 @@ def _maybe_augment_il_batch(boards, moves, policy_indices, config):
             policy_indices[active_policy] = forward_map[policy_indices[active_policy].long()].to(
                 dtype=policy_indices.dtype
             )
-    return boards, moves, policy_indices
+    for action_indices in (reply_action_indices, reply_target_indices):
+        if action_indices is None:
+            continue
+        valid_actions = (action_indices >= 0) & (action_indices < int(ACTION_SIZE))
+        active_actions = flip_mask.reshape(
+            -1, *([1] * (action_indices.dim() - 1))
+        ) & valid_actions
+        mirrored_actions = forward_map[
+            action_indices.clamp(min=0, max=int(ACTION_SIZE) - 1).long()
+        ].to(dtype=action_indices.dtype)
+        action_indices.copy_(torch.where(active_actions, mirrored_actions, action_indices))
+    return boards, moves, policy_indices, reply_action_indices, reply_target_indices
 
 
-def _iter_prefetched_batches(loader, device, non_blocking=True, enabled=True, queue_size=2):
+def _iter_prefetched_batches(
+    loader,
+    device,
+    non_blocking=True,
+    enabled=True,
+    queue_size=2,
+    batch_transform=None,
+):
     """
     Copy CPU batches to CUDA on a background thread and side stream.
 
@@ -290,6 +689,8 @@ def _iter_prefetched_batches(loader, device, non_blocking=True, enabled=True, qu
     """
     if not enabled or device.type != 'cuda' or not torch.cuda.is_available():
         for batch_data in loader:
+            if batch_transform is not None:
+                batch_data = batch_transform(batch_data)
             yield batch_data
         return
 
@@ -314,6 +715,8 @@ def _iter_prefetched_batches(loader, device, non_blocking=True, enabled=True, qu
                 for cpu_batch in loader:
                     if stop_event.is_set():
                         break
+                    if batch_transform is not None:
+                        cpu_batch = batch_transform(cpu_batch)
                     with torch.cuda.stream(prefetch_stream):
                         gpu_batch = _move_batch_to_device(
                             cpu_batch,
@@ -359,13 +762,16 @@ def _is_dataloader_worker_failure(exc):
     )
 
 
-def _make_prefetched_iterator(loader, device, non_blocking, enabled, queue_size):
+def _make_prefetched_iterator(
+    loader, device, non_blocking, enabled, queue_size, batch_transform=None
+):
     return _iter_prefetched_batches(
         loader,
         device,
         non_blocking=non_blocking,
         enabled=enabled,
         queue_size=queue_size,
+        batch_transform=batch_transform,
     )
 
 
@@ -420,6 +826,7 @@ def _next_resilient_batch(iterator_state, label):
                 iterator_state['non_blocking'],
                 iterator_state['prefetch_enabled'],
                 iterator_state['queue_size'],
+                iterator_state.get('batch_transform'),
             )
             iterator_state['iterator'] = iterator
 
@@ -438,6 +845,8 @@ def train_epoch_il(
     step_scheduler=True,
     non_blocking_transfer=True,
     progress_callback=None,
+    compiled_train_objective=None,
+    compiled_diagnostic_objective=None,
 ):
     """
     đź†• v4.3: Train one epoch with WDL value head and move-weighted losses
@@ -465,11 +874,22 @@ def train_epoch_il(
         Tuple of (losses_dict, metrics_dict, profile_stats or None)
     """
     model.train()
+    if compiled_train_objective is None:
+        compiled_train_objective = ILTrainingObjective(model, config)
     v10_aux_enabled = _supports_training_aux(model)
     model_cfg = config.get('model', {}) or {}
     bn_head_loss_weight = float(model_cfg.get('bn_head_loss_weight', 0.8)) if v10_aux_enabled else 0.0
     soft_policy_temperature = float(model_cfg.get('soft_policy_temperature', 4.0)) if v10_aux_enabled else 4.0
     soft_policy_loss_weight = float(model_cfg.get('soft_policy_loss_weight', 0.25)) if v10_aux_enabled else 0.0
+    reply_policy_head_id = str(model_cfg.get('reply_policy_head_id', '') or '')
+    reply_policy_enabled = (
+        v10_aux_enabled
+        and reply_policy_head_id == 'action_conditioned_spatial_v1'
+    )
+    il_cfg = config.get('imitation_learning', {}) or {}
+    reply_policy_loss_weight = float(
+        il_cfg.get('reply_head_loss_weight', 0.1 if reply_policy_enabled else 0.0)
+    ) if reply_policy_enabled else 0.0
     if v10_aux_enabled:
         if not 0.0 <= bn_head_loss_weight <= 1.0:
             raise ValueError(f"model.bn_head_loss_weight must be in [0, 1], got {bn_head_loss_weight}")
@@ -481,11 +901,16 @@ def train_epoch_il(
             raise ValueError(
                 f"model.soft_policy_loss_weight must be non-negative, got {soft_policy_loss_weight}"
             )
-
+        if reply_policy_loss_weight < 0.0:
+            raise ValueError(
+                "imitation_learning.reply_head_loss_weight must be non-negative, "
+                f"got {reply_policy_loss_weight}"
+            )
     debug_cfg = config.get('debug', {}) or {}
     il_debug_cfg = debug_cfg.get('il', {}) or {}
     if not isinstance(il_debug_cfg, dict):
         il_debug_cfg = {}
+    run_task_gradient_probe = _task_gradient_probe_enabled(config)
     debug_enabled = bool(debug_cfg.get('enabled', False))
     log_gpu_memory = bool(
         debug_enabled and il_debug_cfg.get('log_gpu_memory', debug_cfg.get('log_gpu_memory', False))
@@ -493,19 +918,15 @@ def train_epoch_il(
     log_grad_diagnostics = bool(debug_enabled)
     
     # WDL-only path
-    criterion = CombinedLoss(config, capture_task_objectives=True)
-    
     # Accumulators
-    total_loss = 0
-    total_policy_loss = 0
-    total_value_loss = 0
-    total_moves_left_loss = 0
+    telemetry = None
     total_optimization_objective = None
     total_bn_branch_loss = None
     total_soft_policy_aux_loss = None
-    grad_total_norm_sum = 0.0
-    grad_clip_scale_sum = 0.0
-    grad_clipped_batches = 0
+    total_reply_policy_aux_loss = None
+    grad_clip = float(config['imitation_learning'].get('grad_clip', 1.0) or 0.0)
+    clip_limit = grad_clip if grad_clip > 0.0 else float('inf')
+    telemetry = _DeferredILTelemetry(clip_limit=clip_limit)
     gradient_family_norms = {'backbone': 0.0, 'policy': 0.0, 'value': 0.0}
     task_gradient_diagnostics = {
         'policy_probe_norm': None,
@@ -515,7 +936,7 @@ def train_epoch_il(
     
     metrics_calc = MetricsCalculator()
     
-    pbar = tqdm(total=len(train_loader), desc=f"Epoch {epoch}")
+    pbar = tqdm(total=len(train_loader), desc=f"Epoch {epoch + 1}")
 
     profile_stats = None
     profile_enabled = bool(profile)
@@ -566,12 +987,22 @@ def train_epoch_il(
         0,
         int(hw_cfg.get('dataloader_worker_failure_tail_tolerance_batches', 2) or 0),
     )
+    batch_transform = None
+    if v10_aux_enabled:
+        batch_transform = lambda batch: _prepare_il_aux_row_metadata(
+            batch,
+            include_soft_policy=soft_policy_loss_weight > 0.0,
+            include_reply_policy=(
+                reply_policy_enabled and reply_policy_loss_weight > 0.0
+            ),
+        )
     iterator_state = {
         'loader': train_loader,
         'device': device,
         'non_blocking': non_blocking,
         'prefetch_enabled': cuda_prefetch,
         'queue_size': cuda_prefetch_queue_size,
+        'batch_transform': batch_transform,
         'enabled': dataloader_restart_enabled,
         'max_restarts': dataloader_max_restarts,
         'restarts': 0,
@@ -583,6 +1014,7 @@ def train_epoch_il(
         non_blocking,
         cuda_prefetch,
         cuda_prefetch_queue_size,
+        batch_transform,
     )
     processed_batches = 0
     expected_batches = len(train_loader)
@@ -613,6 +1045,16 @@ def train_epoch_il(
             total_moves = batch_data.get('total_moves', None)
             policy_indices = batch_data.get('policy_indices', None)
             policy_values = batch_data.get('policy_values', None)
+            soft_policy_row_indices = batch_data.get(
+                '_il_soft_policy_row_indices', None
+            )
+            soft_policy_row_mask = batch_data.get('_il_soft_policy_row_mask', None)
+            reply_action_indices = batch_data.get('reply_action_indices', None)
+            reply_target_indices = batch_data.get('reply_target_indices', None)
+            reply_policy_row_indices = batch_data.get(
+                '_il_reply_policy_row_indices', None
+            )
+            reply_policy_row_mask = batch_data.get('_il_reply_policy_row_mask', None)
             value_wdl = batch_data.get('value_wdl', None)
             occurrence_count = batch_data.get('occurrence_count', None)
             sample_weight = batch_data.get('sample_weight', None)
@@ -634,6 +1076,12 @@ def train_epoch_il(
             total_moves = None
             policy_indices = None
             policy_values = None
+            soft_policy_row_indices = None
+            soft_policy_row_mask = None
+            reply_action_indices = None
+            reply_target_indices = None
+            reply_policy_row_indices = None
+            reply_policy_row_mask = None
             value_wdl = None
             occurrence_count = None
             sample_weight = None
@@ -658,6 +1106,30 @@ def train_epoch_il(
             policy_indices = policy_indices.to(device, non_blocking=non_blocking)
         if policy_values is not None:
             policy_values = policy_values.to(device, non_blocking=non_blocking)
+        if soft_policy_row_indices is not None:
+            soft_policy_row_indices = soft_policy_row_indices.to(
+                device=device, dtype=torch.long, non_blocking=non_blocking
+            )
+        if soft_policy_row_mask is not None:
+            soft_policy_row_mask = soft_policy_row_mask.to(
+                device=device, dtype=torch.bool, non_blocking=non_blocking
+            )
+        if reply_action_indices is not None:
+            reply_action_indices = reply_action_indices.to(
+                device=device, dtype=torch.long, non_blocking=non_blocking
+            )
+        if reply_target_indices is not None:
+            reply_target_indices = reply_target_indices.to(
+                device=device, dtype=torch.long, non_blocking=non_blocking
+            )
+        if reply_policy_row_indices is not None:
+            reply_policy_row_indices = reply_policy_row_indices.to(
+                device=device, dtype=torch.long, non_blocking=non_blocking
+            )
+        if reply_policy_row_mask is not None:
+            reply_policy_row_mask = reply_policy_row_mask.to(
+                device=device, dtype=torch.bool, non_blocking=non_blocking
+            )
         if value_wdl is not None:
             value_wdl = value_wdl.to(device, non_blocking=non_blocking)
         if occurrence_count is not None:
@@ -670,14 +1142,23 @@ def train_epoch_il(
             value_sample_weight = value_sample_weight.to(device, non_blocking=non_blocking)
         if moves_left_log is not None:
             moves_left_log = moves_left_log.to(device, non_blocking=non_blocking)
+
         if policy_mass_kept is not None:
             policy_mass_kept = policy_mass_kept.to(device, non_blocking=non_blocking)
 
-        boards, moves, policy_indices = _maybe_augment_il_batch(
+        (
+            boards,
+            moves,
+            policy_indices,
+            reply_action_indices,
+            reply_target_indices,
+        ) = _maybe_augment_il_batch(
             boards,
             moves,
             policy_indices,
             config,
+            reply_action_indices=reply_action_indices,
+            reply_target_indices=reply_target_indices,
         )
         
 
@@ -726,32 +1207,54 @@ def train_epoch_il(
                             - move_indices.reshape(-1).to(dtype=torch.float32),
                             min=0.0,
                         )
+            if reply_action_indices is not None and reply_target_indices is not None:
+                targets['reply_action_indices'] = reply_action_indices
+                targets['reply_target_indices'] = reply_target_indices
 
-            if v10_aux_enabled:
-                training_outputs = model(
-                    boards,
-                    apply_log_softmax=False,
-                    return_moves_left=True,
-                    return_training_aux=True,
+            prepared_soft_target = None
+            if (
+                v10_aux_enabled
+                and soft_policy_loss_weight > 0.0
+                and targets.get('policy_indices') is not None
+                and targets.get('policy_values') is not None
+            ):
+                prepared_soft_target = prepare_il_soft_policy_objective_target(
+                    targets,
+                    soft_policy_row_indices,
+                    soft_policy_row_mask,
+                    soft_policy_temperature,
                 )
-                if not isinstance(training_outputs, dict):
-                    raise TypeError("V10 return_training_aux=True must return a mapping")
-                main_predictions = _branch_predictions(training_outputs['main'])
-                bn_predictions = _branch_predictions(training_outputs['bn'])
-            else:
-                policy_pred, value_pred, moves_left_pred = model(
-                    boards,
-                    apply_log_softmax=False,
-                    return_moves_left=True,
+
+            batch_objective = (
+                compiled_diagnostic_objective
+                if (
+                    batch_idx == 0
+                    and run_task_gradient_probe
+                    and compiled_diagnostic_objective is not None
                 )
-                main_predictions = {
-                    'policy': policy_pred,
-                    'moves_left': moves_left_pred,
-                    'value': value_pred,
-                }
-            policy_pred = main_predictions['policy']
-            value_pred = main_predictions['value']
-            moves_left_pred = main_predictions['moves_left']
+                else compiled_train_objective
+            )
+            objective_result = batch_objective(
+                boards,
+                targets,
+                soft_policy_row_indices,
+                prepared_soft_target,
+                reply_policy_row_indices,
+                reply_policy_row_mask,
+            )
+            (
+                loss,
+                policy_pred,
+                value_pred,
+                moves_left_pred,
+                scalar_metrics,
+                policy_objective,
+                value_objective,
+                bn_branch_loss,
+                soft_policy_aux_loss,
+                reply_policy_aux_loss,
+            ) = objective_result
+            optimization_loss = loss
 
             # đź”Ť DIAGNOSTIC: Print WDL predictions for first batch
             if show_batch0_diagnostics and first_batch_predictions and batch_idx == 0:
@@ -771,83 +1274,30 @@ def train_epoch_il(
                 first_batch_predictions = False
                 
 
-            # Keep the unweighted inference-head metrics comparable with
-            # validation; optimize both V10 branches and the training-only soft
-            # policy heads through the separate `loss` tensor.
-            main_loss, loss_dict = criterion(main_predictions, targets)
-            loss = main_loss
-            policy_objective = loss_dict.pop('_policy_objective')
-            value_objective = loss_dict.pop('_value_objective')
-            optimization_loss = main_loss
-            bn_branch_loss = torch.zeros((), device=main_loss.device, dtype=main_loss.dtype)
-            soft_policy_aux_loss = torch.zeros((), device=main_loss.device, dtype=main_loss.dtype)
-
-            if v10_aux_enabled:
-                bn_loss, bn_loss_dict = criterion(
-                    bn_predictions,
-                    targets,
-                    include_scalar_metrics=False,
-                )
-                bn_policy_objective = bn_loss_dict.pop('_policy_objective')
-                bn_value_objective = bn_loss_dict.pop('_value_objective')
-                main_weight = 1.0 - bn_head_loss_weight
-                supervised_objective = main_loss * main_weight + bn_loss * bn_head_loss_weight
-                policy_objective = (
-                    policy_objective * main_weight
-                    + bn_policy_objective * bn_head_loss_weight
-                )
-                value_objective = (
-                    value_objective * main_weight
-                    + bn_value_objective * bn_head_loss_weight
-                )
-                bn_branch_loss = bn_loss.detach()
-
-                if (
-                    soft_policy_loss_weight > 0.0
-                    and policy_indices is not None
-                    and policy_values is not None
-                ):
-                    soft_target = (policy_indices, policy_values)
-                    prepared_soft_target = prepare_legal_masked_soft_policy_target(
-                        training_outputs['soft_policy'],
-                        soft_target,
-                        row_weights=policy_sample_weight,
-                        temperature=soft_policy_temperature,
-                    )
-                    main_soft_loss, _, _ = legal_masked_soft_policy_loss_from_prepared(
-                        training_outputs['soft_policy'], prepared_soft_target
-                    )
-                    bn_soft_loss, _, _ = legal_masked_soft_policy_loss_from_prepared(
-                        training_outputs['bn_soft_policy'], prepared_soft_target
-                    )
-                    soft_policy_aux_loss = (
-                        main_soft_loss * main_weight
-                        + bn_soft_loss * bn_head_loss_weight
-                    )
-                    policy_objective = (
-                        policy_objective + soft_policy_aux_loss * soft_policy_loss_weight
-                    )
-
-                optimization_loss = (
-                    supervised_objective
-                    + soft_policy_aux_loss * soft_policy_loss_weight
-                )
-                loss = optimization_loss
-
-        if batch_idx == 0:
-            task_gradient_diagnostics = _task_gradient_probe(
-                policy_objective,
-                value_objective,
-                model,
+        # The diagnostic graph is compiled without donated buffers. PyTorch
+        # still has a runtime guard for retained AOT backward graphs, so scope
+        # its config exception to this one diagnostic batch only.
+        with _il_retained_gradient_runtime_context(
+            enabled=(
+                batch_idx == 0
+                and run_task_gradient_probe
+                and compiled_diagnostic_objective is not None
             )
+        ):
+            if batch_idx == 0 and run_task_gradient_probe:
+                task_gradient_diagnostics = _task_gradient_probe(
+                    policy_objective,
+                    value_objective,
+                    model,
+                )
 
-        if profile_enabled:
-            _sync()
-            timers['forward'] += time.perf_counter() - t0
-            t0 = time.perf_counter()
+            if profile_enabled:
+                _sync()
+                timers['forward'] += time.perf_counter() - t0
+                t0 = time.perf_counter()
 
-        # Backward pass
-        scaler.scale(loss).backward()
+            # Backward pass
+            scaler.scale(loss).backward()
 
         if profile_enabled:
             _sync()
@@ -855,17 +1305,53 @@ def train_epoch_il(
             t0 = time.perf_counter()
         
         # Gradient clipping
-        grad_clip = float(config['imitation_learning'].get('grad_clip', 1.0) or 0.0)
         scaler.unscale_(optimizer)
+        policy_bias_grad_stats = None
+        if v10_aux_enabled:
+            policy_layer = getattr(
+                _unwrap_model_for_training_capabilities(model),
+                'policy_logits_conv',
+                None,
+            )
+            policy_bias = getattr(policy_layer, 'bias', None)
+            policy_bias_grad = getattr(policy_bias, 'grad', None)
+            if policy_bias_grad is not None:
+                preclip_bias_grad = policy_bias_grad.detach().float()
+                policy_bias_grad_stats = (
+                    preclip_bias_grad.sum(),
+                    preclip_bias_grad.abs().sum(),
+                )
         if batch_idx == 0:
             gradient_family_norms = _gradient_family_norms(model)
-        clip_limit = grad_clip if grad_clip > 0.0 else float('inf')
         total_grad_norm_tensor = torch.nn.utils.clip_grad_norm_(model.parameters(), clip_limit)
-        total_grad_norm = float(total_grad_norm_tensor.detach().item())
-        clip_scale = min(1.0, clip_limit / max(total_grad_norm, 1.0e-12))
-        grad_total_norm_sum += total_grad_norm
-        grad_clip_scale_sum += clip_scale
-        grad_clipped_batches += int(clip_scale < 1.0 - 1.0e-6)
+        scaler_overflow = False
+        if v10_aux_enabled:
+            try:
+                if policy_bias_grad_stats is None:
+                    raise ILTrainingStabilityError(
+                        f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
+                        "before optimizer update: main policy-bias gradient is missing."
+                    )
+                scaler_overflow = _check_il_training_batch_stability(
+                    loss,
+                    scalar_metrics,
+                    total_grad_norm_tensor,
+                    epoch,
+                    batch_idx,
+                    optimizer.param_groups[0]['lr'],
+                    allow_scaler_overflow=bool(scaler.is_enabled()),
+                    main_policy_bias_grad_stats=policy_bias_grad_stats,
+                )
+            except ILTrainingStabilityError as exc:
+                diagnostics = _format_il_stability_batch_diagnostics(
+                    policy_pred, boards, targets
+                )
+                raise ILTrainingStabilityError(f"{exc} Batch evidence: {diagnostics}") from exc
+        telemetry.append(
+            scalar_metrics,
+            total_grad_norm_tensor,
+            grad_scaler_skipped=scaler_overflow,
+        )
 
         if log_grad_diagnostics and not grad_diag_logged:
             trainable_tensors = 0
@@ -902,8 +1388,15 @@ def train_epoch_il(
                 })
             grad_diag_logged = True
         
-        scaler.step(optimizer)
-        scaler.update()
+        if scaler_overflow:
+            # Do not step on a non-finite norm; manually back off even when
+            # GradScaler did not detect per-tensor overflow during unscale_.
+            scaler.update(
+                new_scale=scaler.get_scale() * scaler.get_backoff_factor()
+            )
+        else:
+            scaler.step(optimizer)
+            scaler.update()
         
         if profile_enabled:
             _sync()
@@ -955,13 +1448,10 @@ def train_epoch_il(
             )
         
         # Accumulate losses
-        total_loss += loss_dict['total']
-        total_policy_loss += loss_dict['policy']
-        total_value_loss += loss_dict['value']
-        total_moves_left_loss += loss_dict.get('moves_left', 0.0)
         optimization_batch = optimization_loss.detach().float()
         bn_batch = bn_branch_loss.detach().float()
         soft_batch = soft_policy_aux_loss.detach().float()
+        reply_batch = reply_policy_aux_loss.detach().float()
         total_optimization_objective = (
             optimization_batch
             if total_optimization_objective is None
@@ -975,14 +1465,20 @@ def train_epoch_il(
             if total_soft_policy_aux_loss is None
             else total_soft_policy_aux_loss + soft_batch
         )
+        total_reply_policy_aux_loss = (
+            reply_batch
+            if total_reply_policy_aux_loss is None
+            else total_reply_policy_aux_loss + reply_batch
+        )
         
         # Update progress bar less often; formatting and terminal writes are
         # surprisingly expensive with very large IL batches.
         if batch_idx % progress_interval == 0 or batch_idx == len(train_loader) - 1:
+            telemetry.flush()
             pbar.set_postfix({
-                'loss': f'{total_loss / (batch_idx + 1):.4f}',
-                'policy': f'{total_policy_loss / (batch_idx + 1):.4f}',
-                'value': f'{total_value_loss / (batch_idx + 1):.4f}',
+                'loss': f'{telemetry.loss_totals["total"] / (batch_idx + 1):.4f}',
+                'policy': f'{telemetry.loss_totals["policy"] / (batch_idx + 1):.4f}',
+                'value': f'{telemetry.loss_totals["value"] / (batch_idx + 1):.4f}',
             })
             if progress_callback is not None:
                 progress_callback()
@@ -995,6 +1491,7 @@ def train_epoch_il(
             batch_count += 1
             data_timer_start = time.perf_counter()
     pbar.close()
+    telemetry.flush()
     
     # Step scheduler once per epoch (if enabled by caller).
     if scheduler is not None and step_scheduler:
@@ -1004,10 +1501,10 @@ def train_epoch_il(
     n = max(1, processed_batches)
     
     losses = {
-        'total': total_loss / n,
-        'policy': total_policy_loss / n,
-        'value': total_value_loss / n,
-        'moves_left': total_moves_left_loss / n,
+        'total': telemetry.loss_totals['total'] / n,
+        'policy': telemetry.loss_totals['policy'] / n,
+        'value': telemetry.loss_totals['value'] / n,
+        'moves_left': telemetry.loss_totals['moves_left'] / n,
         'optimization_total': (
             float(total_optimization_objective.item()) / n
             if total_optimization_objective is not None else 0.0
@@ -1021,12 +1518,18 @@ def train_epoch_il(
             float(total_soft_policy_aux_loss.item()) / n
             if total_soft_policy_aux_loss is not None else 0.0
         )
+        losses['reply_policy_aux'] = (
+            float(total_reply_policy_aux_loss.item()) / n
+            if total_reply_policy_aux_loss is not None else 0.0
+        )
     
+    validate_il_epoch_losses(losses, 'training', enabled=v10_aux_enabled)
     metrics = metrics_calc.compute()
     metrics.update({
-        'grad_total_norm': grad_total_norm_sum / n,
-        'grad_clip_fraction': grad_clipped_batches / n,
-        'grad_clip_scale_mean': grad_clip_scale_sum / n,
+        'grad_total_norm': telemetry.grad_total_norm_sum / n,
+        'grad_clip_fraction': telemetry.grad_clipped_batches / n,
+        'grad_clip_scale_mean': telemetry.grad_clip_scale_sum / n,
+        'grad_scaler_skipped_batches': telemetry.grad_scaler_skipped_batches,
         'grad_backbone_norm': gradient_family_norms['backbone'],
         'grad_policy_head_norm': gradient_family_norms['policy'],
         'grad_value_head_norm': gradient_family_norms['value'],
@@ -1065,21 +1568,25 @@ def train_epoch_il(
     return losses, metrics, profile_stats
 
 
-def evaluate_il(model, val_loader, config, device, non_blocking_transfer=True):
+def evaluate_il(
+    model,
+    val_loader,
+    config,
+    device,
+    non_blocking_transfer=True,
+    compiled_evaluation_objective=None,
+):
     """
     Evaluate model with WDL value head
     
     Identical to train_epoch_il but without gradient updates
     """
     model.eval()
+    v10_aux_enabled = _supports_training_aux(model)
+    if compiled_evaluation_objective is None:
+        compiled_evaluation_objective = ILEvaluationObjective(model, config)
     
-    # WDL-only path
-    criterion = CombinedLoss(config)
-    
-    total_loss = 0
-    total_policy_loss = 0
-    total_value_loss = 0
-    total_moves_left_loss = 0
+    telemetry = _DeferredILTelemetry()
     
     metrics_calc = MetricsCalculator()
     
@@ -1197,18 +1704,6 @@ def evaluate_il(model, val_loader, config, device, non_blocking_transfer=True):
                 policy_mass_kept = policy_mass_kept.to(device, non_blocking=non_blocking)
             
             with torch.amp.autocast('cuda', enabled=use_amp, dtype=amp_dtype):
-                policy_pred, value_pred, moves_left_pred = model(
-                    boards,
-                    apply_log_softmax=False,
-                    return_moves_left=True,
-                )
-                
-                predictions = {
-                    'policy': policy_pred,
-                    'moves_left': moves_left_pred,
-                    'value': value_pred,
-                }
-                    
                 targets = {
                     'moves': moves,
                     'values': outcomes,
@@ -1236,12 +1731,17 @@ def evaluate_il(model, val_loader, config, device, non_blocking_transfer=True):
                                 min=0.0,
                             )
                     
-                loss, loss_dict = criterion(predictions, targets)
-            
-            total_loss += loss_dict['total']
-            total_policy_loss += loss_dict['policy']
-            total_value_loss += loss_dict['value']
-            total_moves_left_loss += loss_dict.get('moves_left', 0.0)
+                (
+                    loss,
+                    policy_pred,
+                    value_pred,
+                    moves_left_pred,
+                    scalar_metrics,
+                ) = compiled_evaluation_objective(
+                    boards,
+                    targets,
+                )
+            telemetry.append(scalar_metrics)
             
             if batch_idx % metrics_interval == 0 or batch_idx == len(val_loader) - 1:
                 metrics_calc.update(
@@ -1283,17 +1783,21 @@ def evaluate_il(model, val_loader, config, device, non_blocking_transfer=True):
                 )
             eval_pbar.update(1)
             processed_batches += 1
+            if processed_batches % metrics_interval == 0:
+                telemetry.flush()
         eval_pbar.close()
+        telemetry.flush()
     
     n = max(1, processed_batches)
     
     losses = {
-        'total': total_loss / n,
-        'policy': total_policy_loss / n,
-        'value': total_value_loss / n,
-        'moves_left': total_moves_left_loss / n,
+        'total': telemetry.loss_totals['total'] / n,
+        'policy': telemetry.loss_totals['policy'] / n,
+        'value': telemetry.loss_totals['value'] / n,
+        'moves_left': telemetry.loss_totals['moves_left'] / n,
     }
-    
+    validate_il_epoch_losses(losses, 'validation', enabled=v10_aux_enabled)
+
     metrics = metrics_calc.compute()
     
     return losses, metrics

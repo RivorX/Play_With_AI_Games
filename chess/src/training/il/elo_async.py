@@ -41,6 +41,7 @@ def _snapshot_model_state_cpu(model):
 def _async_elo_worker(
     epoch_num,
     model_state_cpu,
+    model_spec,
     config_snapshot,
     elo_config_snapshot,
     worker_device_str,
@@ -72,7 +73,14 @@ def _async_elo_worker(
         if worker_device.type == "cpu":
             worker_config["hardware"]["use_compile"] = False
 
-        worker_model = create_model(worker_config).to(worker_device)
+        # The run config may contain a resumed checkpoint's filename tag (for
+        # example ``latest``), which is not the architecture contract. Preserve
+        # the exact immutable contract from the training model when rebuilding
+        # the background Elo copy.
+        worker_model = create_model(
+            worker_config,
+            model_spec=model_spec,
+        ).to(worker_device)
         worker_model = worker_model.to(memory_format=torch.channels_last)
         worker_model.load_state_dict(model_state_cpu)
         worker_model.eval()
@@ -359,6 +367,7 @@ class ILEloCoordinator:
             args=(
                 epoch_num,
                 payload["model_state_cpu"],
+                payload["model_spec"],
                 payload["worker_config"],
                 payload["worker_elo_cfg"],
                 payload["worker_device_str"],
@@ -409,6 +418,9 @@ class ILEloCoordinator:
             self._clear_finished_worker()
 
         model_state_cpu = _snapshot_model_state_cpu(self.model)
+        model_spec = copy.deepcopy(getattr(self.model, "model_spec", None))
+        if not isinstance(model_spec, dict):
+            raise ValueError("Async IL Elo requires the training model's model_spec")
         worker_config = copy.deepcopy(self.config)
         worker_elo_cfg = dict(self.elo_config)
         worker_elo_cfg.setdefault("prioritize_training", True)
@@ -423,6 +435,7 @@ class ILEloCoordinator:
         payload = {
             "epoch": int(epoch_num),
             "model_state_cpu": model_state_cpu,
+            "model_spec": model_spec,
             "worker_config": worker_config,
             "worker_elo_cfg": worker_elo_cfg,
             "worker_device_str": self.async_device.type,

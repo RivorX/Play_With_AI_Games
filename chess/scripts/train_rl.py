@@ -4405,6 +4405,8 @@ def play_games_parallel_mcts(
                                     search_simulations_effective = packed.get('search_simulations_effective')
                                     search_simulations_fresh = packed.get('search_simulations_fresh')
                                     search_visits_inherited_credit = packed.get('search_visits_inherited_credit')
+                                    reply_action_indices = packed.get('reply_action_indices')
+                                    reply_targets = packed.get('reply_targets')
                                     values = packed.get('values')
                                     chunk_positions = int(packed.get('num_positions', 0) or 0)
                                     if (
@@ -4446,6 +4448,8 @@ def play_games_parallel_mcts(
                                             search_simulations_effective=search_simulations_effective,
                                             search_simulations_fresh=search_simulations_fresh,
                                             search_visits_inherited_credit=search_visits_inherited_credit,
+                                            reply_action_indices=reply_action_indices,
+                                            reply_targets=reply_targets,
                                         )
                                     queue_total_positions += chunk_positions
                                     if values is not None:

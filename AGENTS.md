@@ -9,3 +9,5 @@
 
 - Dla małych, prostych zmian nie dodawaj ani nie uruchamiaj testów. Wystarczy przegląd zmienionego kodu lub diffu.
 - Testy stosuj przy większych zmianach lub istotnym ryzyku błędu; dobieraj ich zakres proporcjonalnie do zmiany.
+- Przed porównaniem jakości lub wydajności z baseline upewnij się, że porównywane implementacje są poprawnie i optymalnie zaprogramowane dla danego zadania, aby wynik nie wynikał z zaniedbań implementacyjnych.
+- Po zakończeniu weryfikacji usuwaj utworzone przez siebie pliki testów i tymczasowe artefakty testowe. Nie usuwaj istniejących testów projektu.

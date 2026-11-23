@@ -2,6 +2,7 @@
 
 import csv
 import shutil
+from math import isfinite
 from pathlib import Path
 
 import matplotlib
@@ -69,11 +70,16 @@ class ILLoggerMixin:
         if not rows:
             return False
 
-        header = list(rows[0])
-        epoch_idx = header.index('epoch') if 'epoch' in header else None
+        source_header = list(rows[0])
+        epoch_idx = source_header.index('epoch') if 'epoch' in source_header else None
         if epoch_idx is None:
             return False
 
+        _, current_rows = _read_csv_rows_preserving_metadata(self.csv_path)
+        current_header = list(current_rows[0]) if current_rows else []
+        # Keep the active logger schema so newly written rows still align when
+        # the selected history CSV predates recently added metrics.
+        header = current_header or source_header
         kept_rows = []
         for raw_row in rows[1:]:
             row = list(raw_row)
@@ -84,16 +90,15 @@ class ILLoggerMixin:
             except (TypeError, ValueError):
                 continue
             if epoch_value <= completed_epoch:
-                kept_rows.append(row)
+                source_values = dict(zip(source_header, row))
+                kept_rows.append([source_values.get(column, '') for column in header])
 
         if not kept_rows:
             return False
 
         # Older runs predate optimizer telemetry.  Extend both the copied
         # header and historical rows so resumed epochs remain column-aligned.
-        missing_gradient_columns = [
-            column for column in IL_GRADIENT_COLUMNS if column not in header
-        ]
+        missing_gradient_columns = [column for column in IL_GRADIENT_COLUMNS if column not in header]
         if missing_gradient_columns:
             old_width = len(header)
             header.extend(missing_gradient_columns)
@@ -109,7 +114,9 @@ class ILLoggerMixin:
 
         self.resume_source_csv_path = str(source_csv_path)
         self.resume_source_summary = _metadata_json_payload(metadata_rows, _CSV_RUN_SUMMARY_METADATA_KEY)
-        resume_payload = _metadata_json_payload(metadata_rows, _CSV_RESUME_METADATA_KEY) or {}
+        resume_payload = _metadata_json_payload(metadata_rows, _CSV_RESUME_METADATA_KEY)
+        if not isinstance(resume_payload, dict):
+            resume_payload = {}
         self.resume_history_epoch = completed_epoch
         self._reset_il_plot_storage()
 
@@ -132,8 +139,14 @@ class ILLoggerMixin:
         for marker in resume_payload.get('final_elo_markers') or []:
             if not isinstance(marker, dict):
                 continue
+            try:
+                marker_epoch = int(float(marker.get('epoch')))
+            except (TypeError, ValueError):
+                continue
+            if marker_epoch < 1 or marker_epoch > completed_epoch:
+                continue
             self.record_il_mode_elo(
-                marker.get('epoch'),
+                marker_epoch,
                 marker.get('elo'),
                 mode=marker.get('mode', 'nn'),
                 simulations=marker.get('simulations', 0),
@@ -150,6 +163,8 @@ class ILLoggerMixin:
                 try:
                     completed = int(marker.get('completed_epoch'))
                 except (TypeError, ValueError):
+                    continue
+                if completed < 1 or completed > completed_epoch:
                     continue
                 self.add_resume_marker(completed, marker.get('label'))
         self.add_resume_marker(completed_epoch)
@@ -211,58 +226,19 @@ class ILLoggerMixin:
         for row in rows:
             epoch = _csv_int(row, 'epoch')
             if epoch is None:
-                epoch_text = str(row.get('epoch', '')).strip().upper()
-                if epoch_text == 'SWA':
-                    swa_epoch = self.estimated_elos[-1][0] if self.estimated_elos else (self.iterations[-1] if self.iterations else 0)
-                    swa_nn_elo = _csv_float(row, 'estimated_elo_nn')
-                    swa_mcts_elo = _csv_float(row, 'estimated_elo_mcts')
-                    legacy_swa_elo = _csv_float(row, 'estimated_elo')
-                    self.swa_metrics = {
-                        'epoch': swa_epoch,
-                        'val_loss': _csv_float(row, 'val_loss'),
-                        'val_policy_loss': _csv_float(row, 'val_policy_loss'),
-                        'val_value_loss': _csv_float(row, 'val_value_loss'),
-                        'top1': _csv_float(row, 'val_policy_top1'),
-                        'top3': _csv_float(row, 'val_policy_top3'),
-                        'mae': _csv_float(row, 'val_value_mae'),
-                        'wdl_acc': _csv_float(row, 'val_value_wdl_acc'),
-                        'wdl_ce': _csv_float(row, 'val_value_wdl_ce'),
-                    }
-                    if swa_nn_elo is not None:
-                        self.swa_metrics['elo'] = swa_nn_elo
-                        self.swa_elo_info = (swa_epoch, swa_nn_elo)
-                        self.record_il_mode_elo(
-                            swa_epoch,
-                            swa_nn_elo,
-                            mode='nn',
-                            label=str(row.get('estimated_elo_nn_label') or 'SWA final NN'),
-                            update_csv=False,
-                        )
-                    elif legacy_swa_elo is not None:
-                        self.swa_metrics['elo_mcts'] = legacy_swa_elo
-                        self.swa_elo_info = (swa_epoch, legacy_swa_elo)
-                    if swa_mcts_elo is not None:
-                        self.swa_metrics['elo_mcts'] = swa_mcts_elo
-                        self.record_il_mode_elo(
-                            swa_epoch,
-                            swa_mcts_elo,
-                            mode='mcts',
-                            simulations=_csv_int(row, 'estimated_elo_mcts_simulations', 0),
-                            label=str(row.get('estimated_elo_mcts_label') or 'SWA final MCTS'),
-                            update_csv=False,
-                        )
+                # Ignore legacy non-epoch rows (including old epoch=SWA rows).
                 continue
             self.iterations.append(epoch)
-            self.train_losses.append(_csv_float(row, 'train_loss', 0.0))
-            self.train_policy_losses.append(_csv_float(row, 'train_policy_loss', 0.0))
-            self.train_value_losses.append(_csv_float(row, 'train_value_loss', 0.0))
-            self.train_moves_left_losses.append(_csv_float(row, 'train_moves_left_loss', 0.0))
+            self.train_losses.append(_csv_float(row, 'train_loss'))
+            self.train_policy_losses.append(_csv_float(row, 'train_policy_loss'))
+            self.train_value_losses.append(_csv_float(row, 'train_value_loss'))
+            self.train_moves_left_losses.append(_csv_float(row, 'train_moves_left_loss'))
             if _csv_float(row, 'val_loss') is not None:
                 self.val_iterations.append(epoch)
-                self.val_losses.append(_csv_float(row, 'val_loss', 0.0))
-                self.val_policy_losses.append(_csv_float(row, 'val_policy_loss', 0.0))
-                self.val_value_losses.append(_csv_float(row, 'val_value_loss', 0.0))
-                self.val_moves_left_losses.append(_csv_float(row, 'val_moves_left_loss', 0.0))
+                self.val_losses.append(_csv_float(row, 'val_loss'))
+                self.val_policy_losses.append(_csv_float(row, 'val_policy_loss'))
+                self.val_value_losses.append(_csv_float(row, 'val_value_loss'))
+                self.val_moves_left_losses.append(_csv_float(row, 'val_moves_left_loss'))
             for attr, col in [
                 ('train_policy_top1', 'train_policy_top1'),
                 ('train_policy_top3', 'train_policy_top3'),
@@ -306,7 +282,7 @@ class ILLoggerMixin:
                 ('train_soft_policy_mass_kept_avg', 'train_soft_policy_mass_kept_avg'),
                 ('train_soft_policy_mass_kept_min', 'train_soft_policy_mass_kept_min'),
             ]:
-                getattr(self, attr).append(_csv_float(row, col, 0.0))
+                getattr(self, attr).append(_csv_float(row, col))
             self._ensure_il_gradient_storage()
             for key, column in zip(IL_GRADIENT_METRIC_KEYS, IL_GRADIENT_COLUMNS):
                 getattr(self, f'train_{key}').append(_csv_float(row, column, None))
@@ -375,7 +351,7 @@ class ILLoggerMixin:
                     ('val_soft_policy_mass_kept_avg', 'val_soft_policy_mass_kept_avg'),
                     ('val_soft_policy_mass_kept_min', 'val_soft_policy_mass_kept_min'),
                 ]:
-                    getattr(self, attr).append(_csv_float(row, col, 0.0))
+                    getattr(self, attr).append(_csv_float(row, col))
 
             nn_elo = _csv_float(row, 'estimated_elo_nn')
             mcts_elo = _csv_float(row, 'estimated_elo_mcts')
@@ -406,10 +382,6 @@ class ILLoggerMixin:
                     else:
                         nn_label = 'NN'
                 nn_marker_epoch = epoch
-                if self.estimated_elos and any(token in nn_label.lower() for token in ('best', 'final', 'swa')):
-                    latest_regular_epoch = int(self.estimated_elos[-1][0])
-                    if int(epoch) > latest_regular_epoch:
-                        nn_marker_epoch = latest_regular_epoch
                 self.record_il_mode_elo(
                     nn_marker_epoch,
                     nn_elo,
@@ -430,10 +402,6 @@ class ILLoggerMixin:
                     else:
                         mcts_label = 'MCTS'
                 mcts_marker_epoch = epoch
-                if self.estimated_elos and any(token in mcts_label.lower() for token in ('best', 'final', 'swa')):
-                    latest_regular_epoch = int(self.estimated_elos[-1][0])
-                    if int(epoch) > latest_regular_epoch:
-                        mcts_marker_epoch = latest_regular_epoch
                 self.record_il_mode_elo(
                     mcts_marker_epoch,
                     mcts_elo,
@@ -457,7 +425,11 @@ class ILLoggerMixin:
                     sim_entry["elo"],
                     mode="mcts",
                     simulations=simulations,
-                    label=f"Final MCTS @{simulations}",
+                    label=(
+                        f"Best MCTS @{simulations}"
+                        if "best" in str(row.get('estimated_elo_mcts_label') or '').lower()
+                        else f"Final MCTS @{simulations}"
+                    ),
                     update_csv=False,
                     std_error=sim_entry.get("se"),
                     ci95=sim_entry.get("ci95"),
@@ -637,173 +609,62 @@ class ILLoggerMixin:
         if self.resume_source_csv_path is not None or self.resume_markers:
             self._write_resume_metadata()
 
-    def record_swa_metrics(self, val_loss=None, top1=None, top3=None,
-                            mae=None, mae_weighted=None,
-                            val_policy_loss=None, val_value_loss=None,
-                            wdl_acc=None, wdl_ce=None,
-                            elo=None, epoch=None):
-        """Store full SWA evaluation metrics for the summary table and CSV.
-
-        Writes a dedicated row with epoch='SWA' to the CSV file so metrics
-        survive script restarts and can be auto-loaded by regen_plot.py.
-        """
-        if self.mode != "il":
-            return
-
-        def _f(v):
-            try:
-                f = float(v)
-                return None if (f != f) else f  # NaN guard
-            except (TypeError, ValueError):
-                return None
-
-        if self.swa_metrics is None:
-            self.swa_metrics = {}
-        m = self.swa_metrics
-        if epoch is not None:
-            try:
-                m['epoch'] = int(epoch)
-            except (TypeError, ValueError):
-                pass
-        for k, v in [('val_loss', val_loss), ('top1', top1), ('top3', top3),
-                     ('mae', mae), ('mae_weighted', mae_weighted),
-                     ('val_policy_loss', val_policy_loss),
-                     ('val_value_loss', val_value_loss),
-                     ('wdl_acc', wdl_acc), ('wdl_ce', wdl_ce), ('elo', elo)]:
-            fv = _f(v)
-            if fv is not None:
-                m[k] = fv
-        # Keep swa_elo_info in sync.
-        if 'elo' in m and 'epoch' in m:
-            self.swa_elo_info = (m['epoch'], m['elo'])
-
-        # Write / overwrite the dedicated SWA row in the CSV
-        self._write_swa_csv_row()
-
-    def _write_swa_csv_row(self):
-        """Upsert an 'epoch=SWA' row at the end of the CSV with current swa_metrics."""
-        if not self.swa_metrics:
-            return
-        m = self.swa_metrics
-
-        def _s(v, fmt=None):
-            if v is None:
-                return ''
-            try:
-                fv = float(v)
-                if fv != fv:  # NaN
-                    return ''
-                return str(round(fv, 6)) if fmt is None else fmt.format(fv)
-            except (TypeError, ValueError):
-                return ''
-
-        try:
-            metadata_rows, rows = _read_csv_rows_preserving_metadata(self.csv_path)
-        except Exception:
-            return
-
-        if not rows:
-            return
-        header = rows[0]
-        for col in (
-            'estimated_elo_nn', 'estimated_elo_nn_se',
-            'estimated_elo_nn_ci95_low', 'estimated_elo_nn_ci95_high',
-            'estimated_elo_mcts', 'estimated_elo_mcts_se',
-            'estimated_elo_mcts_ci95_low', 'estimated_elo_mcts_ci95_high',
-            'estimated_elo_mcts_simulations',
-            'estimated_elo_mcts_by_simulations',
-            'estimated_elo_nn_label', 'estimated_elo_mcts_label',
-        ):
-            if col not in header:
-                header.append(col)
-                for existing_row in rows[1:]:
-                    existing_row.append('')
-
-        # Build a full-width row (all train cols empty, val cols from swa_metrics)
-        col_map = {name: i for i, name in enumerate(header)}
-        row = [''] * len(header)
-        row[0] = 'SWA'  # epoch marker
-
-        def _set(col_name, value):
-            if col_name in col_map and value not in ('', None):
-                row[col_map[col_name]] = value
-
-        _set('val_loss',          _s(m.get('val_loss')))
-        _set('val_policy_loss',   _s(m.get('val_policy_loss')))
-        _set('val_value_loss',    _s(m.get('val_value_loss')))
-        _set('val_policy_top1',   _s(m.get('top1')))
-        _set('val_policy_top3',   _s(m.get('top3')))
-        _set('val_value_mae',     _s(m.get('mae')))
-        _set('val_value_wdl_acc', _s(m.get('wdl_acc')))
-        _set('val_value_wdl_ce',  _s(m.get('wdl_ce')))
-        _set('estimated_elo_nn',  _s(m.get('elo'), '{:.0f}'))
-        if m.get('elo') is not None:
-            _set('estimated_elo_nn_label', 'SWA final NN')
-
-        # Remove any existing SWA row, then append new one
-        data_rows = [r for r in rows[1:] if not r or r[0] != 'SWA']
-        data_rows.append(row)
-
-        try:
-            with open(self.csv_path, 'w', newline='') as f:
-                writer = csv.writer(f)
-                writer.writerows(metadata_rows)
-                writer.writerow(header)
-                writer.writerows(data_rows)
-        except Exception:
-            pass
-
     def _il_elo_visual_data(self):
-        """Return Elo data with SWA-only records removed from the dashboard."""
-        swa_epoch = None
-        swa_elo = None
-        if self.swa_elo_info:
-            try:
-                swa_epoch, swa_elo = int(self.swa_elo_info[0]), float(self.swa_elo_info[1])
-            except (TypeError, ValueError):
-                swa_epoch = swa_elo = None
-
-        def is_swa_point(epoch, elo):
-            if swa_epoch is None or swa_elo is None:
-                return False
-            try:
-                return int(epoch) == swa_epoch and abs(float(elo) - swa_elo) <= 0.5
-            except (TypeError, ValueError):
-                return False
-
-        elo_points = [
-            (epoch, value) for epoch, value in self.estimated_elos
-            if not is_swa_point(epoch, value)
-        ]
+        """Return Elo data and checkpoint markers for the IL dashboard."""
         epoch_markers = []
         for epoch, label in self.elo_epoch_markers:
-            label_text = str(label or "")
             try:
-                marker_epoch = int(epoch)
+                epoch_markers.append((int(epoch), str(label or "")))
             except (TypeError, ValueError):
                 continue
-            if "swa" in label_text.lower() or (swa_epoch is not None and marker_epoch == swa_epoch):
-                continue
-            epoch_markers.append((marker_epoch, label_text))
-
-        mode_markers = []
-        for marker in self.il_mode_elo_markers:
-            if "swa" in str(marker.get("label", "")).lower():
-                continue
-            if is_swa_point(marker.get("epoch"), marker.get("elo")):
-                continue
-            mode_markers.append(marker)
-        return elo_points, epoch_markers, mode_markers
+        return list(self.estimated_elos), epoch_markers, list(self.il_mode_elo_markers)
 
     def _plot_il_summary_panel(self, ax):
-        """Compare the best-loss and latest validation checkpoints."""
+        """Compare the best and latest validation checkpoints."""
         ax.axis('off')
         valid_indices = range(min(len(self.val_losses), len(self.val_iterations)))
         if not valid_indices:
             ax.set_title('Best vs Latest Validation', fontsize=14, fontweight='bold', pad=8)
             return
 
-        best_idx = min(valid_indices, key=lambda index: self.val_losses[index])
+        elo_points, _, mode_markers = self._il_elo_visual_data()
+        def is_best_checkpoint_marker(marker):
+            label = str(marker.get('label', '')).lower()
+            return (
+                'best' in label
+                and 'epoch unavailable' not in label
+                and (
+                    'final' in label
+                    or (marker.get('mode') == 'mcts' and '@' in label)
+                )
+            )
+
+        final_best_markers = [marker for marker in mode_markers if is_best_checkpoint_marker(marker)]
+        checkpoint_epochs = []
+        for marker in final_best_markers:
+            try:
+                checkpoint_epochs.append(int(marker.get('epoch')))
+            except (TypeError, ValueError):
+                continue
+        live_best_epoch = None
+        if self.best_final_elo_info:
+            try:
+                live_best_epoch = int(self.best_final_elo_info[0])
+            except (TypeError, ValueError):
+                pass
+        requested_best_epoch = (
+            live_best_epoch
+            if live_best_epoch is not None
+            else max(checkpoint_epochs) if checkpoint_epochs else None
+        )
+        best_idx = next(
+            (
+                index for index in valid_indices
+                if requested_best_epoch is not None
+                and int(self.val_iterations[index]) == requested_best_epoch
+            ),
+            min(valid_indices, key=lambda index: self.val_losses[index]),
+        )
         best_epoch = self.val_iterations[best_idx]
         latest_idx = max(
             valid_indices,
@@ -828,27 +689,36 @@ class ILLoggerMixin:
                 return "—"
             return f"{value:.2%}" if value == value else "—"
 
-        elo_points, _, mode_markers = self._il_elo_visual_data()
-        def elo_at(epoch, mode):
-            if mode == 'nn' and self.best_final_elo_info:
-                try:
-                    final_epoch, final_elo = self.best_final_elo_info
-                    if int(final_epoch) == int(epoch):
-                        return final_elo
-                except (TypeError, ValueError):
-                    pass
-            candidates = []
+        def elo_at(epoch, mode, *, best_column=False):
+            exact_candidates = []
+            best_final_candidates = []
             for marker in mode_markers:
                 if marker.get('mode') != mode:
                     continue
                 try:
-                    if int(marker.get('epoch')) != int(epoch):
+                    label = str(marker.get('label', '')).lower()
+                    if 'epoch unavailable' in label:
                         continue
-                    candidates.append((int(marker.get('simulations', 0) or 0), marker.get('elo')))
+                    marker_epoch = int(marker.get('epoch'))
+                    is_best_final = is_best_checkpoint_marker(marker)
+                    if marker_epoch == int(epoch):
+                        exact_candidates.append(
+                            (is_best_final, int(marker.get('simulations', 0) or 0), marker.get('elo'))
+                        )
+                    if best_column and is_best_final and marker_epoch == int(best_epoch):
+                        best_final_candidates.append(
+                            (int(marker.get('simulations', 0) or 0), marker.get('elo'))
+                        )
                 except (TypeError, ValueError):
                     continue
-            if candidates:
-                return max(candidates, key=lambda candidate: candidate[0])[1]
+            if best_final_candidates:
+                return max(best_final_candidates, key=lambda candidate: candidate[0])[1]
+            if exact_candidates:
+                if best_column:
+                    final_candidates = [candidate for candidate in exact_candidates if candidate[0]]
+                    if final_candidates:
+                        exact_candidates = final_candidates
+                return max(exact_candidates, key=lambda candidate: candidate[1])[2]
             if mode == 'nn':
                 for point_epoch, value in reversed(elo_points):
                     try:
@@ -856,12 +726,18 @@ class ILLoggerMixin:
                             return value
                     except (TypeError, ValueError):
                         continue
+            if mode == 'nn' and best_column and self.best_final_elo_info:
+                try:
+                    if int(self.best_final_elo_info[0]) == int(epoch):
+                        return self.best_final_elo_info[1]
+                except (TypeError, ValueError):
+                    pass
             return None
 
-        best_nn_elo = elo_at(best_epoch, 'nn')
-        latest_nn_elo = elo_at(latest_epoch, 'nn')
-        best_mcts_elo = elo_at(best_epoch, 'mcts')
-        latest_mcts_elo = elo_at(latest_epoch, 'mcts')
+        best_nn_elo = elo_at(best_epoch, 'nn', best_column=True)
+        latest_nn_elo = elo_at(latest_epoch, 'nn', best_column=(best_epoch == latest_epoch))
+        best_mcts_elo = elo_at(best_epoch, 'mcts', best_column=True)
+        latest_mcts_elo = elo_at(latest_epoch, 'mcts', best_column=(best_epoch == latest_epoch))
         elo_text = lambda value: number(value, digits=0) if value is not None else ''
 
         rows = [
@@ -903,7 +779,7 @@ class ILLoggerMixin:
             table[row_index, 0].set_text_props(fontweight='bold', ha='left')
 
     def _plot_il_elo_panel(self, ax):
-        """Render non-SWA Elo estimates and checkpoints."""
+        """Render Elo estimates and checkpoints."""
         elo_points, epoch_markers, mode_markers = self._il_elo_visual_data()
         has_best_final = bool(self.best_final_elo_info)
         if not elo_points and not epoch_markers and not mode_markers and not has_best_final:
@@ -1062,11 +938,31 @@ class ILLoggerMixin:
         def _plot_line(ax, xs, ys, label, color, style='-', marker=None, linewidth=2.0, alpha=0.95, smooth=None):
             if not xs or not ys:
                 return
+            points = []
+            for x_value, y_value in zip(xs, ys):
+                try:
+                    x_value = float(x_value)
+                    y_value = float(y_value)
+                except (TypeError, ValueError):
+                    continue
+                if isfinite(x_value) and isfinite(y_value):
+                    points.append((x_value, y_value))
+            if not points:
+                return
+            plot_xs, plot_ys = zip(*points)
             use_smooth = self.plot_smoothing_enabled if smooth is None else bool(smooth)
-            ys_to_plot = _smooth_values(list(ys)) if use_smooth else list(ys)
-            marker_to_plot = None if use_smooth and self.plot_smoothing_enabled else marker
+            ys_to_plot = _smooth_values(list(plot_ys)) if use_smooth else list(plot_ys)
+            marker_to_plot = marker
+            if (
+                use_smooth
+                and self.plot_smoothing_enabled
+                and len(ys_to_plot) >= self.plot_smoothing_min_points
+            ):
+                marker_to_plot = None
+            if len(plot_xs) == 1 and marker_to_plot is None:
+                marker_to_plot = 'o'
             ax.plot(
-                xs,
+                plot_xs,
                 ys_to_plot,
                 linestyle=style,
                 marker=marker_to_plot,
@@ -1111,7 +1007,16 @@ class ILLoggerMixin:
         def _best_epoch_and_value(xs, ys, mode='min'):
             if not xs or not ys:
                 return None, None
-            pairs = list(zip(xs, ys))
+            pairs = []
+            for epoch, value in zip(xs, ys):
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if isfinite(value):
+                    pairs.append((epoch, value))
+            if not pairs:
+                return None, None
             if mode == 'max':
                 return max(pairs, key=lambda item: item[1])
             return min(pairs, key=lambda item: item[1])
@@ -1120,7 +1025,15 @@ class ILLoggerMixin:
             ep, val = _best_epoch_and_value(xs, ys, mode=mode)
             if ep is None:
                 return
-            ax.scatter([ep], [val], s=42, color='#111827', zorder=5)
+            ax.scatter(
+                [ep],
+                [val],
+                s=54,
+                facecolors='none',
+                edgecolors='#111827',
+                linewidths=1.2,
+                zorder=5,
+            )
             try:
                 place_left = float(ep) >= max(float(x) for x in xs) - 0.1
             except (TypeError, ValueError):
@@ -1223,7 +1136,7 @@ class ILLoggerMixin:
             try:
                 for row in _read_csv_dict_rows(self.csv_path):
                     try:
-                        if str(row.get('epoch', '')).strip().upper() == 'SWA':
+                        if _csv_int(row, 'epoch') is None:
                             continue
                         lr_values.append(float(row.get('learning_rate', '')))
                     except (TypeError, ValueError):
@@ -1374,14 +1287,17 @@ class ILLoggerMixin:
 
         ax = axes[1, 4]
         _style_axis(ax, 'Top-3 Accuracy Headroom', 'Top-3 − top-1 (percentage points)', percent=True)
-        train_headroom = [
-            float(top3) - float(top1)
-            for top1, top3 in zip(self.train_policy_top1, self.train_policy_top3)
-        ]
-        val_headroom = [
-            float(top3) - float(top1)
-            for top1, top3 in zip(self.val_policy_top1, self.val_policy_top3)
-        ]
+        def _headroom(top1_values, top3_values):
+            values = []
+            for top1, top3 in zip(top1_values, top3_values):
+                try:
+                    values.append(float(top3) - float(top1))
+                except (TypeError, ValueError):
+                    values.append(float('nan'))
+            return values
+
+        train_headroom = _headroom(self.train_policy_top1, self.train_policy_top3)
+        val_headroom = _headroom(self.val_policy_top1, self.val_policy_top3)
         if train_headroom or val_headroom:
             _plot_line(ax, self.iterations[:len(train_headroom)], train_headroom, 'Train', colors['train'], smooth=False)
             _plot_line(ax, val_epochs[:len(val_headroom)], val_headroom, 'Val', colors['val'], marker='o', smooth=False)
@@ -1912,7 +1828,7 @@ class ILLoggerMixin:
         self.train_losses.append(train_losses['total'])
         self.train_policy_losses.append(train_losses['policy'])
         self.train_value_losses.append(train_losses['value'])
-        self.train_moves_left_losses.append(train_losses.get('moves_left', 0.0))
+        self.train_moves_left_losses.append(train_losses.get('moves_left'))
         self._ensure_il_gradient_storage()
         for key in IL_GRADIENT_METRIC_KEYS:
             getattr(self, f'train_{key}').append(
@@ -1920,139 +1836,150 @@ class ILLoggerMixin:
             )
 
         if train_metrics:
-            self.train_policy_top1.append(train_metrics.get('policy_top1_acc', 0))
-            self.train_policy_top3.append(train_metrics.get('policy_top3_acc', 0))
-            self.train_policy_target_mass_top1.append(train_metrics.get('policy_target_mass_top1', 0))
-            self.train_policy_target_mass_top3.append(train_metrics.get('policy_target_mass_top3', 0))
-            self.train_policy_target_mass_top5.append(train_metrics.get('policy_target_mass_top5', 0))
-            self.train_policy_entropy.append(train_metrics.get('policy_entropy', 0))
-            self.train_policy_effective_moves.append(train_metrics.get('policy_effective_moves', 0))
-            self.train_policy_top1_prob.append(train_metrics.get('policy_top1_prob', 0))
-            self.train_policy_legal_entropy.append(train_metrics.get('policy_legal_entropy', 0))
-            self.train_policy_legal_effective_moves.append(train_metrics.get('policy_legal_effective_moves', 0))
-            self.train_policy_legal_top1_prob.append(train_metrics.get('policy_legal_top1_prob', 0))
-            self.train_policy_legal_top1_margin.append(train_metrics.get('policy_legal_top1_margin', 0))
-            self.train_policy_target_entropy.append(train_metrics.get('policy_target_entropy', 0))
-            self.train_policy_target_effective_moves.append(train_metrics.get('policy_target_effective_moves', 0))
-            self.train_policy_target_top1_mass.append(train_metrics.get('policy_target_top1_mass', 0))
-            self.train_policy_target_support_top1_prob.append(train_metrics.get('policy_target_support_top1_prob', 0))
-            self.train_policy_target_support_top1_margin.append(train_metrics.get('policy_target_support_top1_margin', 0))
-            self.train_value_mae.append(train_metrics.get('value_mae', 0))
-            self.train_value_mae_opening.append(train_metrics.get('value_mae_opening', 0))
-            self.train_value_mae_middlegame.append(train_metrics.get('value_mae_middlegame', 0))
-            self.train_value_mae_endgame.append(train_metrics.get('value_mae_endgame', 0))
-            self.train_value_wdl_acc.append(train_metrics.get('value_wdl_acc', 0))
-            self.train_value_wdl_ce.append(train_metrics.get('value_wdl_ce', 0))
-            self.train_value_wdl_ce_opening.append(train_metrics.get('value_wdl_ce_opening', 0))
-            self.train_value_wdl_ce_middlegame.append(train_metrics.get('value_wdl_ce_middlegame', 0))
-            self.train_value_wdl_ce_endgame.append(train_metrics.get('value_wdl_ce_endgame', 0))
-            self.train_value_std_ratio_opening.append(train_metrics.get('value_std_ratio_opening', 0))
-            self.train_value_std_ratio_middlegame.append(train_metrics.get('value_std_ratio_middlegame', 0))
-            self.train_value_std_ratio_endgame.append(train_metrics.get('value_std_ratio_endgame', 0))
-            self.train_moves_left_loss_opening.append(train_metrics.get('moves_left_loss_opening', 0))
-            self.train_moves_left_loss_middlegame.append(train_metrics.get('moves_left_loss_middlegame', 0))
-            self.train_moves_left_loss_endgame.append(train_metrics.get('moves_left_loss_endgame', 0))
-            self.train_moves_left_mae.append(train_metrics.get('moves_left_mae', 0))
-            self.train_moves_left_mae_opening.append(train_metrics.get('moves_left_mae_opening', 0))
-            self.train_moves_left_mae_middlegame.append(train_metrics.get('moves_left_mae_middlegame', 0))
-            self.train_moves_left_mae_endgame.append(train_metrics.get('moves_left_mae_endgame', 0))
-            self.train_soft_occurrence_avg.append(train_metrics.get('soft_occurrence_avg', 0))
-            self.train_soft_occurrence_max.append(train_metrics.get('soft_occurrence_max', 0))
-            self.train_soft_sample_weight_avg.append(train_metrics.get('soft_sample_weight_avg', 0))
-            self.train_soft_policy_mass_kept_avg.append(train_metrics.get('soft_policy_mass_kept_avg', 0))
-            self.train_soft_policy_mass_kept_min.append(train_metrics.get('soft_policy_mass_kept_min', 0))
+            self.train_policy_top1.append(train_metrics.get('policy_top1_acc'))
+            self.train_policy_top3.append(train_metrics.get('policy_top3_acc'))
+            self.train_policy_target_mass_top1.append(train_metrics.get('policy_target_mass_top1'))
+            self.train_policy_target_mass_top3.append(train_metrics.get('policy_target_mass_top3'))
+            self.train_policy_target_mass_top5.append(train_metrics.get('policy_target_mass_top5'))
+            self.train_policy_entropy.append(train_metrics.get('policy_entropy'))
+            self.train_policy_effective_moves.append(train_metrics.get('policy_effective_moves'))
+            self.train_policy_top1_prob.append(train_metrics.get('policy_top1_prob'))
+            self.train_policy_legal_entropy.append(train_metrics.get('policy_legal_entropy'))
+            self.train_policy_legal_effective_moves.append(train_metrics.get('policy_legal_effective_moves'))
+            self.train_policy_legal_top1_prob.append(train_metrics.get('policy_legal_top1_prob'))
+            self.train_policy_legal_top1_margin.append(train_metrics.get('policy_legal_top1_margin'))
+            self.train_policy_target_entropy.append(train_metrics.get('policy_target_entropy'))
+            self.train_policy_target_effective_moves.append(train_metrics.get('policy_target_effective_moves'))
+            self.train_policy_target_top1_mass.append(train_metrics.get('policy_target_top1_mass'))
+            self.train_policy_target_support_top1_prob.append(train_metrics.get('policy_target_support_top1_prob'))
+            self.train_policy_target_support_top1_margin.append(train_metrics.get('policy_target_support_top1_margin'))
+            self.train_value_mae.append(train_metrics.get('value_mae'))
+            self.train_value_mae_opening.append(train_metrics.get('value_mae_opening'))
+            self.train_value_mae_middlegame.append(train_metrics.get('value_mae_middlegame'))
+            self.train_value_mae_endgame.append(train_metrics.get('value_mae_endgame'))
+            self.train_value_wdl_acc.append(train_metrics.get('value_wdl_acc'))
+            self.train_value_wdl_ce.append(train_metrics.get('value_wdl_ce'))
+            self.train_value_wdl_ce_opening.append(train_metrics.get('value_wdl_ce_opening'))
+            self.train_value_wdl_ce_middlegame.append(train_metrics.get('value_wdl_ce_middlegame'))
+            self.train_value_wdl_ce_endgame.append(train_metrics.get('value_wdl_ce_endgame'))
+            self.train_value_std_ratio_opening.append(train_metrics.get('value_std_ratio_opening'))
+            self.train_value_std_ratio_middlegame.append(train_metrics.get('value_std_ratio_middlegame'))
+            self.train_value_std_ratio_endgame.append(train_metrics.get('value_std_ratio_endgame'))
+            self.train_moves_left_loss_opening.append(train_metrics.get('moves_left_loss_opening'))
+            self.train_moves_left_loss_middlegame.append(train_metrics.get('moves_left_loss_middlegame'))
+            self.train_moves_left_loss_endgame.append(train_metrics.get('moves_left_loss_endgame'))
+            self.train_moves_left_mae.append(train_metrics.get('moves_left_mae'))
+            self.train_moves_left_mae_opening.append(train_metrics.get('moves_left_mae_opening'))
+            self.train_moves_left_mae_middlegame.append(train_metrics.get('moves_left_mae_middlegame'))
+            self.train_moves_left_mae_endgame.append(train_metrics.get('moves_left_mae_endgame'))
+            self.train_soft_occurrence_avg.append(train_metrics.get('soft_occurrence_avg'))
+            self.train_soft_occurrence_max.append(train_metrics.get('soft_occurrence_max'))
+            self.train_soft_sample_weight_avg.append(train_metrics.get('soft_sample_weight_avg'))
+            self.train_soft_policy_mass_kept_avg.append(train_metrics.get('soft_policy_mass_kept_avg'))
+            self.train_soft_policy_mass_kept_min.append(train_metrics.get('soft_policy_mass_kept_min'))
         else:
-            self.train_policy_top1.append(0.0)
-            self.train_policy_top3.append(0.0)
-            self.train_policy_target_mass_top1.append(0.0)
-            self.train_policy_target_mass_top3.append(0.0)
-            self.train_policy_target_mass_top5.append(0.0)
-            self.train_policy_entropy.append(0.0)
-            self.train_policy_effective_moves.append(0.0)
-            self.train_policy_top1_prob.append(0.0)
-            self.train_policy_legal_entropy.append(0.0)
-            self.train_policy_legal_effective_moves.append(0.0)
-            self.train_policy_legal_top1_prob.append(0.0)
-            self.train_policy_legal_top1_margin.append(0.0)
-            self.train_policy_target_entropy.append(0.0)
-            self.train_policy_target_effective_moves.append(0.0)
-            self.train_policy_target_top1_mass.append(0.0)
-            self.train_policy_target_support_top1_prob.append(0.0)
-            self.train_policy_target_support_top1_margin.append(0.0)
-            self.train_value_mae.append(0.0)
-            self.train_value_mae_opening.append(0.0)
-            self.train_value_mae_middlegame.append(0.0)
-            self.train_value_mae_endgame.append(0.0)
-            self.train_value_wdl_acc.append(0.0)
-            self.train_value_wdl_ce.append(0.0)
-            self.train_value_wdl_ce_opening.append(0.0)
-            self.train_value_wdl_ce_middlegame.append(0.0)
-            self.train_value_wdl_ce_endgame.append(0.0)
-            self.train_value_std_ratio_opening.append(0.0)
-            self.train_value_std_ratio_middlegame.append(0.0)
-            self.train_value_std_ratio_endgame.append(0.0)
-            self.train_moves_left_loss_opening.append(0.0)
-            self.train_moves_left_loss_middlegame.append(0.0)
-            self.train_moves_left_loss_endgame.append(0.0)
-            self.train_moves_left_mae.append(0.0)
-            self.train_moves_left_mae_opening.append(0.0)
-            self.train_moves_left_mae_middlegame.append(0.0)
-            self.train_moves_left_mae_endgame.append(0.0)
-            self.train_soft_occurrence_avg.append(0.0)
-            self.train_soft_occurrence_max.append(0.0)
-            self.train_soft_sample_weight_avg.append(0.0)
-            self.train_soft_policy_mass_kept_avg.append(0.0)
-            self.train_soft_policy_mass_kept_min.append(0.0)
+            self.train_policy_top1.append(None)
+            self.train_policy_top3.append(None)
+            self.train_policy_target_mass_top1.append(None)
+            self.train_policy_target_mass_top3.append(None)
+            self.train_policy_target_mass_top5.append(None)
+            self.train_policy_entropy.append(None)
+            self.train_policy_effective_moves.append(None)
+            self.train_policy_top1_prob.append(None)
+            self.train_policy_legal_entropy.append(None)
+            self.train_policy_legal_effective_moves.append(None)
+            self.train_policy_legal_top1_prob.append(None)
+            self.train_policy_legal_top1_margin.append(None)
+            self.train_policy_target_entropy.append(None)
+            self.train_policy_target_effective_moves.append(None)
+            self.train_policy_target_top1_mass.append(None)
+            self.train_policy_target_support_top1_prob.append(None)
+            self.train_policy_target_support_top1_margin.append(None)
+            self.train_value_mae.append(None)
+            self.train_value_mae_opening.append(None)
+            self.train_value_mae_middlegame.append(None)
+            self.train_value_mae_endgame.append(None)
+            self.train_value_wdl_acc.append(None)
+            self.train_value_wdl_ce.append(None)
+            self.train_value_wdl_ce_opening.append(None)
+            self.train_value_wdl_ce_middlegame.append(None)
+            self.train_value_wdl_ce_endgame.append(None)
+            self.train_value_std_ratio_opening.append(None)
+            self.train_value_std_ratio_middlegame.append(None)
+            self.train_value_std_ratio_endgame.append(None)
+            self.train_moves_left_loss_opening.append(None)
+            self.train_moves_left_loss_middlegame.append(None)
+            self.train_moves_left_loss_endgame.append(None)
+            self.train_moves_left_mae.append(None)
+            self.train_moves_left_mae_opening.append(None)
+            self.train_moves_left_mae_middlegame.append(None)
+            self.train_moves_left_mae_endgame.append(None)
+            self.train_soft_occurrence_avg.append(None)
+            self.train_soft_occurrence_max.append(None)
+            self.train_soft_sample_weight_avg.append(None)
+            self.train_soft_policy_mass_kept_avg.append(None)
+            self.train_soft_policy_mass_kept_min.append(None)
 
         if val_losses is not None:
             self.val_iterations.append(iteration)
             self.val_losses.append(val_losses['total'])
             self.val_policy_losses.append(val_losses['policy'])
             self.val_value_losses.append(val_losses['value'])
-            self.val_moves_left_losses.append(val_losses.get('moves_left', 0.0))
+            self.val_moves_left_losses.append(val_losses.get('moves_left'))
 
-        if val_metrics:
-            self.val_policy_top1.append(val_metrics.get('policy_top1_acc', 0))
-            self.val_policy_top3.append(val_metrics.get('policy_top3_acc', 0))
-            self.val_policy_target_mass_top1.append(val_metrics.get('policy_target_mass_top1', 0))
-            self.val_policy_target_mass_top3.append(val_metrics.get('policy_target_mass_top3', 0))
-            self.val_policy_target_mass_top5.append(val_metrics.get('policy_target_mass_top5', 0))
-            self.val_policy_entropy.append(val_metrics.get('policy_entropy', 0))
-            self.val_policy_effective_moves.append(val_metrics.get('policy_effective_moves', 0))
-            self.val_policy_top1_prob.append(val_metrics.get('policy_top1_prob', 0))
-            self.val_policy_legal_entropy.append(val_metrics.get('policy_legal_entropy', 0))
-            self.val_policy_legal_effective_moves.append(val_metrics.get('policy_legal_effective_moves', 0))
-            self.val_policy_legal_top1_prob.append(val_metrics.get('policy_legal_top1_prob', 0))
-            self.val_policy_legal_top1_margin.append(val_metrics.get('policy_legal_top1_margin', 0))
-            self.val_policy_target_entropy.append(val_metrics.get('policy_target_entropy', 0))
-            self.val_policy_target_effective_moves.append(val_metrics.get('policy_target_effective_moves', 0))
-            self.val_policy_target_top1_mass.append(val_metrics.get('policy_target_top1_mass', 0))
-            self.val_policy_target_support_top1_prob.append(val_metrics.get('policy_target_support_top1_prob', 0))
-            self.val_policy_target_support_top1_margin.append(val_metrics.get('policy_target_support_top1_margin', 0))
-            self.val_value_mae.append(val_metrics.get('value_mae', 0))
-            self.val_value_mae_opening.append(val_metrics.get('value_mae_opening', 0))
-            self.val_value_mae_middlegame.append(val_metrics.get('value_mae_middlegame', 0))
-            self.val_value_mae_endgame.append(val_metrics.get('value_mae_endgame', 0))
-            self.val_value_wdl_acc.append(val_metrics.get('value_wdl_acc', 0))
-            self.val_value_wdl_ce.append(val_metrics.get('value_wdl_ce', 0))
-            self.val_value_wdl_ce_opening.append(val_metrics.get('value_wdl_ce_opening', 0))
-            self.val_value_wdl_ce_middlegame.append(val_metrics.get('value_wdl_ce_middlegame', 0))
-            self.val_value_wdl_ce_endgame.append(val_metrics.get('value_wdl_ce_endgame', 0))
-            self.val_value_std_ratio_opening.append(val_metrics.get('value_std_ratio_opening', 0))
-            self.val_value_std_ratio_middlegame.append(val_metrics.get('value_std_ratio_middlegame', 0))
-            self.val_value_std_ratio_endgame.append(val_metrics.get('value_std_ratio_endgame', 0))
-            self.val_moves_left_loss_opening.append(val_metrics.get('moves_left_loss_opening', 0))
-            self.val_moves_left_loss_middlegame.append(val_metrics.get('moves_left_loss_middlegame', 0))
-            self.val_moves_left_loss_endgame.append(val_metrics.get('moves_left_loss_endgame', 0))
-            self.val_moves_left_mae.append(val_metrics.get('moves_left_mae', 0))
-            self.val_moves_left_mae_opening.append(val_metrics.get('moves_left_mae_opening', 0))
-            self.val_moves_left_mae_middlegame.append(val_metrics.get('moves_left_mae_middlegame', 0))
-            self.val_moves_left_mae_endgame.append(val_metrics.get('moves_left_mae_endgame', 0))
-            self.val_soft_occurrence_avg.append(val_metrics.get('soft_occurrence_avg', 0))
-            self.val_soft_occurrence_max.append(val_metrics.get('soft_occurrence_max', 0))
-            self.val_soft_sample_weight_avg.append(val_metrics.get('soft_sample_weight_avg', 0))
-            self.val_soft_policy_mass_kept_avg.append(val_metrics.get('soft_policy_mass_kept_avg', 0))
-            self.val_soft_policy_mass_kept_min.append(val_metrics.get('soft_policy_mass_kept_min', 0))
+        if val_metrics and val_losses is not None:
+            self.val_policy_top1.append(val_metrics.get('policy_top1_acc'))
+            self.val_policy_top3.append(val_metrics.get('policy_top3_acc'))
+            self.val_policy_target_mass_top1.append(val_metrics.get('policy_target_mass_top1'))
+            self.val_policy_target_mass_top3.append(val_metrics.get('policy_target_mass_top3'))
+            self.val_policy_target_mass_top5.append(val_metrics.get('policy_target_mass_top5'))
+            self.val_policy_entropy.append(val_metrics.get('policy_entropy'))
+            self.val_policy_effective_moves.append(val_metrics.get('policy_effective_moves'))
+            self.val_policy_top1_prob.append(val_metrics.get('policy_top1_prob'))
+            self.val_policy_legal_entropy.append(val_metrics.get('policy_legal_entropy'))
+            self.val_policy_legal_effective_moves.append(val_metrics.get('policy_legal_effective_moves'))
+            self.val_policy_legal_top1_prob.append(val_metrics.get('policy_legal_top1_prob'))
+            self.val_policy_legal_top1_margin.append(val_metrics.get('policy_legal_top1_margin'))
+            self.val_policy_target_entropy.append(val_metrics.get('policy_target_entropy'))
+            self.val_policy_target_effective_moves.append(val_metrics.get('policy_target_effective_moves'))
+            self.val_policy_target_top1_mass.append(val_metrics.get('policy_target_top1_mass'))
+            self.val_policy_target_support_top1_prob.append(val_metrics.get('policy_target_support_top1_prob'))
+            self.val_policy_target_support_top1_margin.append(val_metrics.get('policy_target_support_top1_margin'))
+            self.val_value_mae.append(val_metrics.get('value_mae'))
+            self.val_value_mae_opening.append(val_metrics.get('value_mae_opening'))
+            self.val_value_mae_middlegame.append(val_metrics.get('value_mae_middlegame'))
+            self.val_value_mae_endgame.append(val_metrics.get('value_mae_endgame'))
+            self.val_value_wdl_acc.append(val_metrics.get('value_wdl_acc'))
+            self.val_value_wdl_ce.append(val_metrics.get('value_wdl_ce'))
+            self.val_value_wdl_ce_opening.append(val_metrics.get('value_wdl_ce_opening'))
+            self.val_value_wdl_ce_middlegame.append(val_metrics.get('value_wdl_ce_middlegame'))
+            self.val_value_wdl_ce_endgame.append(val_metrics.get('value_wdl_ce_endgame'))
+            self.val_value_std_ratio_opening.append(val_metrics.get('value_std_ratio_opening'))
+            self.val_value_std_ratio_middlegame.append(val_metrics.get('value_std_ratio_middlegame'))
+            self.val_value_std_ratio_endgame.append(val_metrics.get('value_std_ratio_endgame'))
+            self.val_moves_left_loss_opening.append(val_metrics.get('moves_left_loss_opening'))
+            self.val_moves_left_loss_middlegame.append(val_metrics.get('moves_left_loss_middlegame'))
+            self.val_moves_left_loss_endgame.append(val_metrics.get('moves_left_loss_endgame'))
+            self.val_moves_left_mae.append(val_metrics.get('moves_left_mae'))
+            self.val_moves_left_mae_opening.append(val_metrics.get('moves_left_mae_opening'))
+            self.val_moves_left_mae_middlegame.append(val_metrics.get('moves_left_mae_middlegame'))
+            self.val_moves_left_mae_endgame.append(val_metrics.get('moves_left_mae_endgame'))
+            self.val_soft_occurrence_avg.append(val_metrics.get('soft_occurrence_avg'))
+            self.val_soft_occurrence_max.append(val_metrics.get('soft_occurrence_max'))
+            self.val_soft_sample_weight_avg.append(val_metrics.get('soft_sample_weight_avg'))
+            self.val_soft_policy_mass_kept_avg.append(val_metrics.get('soft_policy_mass_kept_avg'))
+            self.val_soft_policy_mass_kept_min.append(val_metrics.get('soft_policy_mass_kept_min'))
+        elif val_losses is not None:
+            excluded = {
+                'val_iterations',
+                'val_losses',
+                'val_policy_losses',
+                'val_value_losses',
+                'val_moves_left_losses',
+            }
+            for attr, values in vars(self).items():
+                if attr.startswith('val_') and attr not in excluded and isinstance(values, list):
+                    values.append(None)
 
         # Elo estimation storage
         if estimated_elo is not None:

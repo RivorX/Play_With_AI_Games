@@ -227,6 +227,7 @@ class _CompactSelfPlayHistoryEntry:
         'search_visits_inherited_credit',
         'repetition_count',
         'history_repetition_counts',
+        'played_action_index',
     )
 
     _LENGTH = 20
@@ -267,6 +268,7 @@ class _CompactSelfPlayHistoryEntry:
         search_visits_inherited_credit=None,
         repetition_count=None,
         history_repetition_counts=(),
+        played_action_index=-1,
     ):
         self.history_count = int(history_count)
         self.ply_index = None if ply_index is None else int(ply_index)
@@ -303,6 +305,7 @@ class _CompactSelfPlayHistoryEntry:
         )
         self.repetition_count = repetition_count
         self.history_repetition_counts = tuple(history_repetition_counts or ())
+        self.played_action_index = int(played_action_index)
 
     def __len__(self):
         return self._LENGTH
@@ -1209,6 +1212,11 @@ class SelfPlayEngine:
         else:
             game_ply_index = int(game_ply_index)
 
+        reply_action_index = int(getattr(history_entry, 'played_action_index', -1))
+        reply_target_index = int(
+            gs.get('_played_action_indices', {}).get(game_ply_index + 1, -1)
+        )
+
         if outcome == 0.0:
             value = draw_value_target
         else:
@@ -1236,6 +1244,8 @@ class SelfPlayEngine:
             'value_weight': value_weight,
             'moves_left': moves_left,
             'game_ply_index': game_ply_index,
+            'reply_action_index': reply_action_index,
+            'reply_target_index': reply_target_index,
             'legal_indices': legal_indices,
             'source_code': source_code,
             'fen': fen,
@@ -1408,6 +1418,8 @@ class SelfPlayEngine:
                 item.get('search_simulations_effective'),
                 item.get('search_simulations_fresh'),
                 item.get('search_visits_inherited_credit'),
+                int(item.get('reply_action_index', -1)),
+                int(item.get('reply_target_index', -1)),
             ))
         if self.profile_enabled:
             self._profile_add('policy_target_postgame_time', time.perf_counter() - postgame_t0)
@@ -1578,6 +1590,9 @@ class SelfPlayEngine:
                 break
 
             repetition_count = _game_repetition_count_before_current(gs, board)
+            gs['_played_action_indices'][int(gs['move_count'])] = int(
+                self.mcts.encode_move_index(move, board)
+            )
             gs['board_history'].append(
                 self.mcts._encode_history_entry(
                     board,
@@ -2545,6 +2560,7 @@ class SelfPlayEngine:
                 '_opening_sequence': [],
                 '_opening_prefix_sampled': False,
                 '_opening_prefix_plies': 0,
+                '_played_action_indices': {},
                 '_archive_id': int((hard_start or {}).get('archive_id', -1)),
                 '_stream_job_id': game_spec.get('job_id'),
                 # The global dispatcher id is stable across workers for this
@@ -3053,15 +3069,31 @@ class SelfPlayEngine:
                         # legal indices are exactly the current board's legal
                         # mask.  Reusing them avoids regenerating legal moves
                         # and remapping every move for replay storage.
-                        _, cached_legal_indices = root.get_legal_moves_and_indices()
+                        if self.mcts.input_encoder_id == 'planes_history_v2':
+                            cached_legal_indices = self.mcts._encode_legal_indices_native(
+                                [root],
+                                [root.get_legal_moves()],
+                            )[0]
+                        else:
+                            _, cached_legal_indices = root.get_legal_moves_and_indices()
                         legal_indices_full = torch.from_numpy(
                             cached_legal_indices.astype(np.int16, copy=False)
                         )
                     else:
-                        legal_indices_full = torch.tensor(
-                            [move_to_index(legal_move, board) for legal_move in chess.legal_moves(board)],
-                            dtype=torch.int16,
-                        )
+                        legal_moves = chess.legal_moves(board)
+                        if self.mcts.input_encoder_id == 'planes_history_v2':
+                            native_indices = self.mcts.encode_legal_move_indices(
+                                board,
+                                legal_moves,
+                            )
+                            legal_indices_full = torch.from_numpy(
+                                native_indices.astype(np.int16, copy=False)
+                            )
+                        else:
+                            legal_indices_full = torch.tensor(
+                                [move_to_index(legal_move, board) for legal_move in legal_moves],
+                                dtype=torch.int16,
+                            )
                     history_count = len(gs['board_history'])
                     # The active replay cap is deliberately evenly spaced and
                     # training is game-balanced, so importance ranking is not a
@@ -3125,6 +3157,9 @@ class SelfPlayEngine:
                         history_repetition_counts=tuple(
                             gs.get('repetition_history', [])[-self.history_positions:]
                         ),
+                        played_action_index=int(
+                            self.mcts.encode_move_index(move, board, root=root)
+                        ),
                         search_changed_top=search_changed_top,
                         search_q_delta=search_q_delta,
                         best_q=(
@@ -3179,6 +3214,9 @@ class SelfPlayEngine:
                 # Update history BEFORE making the move
                 # Store cached tensors for both POVs to avoid repeated FEN parse + tensor rebuild.
                 repetition_count = _game_repetition_count_before_current(gs, board)
+                gs['_played_action_indices'][int(gs['move_count'])] = int(
+                    self.mcts.encode_move_index(move, board, root=root)
+                )
                 gs['board_history'].append(
                     self.mcts._encode_history_entry(
                         board,

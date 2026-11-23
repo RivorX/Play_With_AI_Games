@@ -2510,6 +2510,7 @@ class ChessGUI:
             override_uci = str(override) if override is not None else None
         selected_row = next((row for row in actions if row["uci"] == selected_uci), {})
         config = getattr(mcts, "config", {}) or {}
+        rl_config = config.get("reinforcement_learning", {}) or {}
         inference_config = dict(config.get("inference", {}) or {})
         runtime_keys = (
             "simulation_budget", "simulations_used", "fresh_simulations_used",

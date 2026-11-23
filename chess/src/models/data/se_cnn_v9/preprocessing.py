@@ -12,10 +12,13 @@ import json
 import pickle
 import re
 import shutil
+import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
+from filelock import FileLock
 import numpy as np
 from tqdm import tqdm
 
@@ -341,7 +344,231 @@ class DatasetTracker:
 # SMART DATASET MERGING
 # ==============================================================================
 
+def _merge_file_identity(path):
+    path = Path(path)
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return {
+        'path': str(path.resolve()),
+        'size': int(stat.st_size),
+        'mtime_ns': int(stat.st_mtime_ns),
+    }
+
+
+def _merge_source_identity(binary_files, metadata_files, all_metadata):
+    sources = []
+    for binary_file, metadata_file, metadata in zip(
+        binary_files, metadata_files, all_metadata
+    ):
+        sidecar = metadata.get('repetition_sidecar_file')
+        sources.append({
+            'binary': _merge_file_identity(binary_file),
+            'metadata': _merge_file_identity(metadata_file),
+            'total_positions': int(metadata.get('total_positions', 0) or 0),
+            'position_size': int(metadata.get('position_size', 0) or 0),
+            'repetition_sidecar': _merge_file_identity(sidecar) if sidecar else None,
+            'repetition_sidecar_format': metadata.get('repetition_sidecar_format'),
+        })
+    return sources
+
+
+def _merge_source_fingerprint(source_identity):
+    payload = json.dumps(source_identity, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _merge_manifest_path(output_metadata):
+    return Path(str(output_metadata) + '.merge.json')
+
+
+def _load_combined_metadata(output_metadata):
+    try:
+        with open(output_metadata, 'rb') as handle:
+            metadata = pickle.load(handle)
+    except (OSError, EOFError, pickle.PickleError, ValueError, TypeError):
+        return None
+    return metadata if isinstance(metadata, dict) else None
+
+
+def _valid_combined_output(output_binary, output_metadata, repetition_file,
+                           has_repetition_sidecar, source_files, total_positions,
+                           position_size):
+    binary_identity = _merge_file_identity(output_binary)
+    if (
+        binary_identity is None
+        or binary_identity['size'] != int(total_positions) * int(position_size)
+    ):
+        return None
+    repetition_identity = None
+    if has_repetition_sidecar:
+        repetition_identity = _merge_file_identity(repetition_file)
+        if repetition_identity is None or repetition_identity['size'] != int(total_positions):
+            return None
+
+    metadata = _load_combined_metadata(output_metadata)
+    try:
+        metadata_matches = (
+            int(metadata.get('total_positions', -1) or -1) == int(total_positions)
+            and int(metadata.get('position_size', -1) or -1) == int(position_size)
+            and metadata.get('source_files') == list(source_files)
+            and Path(metadata.get('binary_file', '')).resolve()
+            == Path(output_binary).resolve()
+        )
+        if has_repetition_sidecar:
+            metadata_matches = metadata_matches and (
+                metadata.get('repetition_sidecar_format') == 'u8_occurrences_v1'
+                and Path(metadata.get('repetition_sidecar_file', '')).resolve()
+                == Path(repetition_file).resolve()
+            )
+        else:
+            metadata_matches = metadata_matches and not metadata.get(
+                'repetition_sidecar_file'
+            ) and not metadata.get('repetition_sidecar_format')
+    except (AttributeError, OSError, TypeError, ValueError):
+        metadata_matches = False
+    if not metadata_matches:
+        return None
+    return metadata
+
+
+def _combined_output_identity(output_binary, output_metadata, repetition_file,
+                              has_repetition_sidecar):
+    return {
+        'binary': _merge_file_identity(output_binary),
+        'metadata': _merge_file_identity(output_metadata),
+        'repetition_sidecar': (
+            _merge_file_identity(repetition_file) if has_repetition_sidecar else None
+        ),
+    }
+
+
+def _write_merge_manifest(manifest_path, source_identity, output_identity):
+    manifest_path = Path(manifest_path)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        'cache_schema': 1,
+        'source_fingerprint': _merge_source_fingerprint(source_identity),
+        'sources': source_identity,
+        'outputs': output_identity,
+    }
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=manifest_path.parent,
+            prefix=manifest_path.name + '.',
+            suffix='.tmp',
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            json.dump(payload, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, manifest_path)
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink()
+
+
+def _try_reuse_combined_dataset(binary_files, metadata_files, all_metadata,
+                                output_binary, output_metadata, repetition_file,
+                                source_identity, total_positions, position_size,
+                                has_repetition_sidecar):
+    source_files = [Path(metadata['binary_file']).name for metadata in all_metadata]
+    metadata = _valid_combined_output(
+        output_binary,
+        output_metadata,
+        repetition_file,
+        has_repetition_sidecar,
+        source_files,
+        total_positions,
+        position_size,
+    )
+    if metadata is None:
+        return None
+
+    manifest_path = _merge_manifest_path(output_metadata)
+    try:
+        with open(manifest_path, 'r', encoding='utf-8') as handle:
+            manifest = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        manifest = None
+    outputs = _combined_output_identity(
+        output_binary,
+        output_metadata,
+        repetition_file,
+        has_repetition_sidecar,
+    )
+    fingerprint = _merge_source_fingerprint(source_identity)
+    if (
+        isinstance(manifest, dict)
+        and manifest.get('cache_schema') == 1
+        and manifest.get('source_fingerprint') == fingerprint
+        and manifest.get('sources') == source_identity
+        and manifest.get('outputs') == outputs
+    ):
+        print('  Reusing merged dataset: source fingerprints and output files match.')
+        metadata['merge_source_fingerprint'] = fingerprint
+        return metadata
+
+    # Migrate a legacy merge only when its exact ordered source names and shapes
+    # match and every output is newer than its inputs. This preserves existing
+    # merged datasets without scanning or rewriting tens of gigabytes.
+    if manifest is not None:
+        return None
+    building_paths = (
+        Path(str(output_binary) + '.building'),
+        Path(str(repetition_file) + '.building'),
+        Path(str(output_metadata) + '.building'),
+    )
+    if any(path.exists() for path in building_paths):
+        return None
+    source_mtimes = []
+    for source in source_identity:
+        identities = (source['binary'], source['metadata'], source['repetition_sidecar'])
+        if source['binary'] is None or source['metadata'] is None:
+            return None
+        source_mtimes.extend(
+            identity['mtime_ns'] for identity in identities if identity is not None
+        )
+    output_mtimes = [outputs['binary']['mtime_ns'], outputs['metadata']['mtime_ns']]
+    if has_repetition_sidecar:
+        if outputs['repetition_sidecar'] is None:
+            return None
+        output_mtimes.append(outputs['repetition_sidecar']['mtime_ns'])
+    if not source_mtimes or min(output_mtimes) <= max(source_mtimes):
+        return None
+
+    _write_merge_manifest(manifest_path, source_identity, outputs)
+    metadata['merge_source_fingerprint'] = fingerprint
+    print('  Reusing merged dataset: validated legacy source order and freshness.')
+    return metadata
+
 def merge_binary_datasets(binary_files, metadata_files, output_binary, output_metadata):
+    """Merge datasets under a lock shared by every writer for this output."""
+    output_binary = Path(output_binary)
+    output_metadata = Path(output_metadata)
+    output_binary.parent.mkdir(parents=True, exist_ok=True)
+    output_metadata.parent.mkdir(parents=True, exist_ok=True)
+    lock_paths = sorted({
+        Path(str(output_binary.resolve()) + '.merge.lock'),
+        Path(str(output_metadata.resolve()) + '.merge.lock'),
+    })
+    with ExitStack() as locks:
+        for lock_path in lock_paths:
+            locks.enter_context(FileLock(str(lock_path)))
+        return _merge_binary_datasets_locked(
+            binary_files,
+            metadata_files,
+            output_binary,
+            output_metadata,
+        )
+
+
+def _merge_binary_datasets_locked(binary_files, metadata_files, output_binary, output_metadata):
     """
     Merge multiple binary datasets into one
     
@@ -358,6 +585,9 @@ def merge_binary_datasets(binary_files, metadata_files, output_binary, output_me
     print(f"🔗 Merging {len(binary_files)} datasets...")
     print(f"{'='*70}")
     
+    if len(binary_files) != len(metadata_files):
+        raise ValueError('Binary datasets and metadata files must have matching lengths.')
+
     # Load all metadata
     all_metadata = []
     total_positions = 0
@@ -376,6 +606,25 @@ def merge_binary_datasets(binary_files, metadata_files, output_binary, output_me
     for meta in all_metadata[1:]:
         if meta['position_size'] != position_size:
             raise ValueError("Cannot merge incompatible datasets! Different configs detected.")
+
+    for binary_file, metadata_file, meta in zip(
+        binary_files, metadata_files, all_metadata
+    ):
+        if Path(meta.get('binary_file', '')).resolve() != Path(binary_file).resolve():
+            raise ValueError(
+                f"Metadata {Path(metadata_file).name} does not describe "
+                f"{Path(binary_file).name}."
+            )
+        expected_bytes = int(meta.get('total_positions', 0) or 0) * int(position_size)
+        try:
+            actual_bytes = Path(binary_file).stat().st_size
+        except OSError as exc:
+            raise FileNotFoundError(f"Missing source dataset {binary_file}") from exc
+        if actual_bytes != expected_bytes:
+            raise ValueError(
+                f"Source dataset {Path(binary_file).name} has {actual_bytes} bytes, "
+                f"expected {expected_bytes} from its metadata."
+            )
 
     repetition_sidecars = [meta.get('repetition_sidecar_file') for meta in all_metadata]
     has_repetition_sidecar = any(repetition_sidecars)
@@ -411,7 +660,6 @@ def merge_binary_datasets(binary_files, metadata_files, output_binary, output_me
     # source file are ordered by game (all moves of game 0, then game 1, …) and the history
     # walk relies solely on GameID equality to detect game boundaries, the remapped IDs
     # preserve that property while eliminating cross-file collisions.
-    print(f"\n  🔨 Writing merged binary file (with GameID remapping)...")
     chunk_bytes = 256 * 1024 * 1024
     records_per_chunk = max(1, chunk_bytes // int(position_size))
     record_dtype = np.dtype({
@@ -423,11 +671,34 @@ def merge_binary_datasets(binary_files, metadata_files, output_binary, output_me
     output_repetition_file = Path(str(output_binary) + '.repetition.bin')
     output_repetition_building = Path(str(output_repetition_file) + '.building')
 
+    source_identity = _merge_source_identity(binary_files, metadata_files, all_metadata)
+    cached_metadata = _try_reuse_combined_dataset(
+        binary_files,
+        metadata_files,
+        all_metadata,
+        output_binary,
+        output_metadata,
+        output_repetition_file,
+        source_identity,
+        total_positions,
+        position_size,
+        has_repetition_sidecar,
+    )
+    if cached_metadata is not None:
+        return cached_metadata
+
+    print(f"\n  🔨 Writing merged binary file (with GameID remapping)...")
+    output_binary = Path(output_binary)
+    output_metadata = Path(output_metadata)
+    output_binary.parent.mkdir(parents=True, exist_ok=True)
+    binary_building = Path(str(output_binary) + '.building')
+    metadata_building = Path(str(output_metadata) + '.building')
+
     # Rewrite GameIDs in large vectorized chunks. This keeps the same binary layout, but avoids
     # millions of tiny struct.unpack/pack calls while merging large PGN months.
     game_id_offset = 0
     
-    with open(output_binary, 'wb') as outfile:
+    with open(binary_building, 'wb') as outfile:
         repetition_out = open(output_repetition_building, 'wb') if has_repetition_sidecar else None
         try:
             for i, (binary_file, meta) in enumerate(zip(binary_files, all_metadata), 1):
@@ -490,8 +761,18 @@ def merge_binary_datasets(binary_files, metadata_files, output_binary, output_me
             if repetition_out is not None:
                 repetition_out.close()
 
+    if binary_building.stat().st_size != total_positions * int(position_size):
+        raise ValueError('Merged binary size does not match its expected record count.')
+    if (
+        has_repetition_sidecar
+        and output_repetition_building.stat().st_size != total_positions
+    ):
+        raise ValueError('Merged repetition sidecar does not match its expected record count.')
+    if _merge_source_identity(binary_files, metadata_files, all_metadata) != source_identity:
+        raise RuntimeError('Source datasets changed while the combined dataset was being merged.')
     if has_repetition_sidecar:
         os.replace(output_repetition_building, output_repetition_file)
+    os.replace(binary_building, output_binary)
     
     # Create combined metadata
     combined_metadata = {
@@ -507,9 +788,29 @@ def merge_binary_datasets(binary_files, metadata_files, output_binary, output_me
             raise ValueError("Merged repetition sidecar does not align with merged positions.")
         combined_metadata['repetition_sidecar_file'] = str(output_repetition_file)
         combined_metadata['repetition_sidecar_format'] = 'u8_occurrences_v1'
+    combined_metadata['merge_source_fingerprint'] = _merge_source_fingerprint(
+        source_identity
+    )
     
-    with open(output_metadata, 'wb') as f:
-        pickle.dump(combined_metadata, f)
+    try:
+        with open(metadata_building, 'wb') as f:
+            pickle.dump(combined_metadata, f)
+        os.replace(metadata_building, output_metadata)
+    finally:
+        if metadata_building.exists():
+            metadata_building.unlink()
+
+    output_identity = _combined_output_identity(
+        output_binary,
+        output_metadata,
+        output_repetition_file,
+        has_repetition_sidecar,
+    )
+    _write_merge_manifest(
+        _merge_manifest_path(output_metadata),
+        source_identity,
+        output_identity,
+    )
     
     final_size_mb = output_binary.stat().st_size / (1024**2)
     

@@ -358,7 +358,47 @@ def _resolve_player_input_contract(model, config: dict):
     history_positions = int(
         input_spec.get("history_positions", model_cfg.get("history_positions", 0))
     )
-    return get_input_encoder(encoder_id), history_positions
+    input_encoder = get_input_encoder(encoder_id)
+    repetition_plane_mode = "unknown"
+    if encoder_id == "planes_history_v2":
+        repetition_plane_mode = input_encoder.resolve_repetition_plane_mode(
+            model_spec=model_spec if isinstance(model_spec, dict) else None,
+            model_config=model_cfg,
+        )
+    return input_encoder, history_positions, repetition_plane_mode
+
+
+def _encode_player_history_pair(
+    input_encoder,
+    board,
+    repetition_plane_mode: str,
+    repetition_count: int,
+):
+    """Encode a stored history frame with the checkpoint's repetition contract."""
+    if repetition_plane_mode == "exact":
+        return input_encoder.encode_pair(
+            board,
+            repetition_count=int(repetition_count),
+        )
+    return input_encoder.encode_pair(board)
+
+
+def _encode_player_current_position(
+    input_encoder,
+    board,
+    *,
+    flip_perspective: bool,
+    repetition_plane_mode: str,
+    repetition_count: int,
+):
+    """Encode the current frame without reinterpreting legacy/unknown specs."""
+    if repetition_plane_mode == "exact":
+        return input_encoder.encode(
+            board,
+            flip_perspective=flip_perspective,
+            repetition_count=int(repetition_count),
+        )
+    return input_encoder.encode(board, flip_perspective=flip_perspective)
 
 
 # ---------------------------------------------------------------------------
@@ -586,7 +626,11 @@ class _ModelPlayer:
         self.device = device
         self.use_mcts = use_mcts
         self.simulations = simulations
-        self.input_encoder, self.history_positions = _resolve_player_input_contract(model, config)
+        (
+            self.input_encoder,
+            self.history_positions,
+            self.repetition_plane_mode,
+        ) = _resolve_player_input_contract(model, config)
         self.use_amp = bool(
             config.get('hardware', {}).get('use_amp', True) and device.type == 'cuda'
         )
@@ -639,12 +683,23 @@ class _ModelPlayer:
             )
         if self.history_positions <= 0:
             return
-        self.board_history.append(self.input_encoder.encode_pair(native_board))
+        self.board_history.append(
+            _encode_player_history_pair(
+                self.input_encoder,
+                native_board,
+                self.repetition_plane_mode,
+                repetition_count,
+            )
+        )
         max_keep = self.history_positions
         if len(self.board_history) > max_keep:
             self.board_history = self.board_history[-max_keep:]
 
-    def _build_input_tensor(self, board: native_chess.Board) -> np.ndarray:
+    def _build_input_tensor(
+        self,
+        board: native_chess.Board,
+        repetition_count: int,
+    ) -> np.ndarray:
         """Build (C, 8, 8) input tensor including history planes."""
         flip_history = (board.turn == native_chess.BLACK)
         history = self.board_history[-self.history_positions:] if self.history_positions else []
@@ -652,7 +707,13 @@ class _ModelPlayer:
             black_pov if flip_history else white_pov
             for white_pov, black_pov in history
         ]
-        current = self.input_encoder.encode(board, flip_perspective=flip_history)
+        current = _encode_player_current_position(
+            self.input_encoder,
+            board,
+            flip_perspective=flip_history,
+            repetition_plane_mode=self.repetition_plane_mode,
+            repetition_count=repetition_count,
+        )
         return self.input_encoder.stack_history(
             current,
             history_tensors,
@@ -673,7 +734,8 @@ class _ModelPlayer:
         if native_board is None:
             native_board = _native_board(board)
             self._current_native_board = native_board
-        inp = self._build_input_tensor(native_board)
+        repetition_count = self._ensure_current_position_count(native_board)
+        inp = self._build_input_tensor(native_board, repetition_count)
         t = (
             torch.from_numpy(inp)
             .unsqueeze(0)
@@ -749,7 +811,11 @@ class _BatchedModelPlayer:
             if self.mcts_budget_mode == "time"
             else None
         )
-        self.input_encoder, self.history_positions = _resolve_player_input_contract(model, config)
+        (
+            self.input_encoder,
+            self.history_positions,
+            self.repetition_plane_mode,
+        ) = _resolve_player_input_contract(model, config)
         self.use_amp = bool(
             config.get('hardware', {}).get('use_amp', True) and device.type == 'cuda'
         )
@@ -806,11 +872,18 @@ class _BatchedModelPlayer:
         if native_board is None:
             native_board = _native_board(board)
             state["native_board"] = native_board
-        self._ensure_current_position_count(state, native_board)
+        repetition_count = self._ensure_current_position_count(state, native_board)
         if self.history_positions <= 0:
             return
         history = state.setdefault("board_history", [])
-        history.append(self.input_encoder.encode_pair(native_board))
+        history.append(
+            _encode_player_history_pair(
+                self.input_encoder,
+                native_board,
+                self.repetition_plane_mode,
+                repetition_count,
+            )
+        )
         max_keep = self.history_positions
         if len(history) > max_keep:
             state["board_history"] = history[-max_keep:]
@@ -823,7 +896,14 @@ class _BatchedModelPlayer:
             hist_entry[1] if use_black_pov else hist_entry[0]
             for hist_entry in recent_history
         ]
-        current = self.input_encoder.encode(board, flip_perspective=use_black_pov)
+        repetition_count = self._ensure_current_position_count(state, board)
+        current = _encode_player_current_position(
+            self.input_encoder,
+            board,
+            flip_perspective=use_black_pov,
+            repetition_plane_mode=self.repetition_plane_mode,
+            repetition_count=repetition_count,
+        )
         return self.input_encoder.stack_history(
             current,
             history_tensors,

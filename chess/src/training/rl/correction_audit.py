@@ -293,9 +293,10 @@ def evaluate_correction_cohort(
                 search_q_delta_parts.append(search_q_delta_chunk[valid_rows].cpu())
                 target_entropy_parts.append(target_entropy[valid_rows].cpu())
     finally:
-        # Assign each flag directly: calling train() on the root recursively
-        # overwrites any per-module mode restored earlier in the traversal.
-        for module, was_training in module_modes:
+        # Restore the root through its public mode transition so architectures
+        # with eval-time reparameterization can restore their training graph.
+        model.train(module_modes[0][1])
+        for module, was_training in module_modes[1:]:
             module.training = was_training
 
     if not top1_parts:

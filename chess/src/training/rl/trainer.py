@@ -2697,19 +2697,23 @@ def _horizontal_flip_eligible_mask(boards, *, input_encoder_id=None, history_pos
     """Return rows where file mirroring is an exact chess symmetry.
 
     Castling is asymmetric around the a<->h reflection (the king starts on the
-    e-file, not on the centre line).  V9 stores castling in plane 12 of every
-    16-plane frame; v10 stores current castling rights in metadata planes
-    13:17 after H chronological 13-plane history frames and the current
-    13-plane state.  Select offsets from the encoder contract, never by
-    assuming one layout for both profiles.
+    e-file, not on the centre line). V9 stores castling in plane 12 of every
+    16-plane frame; v10 stores castling rights at its encoder-defined current
+    metadata offset after the chronological history frames. Select offsets
+    from the encoder contract, never by assuming one layout for both profiles.
     """
     if boards.dim() != 4:
         return torch.ones(int(boards.size(0)), dtype=torch.bool, device=boards.device)
     if input_encoder_id == "planes_history_v2":
         if history_positions is None:
             raise ValueError("v10 augmentation requires history_positions from the model input spec")
-        castling_start = int(history_positions) * 13 + 13
-        castling_end = castling_start + 4
+        from src.models.data.nested_cnn_v10.encoder import (
+            CASTLING_RIGHTS_PLANES,
+            CURRENT_METADATA_START,
+        )
+
+        castling_start = CURRENT_METADATA_START(history_positions)
+        castling_end = castling_start + CASTLING_RIGHTS_PLANES
         if int(boards.size(1)) < castling_end:
             raise ValueError(
                 f"v10 augmentation expected castling planes {castling_start}:{castling_end}, "
@@ -2732,23 +2736,25 @@ def _maybe_augment_batch(
     legal_indices,
     legal_mask,
     config,
+    reply_action_indices=None,
+    reply_targets=None,
     *,
     input_encoder_id=None,
     history_positions=None,
 ):
     rl_cfg = config.get("reinforcement_learning", {})
     if not rl_cfg.get("use_augmentation", False):
-        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask
+        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask, reply_action_indices, reply_targets
     if not rl_cfg.get("augment_horizontal_flip", False):
-        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask
+        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask, reply_action_indices, reply_targets
 
     prob = rl_cfg.get("augment_prob", 0.5)
     if prob <= 0:
-        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask
+        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask, reply_action_indices, reply_targets
 
     batch_size = boards.size(0)
     if batch_size == 0:
-        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask
+        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask, reply_action_indices, reply_targets
 
     flip_mask = (
         torch.rand(batch_size, device=boards.device) < prob
@@ -2758,7 +2764,7 @@ def _maybe_augment_batch(
         history_positions=history_positions,
     )
     if not flip_mask.any():
-        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask
+        return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask, reply_action_indices, reply_targets
 
     boards[flip_mask] = torch.flip(boards[flip_mask], dims=[3])
 
@@ -2798,7 +2804,19 @@ def _maybe_augment_batch(
                 )
                 legal_indices[active_legal] = remapped_legal
 
-    return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask
+    forward_map = _get_hflip_forward_index_map().to(device=boards.device)
+    if reply_action_indices is not None:
+        valid_actions = flip_mask & (reply_action_indices >= 0) & (reply_action_indices < int(ACTION_SIZE))
+        reply_action_indices[valid_actions] = forward_map[
+            reply_action_indices[valid_actions].long()
+        ].to(dtype=reply_action_indices.dtype)
+    if reply_targets is not None:
+        valid_targets = flip_mask & (reply_targets >= 0) & (reply_targets < int(ACTION_SIZE))
+        reply_targets[valid_targets] = forward_map[
+            reply_targets[valid_targets].long()
+        ].to(dtype=reply_targets.dtype)
+
+    return boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask, reply_action_indices, reply_targets
 
 
 def _final_outcome_targets(value_targets, epsilon=1e-6):
@@ -3266,6 +3284,8 @@ def train_on_batch_rl(
         orig_q_targets,
         policy_kld_targets,
         search_visits,
+        reply_action_indices,
+        reply_targets,
     ) = (
         replay_batch.boards,
         replay_batch.policy_indices,
@@ -3285,6 +3305,8 @@ def train_on_batch_rl(
         replay_batch.orig_q_targets,
         replay_batch.policy_kld_targets,
         replay_batch.search_visits,
+        replay_batch.reply_action_indices,
+        replay_batch.reply_targets,
     )
     if config["reinforcement_learning"].get("replay_fp16", False):
         boards = boards.float()
@@ -3292,7 +3314,7 @@ def train_on_batch_rl(
         value_targets = value_targets.float()
         moves_left_targets = moves_left_targets.float()
 
-    boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask = _maybe_augment_batch(
+    boards, policy_indices, policy_values, policy_mask, legal_indices, legal_mask, reply_action_indices, reply_targets = _maybe_augment_batch(
         boards,
         policy_indices,
         policy_values,
@@ -3300,6 +3322,8 @@ def train_on_batch_rl(
         legal_indices,
         legal_mask,
         config,
+        reply_action_indices=reply_action_indices,
+        reply_targets=reply_targets,
         input_encoder_id=(
             getattr(model, "input_encoder_id", None)
             or (getattr(model, "model_spec", {}) or {}).get("input_spec", {}).get("encoder_id")
@@ -3321,6 +3345,8 @@ def train_on_batch_rl(
     policy_sample_weights = policy_sample_weights.to(device, non_blocking=True)
     value_sample_weights = value_sample_weights.to(device, non_blocking=True)
     moves_left_targets = moves_left_targets.to(device, non_blocking=True)
+    reply_action_indices = reply_action_indices.to(device, non_blocking=True).long().reshape(-1)
+    reply_targets = reply_targets.to(device, non_blocking=True).long().reshape(-1)
     if root_q_targets is None:
         root_q_targets = torch.full_like(value_targets, float("nan"), dtype=torch.float32)
     root_q_targets = root_q_targets.to(device, non_blocking=True).reshape(-1)
@@ -3390,6 +3416,10 @@ def train_on_batch_rl(
         0.0,
         float(rl_cfg.get("value_search_consistency_loss_weight", 0.0)),
     )
+    reply_head_loss_weight = max(
+        0.0,
+        float(rl_cfg.get("reply_head_loss_weight", 0.1)),
+    )
     freeze_batchnorm_stats = bool(rl_cfg.get("freeze_batchnorm_stats", False))
     with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
         with _freeze_batchnorm_running_stats(model, freeze_batchnorm_stats):
@@ -3400,6 +3430,8 @@ def train_on_batch_rl(
                     return_moves_left=True,
                     return_search_aux=True,
                     return_training_aux=True,
+                    reply_action_indices=reply_action_indices,
+                    dropout_profile="rl",
                 )
                 if not isinstance(training_outputs, dict):
                     raise RuntimeError(
@@ -3420,10 +3452,11 @@ def train_on_batch_rl(
                     ) = training_outputs["bn"]
                     soft_policy_logits = training_outputs["soft_policy"]
                     bn_soft_policy_logits = training_outputs["bn_soft_policy"]
+                    reply_policy_logits = training_outputs["reply_policy"]
                 except (KeyError, TypeError, ValueError) as exc:
                     raise RuntimeError(
                         "v10 training auxiliaries must contain main, bn, soft_policy, "
-                        "and bn_soft_policy outputs."
+                        "bn_soft_policy, and reply_policy outputs."
                     ) from exc
             else:
                 policy_logits, value_pred, moves_left_pred, search_q_pred = model(
@@ -3433,6 +3466,24 @@ def train_on_batch_rl(
                     return_search_aux=True,
                 )
         policy_pred = F.log_softmax(policy_logits.float(), dim=1)
+        if v10_training_aux:
+            reply_valid_mask = (
+                (reply_action_indices >= 0)
+                & (reply_action_indices < int(ACTION_SIZE))
+                & (reply_targets >= 0)
+                & (reply_targets < int(ACTION_SIZE))
+            )
+            reply_safe_targets = reply_targets.clamp(min=0, max=int(ACTION_SIZE) - 1)
+            reply_loss_rows = F.cross_entropy(
+                reply_policy_logits.float(), reply_safe_targets, reduction="none"
+            )
+            reply_head_loss = (
+                (reply_loss_rows * reply_valid_mask.to(dtype=reply_loss_rows.dtype)).sum()
+                / reply_valid_mask.sum().clamp_min(1).to(dtype=reply_loss_rows.dtype)
+            )
+        else:
+            reply_valid_mask = torch.zeros_like(reply_targets, dtype=torch.bool)
+            reply_head_loss = policy_pred.new_zeros(())
         legal_policy_log_probs, valid_legal_mask, safe_legal_indices = _legal_only_log_probs(
             policy_logits,
             legal_indices,
@@ -3809,6 +3860,7 @@ def train_on_batch_rl(
                 policy_objective
                 + value_objective
                 + soft_policy_loss_weight * soft_policy_loss
+                + reply_head_loss_weight * reply_head_loss
             )
         else:
             policy_objective = main_policy_objective
@@ -4032,6 +4084,9 @@ def train_on_batch_rl(
         "soft_policy_bn_loss": float(soft_policy_bn_loss.detach().item()),
         "soft_policy_valid_rows": int(soft_policy_valid_rows.sum().item()),
         "soft_policy_loss_weight": soft_policy_loss_weight if v10_training_aux else 0.0,
+        "reply_head_loss": float(reply_head_loss.detach().item()),
+        "reply_head_loss_weight": reply_head_loss_weight if v10_training_aux else 0.0,
+        "reply_head_rows": int(reply_valid_mask.sum().item()),
         "soft_policy_temperature": soft_policy_temperature if v10_training_aux else 0.0,
         "correction_top1_correct": correction_top1_correct,
         "effective_weight_sum": policy_effective_weight_sum,

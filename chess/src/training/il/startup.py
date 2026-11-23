@@ -415,7 +415,7 @@ def _safe_int(value):
         return None
 
 
-def _resume_contract_mismatch(model, checkpoint):
+def _resume_contract_mismatch(model, checkpoint, *, allow_policy_head_change=False):
     """Reject a full resume when a checkpoint belongs to a different model/data contract."""
     target_spec = getattr(model, "model_spec", None)
     if not isinstance(target_spec, dict):
@@ -434,6 +434,18 @@ def _resume_contract_mismatch(model, checkpoint):
         ("repetition plane mode", target_input.get("repetition_plane_mode"), source_input.get("repetition_plane_mode")),
         ("policy codec", target_policy.get("codec_id"), source_policy.get("codec_id")),
     )
+    if (
+        not allow_policy_head_change
+        and target_spec.get("architecture_id") == source_spec.get("architecture_id") == "nested_cnn_v10"
+    ):
+        setting = "policy_head_normalization"
+        target_norm = (target_spec.get("model_kwargs") or {}).get(setting, "fixed_variance")
+        source_norm = (source_spec.get("model_kwargs") or {}).get(setting, "fixed_variance")
+        checks += ((
+            "policy head normalization",
+            str(target_norm).strip().lower(),
+            str(source_norm).strip().lower(),
+        ),)
     mismatches = [
         f"{name}: current={current!r}, checkpoint={saved!r}"
         for name, current, saved in checks
@@ -755,6 +767,7 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
     estimated_elo_mcts_se = None
     estimated_elo_mcts_ci95 = None
     estimated_elo_mcts_simulations = None
+    history_csv = None
     selected_compatibility_ratio = None
     transfer_match_ratio = None
     transfer_freeze_epochs = int(startup_plan.get("transfer_freeze_epochs", 0) or 0)
@@ -807,8 +820,11 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
         checkpoint = load_checkpoint_file(str(selected_checkpoint), device)
         if "model_state_dict" not in checkpoint:
             raise KeyError(f"Checkpoint missing 'model_state_dict': {selected_checkpoint}")
+        history_csv = checkpoint.get("history_csv")
         if start_mode in {"resume", "transfer"}:
-            contract_mismatch = _resume_contract_mismatch(model, checkpoint)
+            contract_mismatch = _resume_contract_mismatch(
+                model, checkpoint, allow_policy_head_change=start_mode == "transfer"
+            )
             if contract_mismatch:
                 if start_mode == "transfer":
                     raise ValueError(
@@ -968,6 +984,7 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
         "estimated_elo_mcts_se": estimated_elo_mcts_se,
         "estimated_elo_mcts_ci95": estimated_elo_mcts_ci95,
         "estimated_elo_mcts_simulations": estimated_elo_mcts_simulations,
+        "history_csv": history_csv,
         "selected_compatibility_ratio": selected_compatibility_ratio,
         "transfer_match_ratio": transfer_match_ratio,
         "transfer_freeze_epochs": transfer_freeze_epochs,

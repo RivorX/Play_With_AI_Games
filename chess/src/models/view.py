@@ -173,10 +173,16 @@ def _build_model_rows(
             input_planes = None
 
     version = model_cfg.get("version", getattr(model, "model_version", "n/a"))
+    drop_path_rates = None
+    if architecture_id == "nested_cnn_v10":
+        from src.models.contracts import resolve_v10_drop_path_rates
+
+        drop_path_rates = resolve_v10_drop_path_rates(config, model_cfg)
     filters = _safe_int(model_cfg.get("trunk_channels", model_cfg.get("filters")))
     blocks = _safe_int(model_cfg.get("outer_blocks", model_cfg.get("num_residual_blocks")))
     bottleneck = _safe_int(model_cfg.get("bottleneck_channels"))
-    dropout = _safe_float(model_cfg.get("dropout"))
+    dropout_config = model_cfg.get("dropout")
+    dropout = _safe_float(dropout_config)
     drop_path_rate = _safe_float(model_cfg.get("drop_path_rate"))
     policy_channels = _safe_int(model_cfg.get("policy_head_channels", model_cfg.get("policy_head_conv_filters")))
     value_filters = _safe_int(model_cfg.get("value_head_filters"))
@@ -244,12 +250,48 @@ def _build_model_rows(
             feature_parts.append("SE")
     if use_layer_scale:
         feature_parts.append("LayerScale")
+    activation_id = model_cfg.get("activation_id")
+    if activation_id:
+        feature_parts.append(f"activation={activation_id}")
     global_pool_blocks = model_cfg.get("global_pool_blocks")
     if global_pool_blocks:
         feature_parts.append(f"global pool={','.join(str(i) for i in global_pool_blocks)}")
-    if dropout is not None and dropout > 0:
+    directional_blocks = model_cfg.get("directional_context_blocks")
+    if directional_blocks:
+        context_directions = (
+            "rank/file/diagonal"
+            if model_cfg.get("directional_context_diagonals", False)
+            else "rank/file"
+        )
+        feature_parts.append(
+            f"{context_directions} context="
+            f"{','.join(str(i) for i in directional_blocks)}"
+        )
+    if isinstance(dropout_config, dict):
+        profile_parts = []
+        for profile_name in ("il", "rl"):
+            rates = dropout_config.get(profile_name)
+            if not isinstance(rates, dict):
+                continue
+            active_rates = []
+            for head, raw_rate in rates.items():
+                rate = _safe_float(raw_rate)
+                if rate is not None and rate > 0.0:
+                    active_rates.append(f"{head}={rate:.2f}")
+            if active_rates:
+                profile_parts.append(
+                    f"{profile_name.upper()}[{', '.join(active_rates)}]"
+                )
+        if profile_parts:
+            feature_parts.append("dropout=" + "; ".join(profile_parts))
+    elif dropout is not None and dropout > 0:
         feature_parts.append(f"dropout={dropout:.3f}")
-    if drop_path_rate is not None and drop_path_rate > 0:
+    if drop_path_rates is not None:
+        feature_parts.append(
+            "DropPath "
+            f"IL={drop_path_rates['il']:.2f}/RL={drop_path_rates['rl']:.2f}"
+        )
+    elif drop_path_rate is not None and drop_path_rate > 0:
         feature_parts.append(f"sd={drop_path_rate:.3f}")
     if feature_parts:
         rows.append(("Features", ", ".join(feature_parts)))

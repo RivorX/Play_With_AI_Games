@@ -12,6 +12,7 @@ Implements a minimal-but-practical UCI command set:
 import argparse
 import copy
 import sys
+import time
 from pathlib import Path
 
 import torch
@@ -36,7 +37,15 @@ from src.common.runtime import legacy_architecture_scoped_file, model_alias_file
 class UCIChessEngine:
     """UCI front-end for registered chess models."""
 
-    def __init__(self, config, checkpoint_path, device, use_mcts=True, simulations=None):
+    def __init__(
+        self,
+        config,
+        checkpoint_path,
+        device,
+        use_mcts=True,
+        simulations=None,
+        warmup_on_ready=False,
+    ):
         self.config = copy.deepcopy(config)
         self.device = device
         self.version = self.config.get("model", {}).get("version", "v?.?")
@@ -58,6 +67,8 @@ class UCIChessEngine:
         )
         self._simulations_explicit = simulations is not None
         self.move_overhead_ms = 50
+        self._warmup_on_ready = bool(warmup_on_ready)
+        self._warmup_attempted = False
 
         self.use_amp = bool(
             self.config.get("hardware", {}).get("use_amp", True) and self.device.type == "cuda"
@@ -86,6 +97,33 @@ class UCIChessEngine:
 
     def _send(self, text):
         print(text, flush=True)
+
+    def _warm_model(self):
+        """Run one batch-1 inference to prime the current model/device path."""
+        input_dtype = (
+            torch.float16
+            if self.device.type == "cuda" and self.use_mcts
+            else torch.float32
+        )
+        sample = torch.as_tensor(
+            self._build_history_tensor(),
+            dtype=input_dtype,
+            device=self.device,
+        ).unsqueeze(0).contiguous(memory_format=torch.channels_last)
+        started = time.perf_counter()
+        policy, value = predict_raw(
+            self.model,
+            sample,
+            use_amp=self.use_amp,
+            amp_dtype=self.amp_dtype,
+        )
+        if policy.shape[0] != 1 or value.shape[0] != 1:
+            raise RuntimeError("warmup inference returned an invalid batch shape")
+        if not torch.isfinite(policy).all() or not torch.isfinite(value).all():
+            raise RuntimeError("warmup inference returned non-finite outputs")
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        return time.perf_counter() - started
 
     @staticmethod
     def _parse_bool(value):
@@ -468,6 +506,22 @@ class UCIChessEngine:
             if cmd == "uci":
                 self._uci()
             elif cmd == "isready":
+                if self._warmup_on_ready and not self._warmup_attempted:
+                    self._warmup_attempted = True
+                    try:
+                        warmup_s = self._warm_model()
+                        self._send(
+                            "info string batch-1 inference warmup completed "
+                            f"in {warmup_s:.3f}s (weights unchanged; no graph capture)"
+                        )
+                    except Exception as exc:
+                        self._send(
+                            "info string requested inference warmup failed; "
+                            f"engine is not ready ({type(exc).__name__}: {exc})"
+                        )
+                        raise RuntimeError(
+                            "requested UCI inference warmup failed"
+                        ) from exc
                 self._send("readyok")
             elif cmd == "ucinewgame":
                 self._new_game()
@@ -535,6 +589,14 @@ def main():
         default=None,
         help="Use a fixed MCTS simulation budget unless UCI go supplies movetime/nodes.",
     )
+    parser.add_argument(
+        "--warmup",
+        action="store_true",
+        help=(
+            "Run one batch-1 model inference before the first isready reply; "
+            "this primes eager kernels but does not compile or capture MCTS graphs."
+        ),
+    )
     args = parser.parse_args()
 
     config_path = Path(args.config)
@@ -565,6 +627,7 @@ def main():
         device=device,
         use_mcts=not args.no_mcts,
         simulations=args.simulations,
+        warmup_on_ready=args.warmup,
     )
     engine.loop()
 

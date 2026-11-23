@@ -46,8 +46,10 @@ Pozostałe wejścia:
 ```powershell
 python .\chess\scripts\eval_elo.py       # ocena checkpointów vs Stockfish
 python .\chess\scripts\list_models.py    # checkpointy i metadane
-python .\chess\scripts\uci_engine.py     # adapter UCI
+python .\chess\scripts\uci_engine.py     # adapter UCI; add --warmup to prime batch-1 before first readyok
 ```
+
+Warmup, checkpoint and CUDA Graph lifetime are described in [inference warmup](docs/inference_warmup.md).
 
 ## Jak działa model
 
@@ -68,7 +70,7 @@ Wejście zawiera bieżącą pozycję, historię pozycji oraz metadane szachowe (
 
 ### IL — Imitation Learning
 
-`train_il.py` buduje dane binarne i cache z PGN, a potem trenuje model w mixed precision. Najlepszy checkpoint jest wybierany przez monitor walidacyjny; SWA tworzy dodatkowy, uśredniony checkpoint. Ustawienia treningu są w `chess/config/default.yaml`, a przygotowanie danych w `chess/config/data.yaml`.
+`train_il.py` buduje dane binarne i cache z PGN, a potem trenuje model w mixed precision. Najlepszy checkpoint jest wybierany przez monitor walidacyjny. Ustawienia treningu są w `chess/config/default.yaml`, a przygotowanie danych w `chess/config/data.yaml`.
 
 Najważniejsze artefakty:
 
@@ -100,6 +102,12 @@ Poniższe obrazy są zapisanymi artefaktami konkretnych zakończonych runów, pr
 Run obejmuje 42 epoki modelu o 3.13 mln parametrów i 8 blokach. Najlepszy punkt walidacyjny miał `val loss = 2.0950`, `policy top-1 = 65.31%` i `value MAE = 0.3084`; dashboard raportuje także MCTS Elo `2015` dla najlepszego checkpointu.
 
 ![IL training progress](docs/training/il-v9.9b.png)
+
+### IL — v10
+
+Trening objął 50 epok modelu o 4.31 mln parametrów i 8 blokach. W ostatniej epoce model osiągnął najniższą łączną stratę walidacyjną (`2.0738`), `policy top-1 = 65.56%` i `value MAE = 0.3080`. Do końcowego pomiaru Elo względem Stockfisha użyto checkpointu z 47. epoki, wybranego przez monitor `value_aware`. Uzyskał on szacowane `1947` Elo dla samej sieci oraz `2796`, `2818` i `2879` Elo dla MCTS przy odpowiednio 96, 192 i 384 symulacjach.
+
+![Przebieg treningu IL v10](docs/training/IL_v10.png)
 
 ### RL — rl62
 

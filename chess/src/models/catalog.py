@@ -581,6 +581,7 @@ def load_checkpoint_metadata(checkpoint_path, base_dir=None):
         "modified": "",
         "mtime_ts": 0.0,
         "epoch": None,
+        "loss": None,
         "top1": None,
         "val_loss": None,
         "policy_loss": None,
@@ -606,6 +607,7 @@ def load_checkpoint_metadata(checkpoint_path, base_dir=None):
         "architecture_id": None,
         "input_encoder_id": None,
         "policy_codec_id": None,
+        "optimizer_no_decay_bias_norm": False,
         "startup_mode": None,
         "error": None,
     }
@@ -630,6 +632,7 @@ def load_checkpoint_metadata(checkpoint_path, base_dir=None):
         return entry
 
     entry["epoch"] = _safe_int(checkpoint.get("epoch"))
+    entry["loss"] = _safe_float(checkpoint.get("loss"))
     entry["top1"] = _safe_float(checkpoint.get("val_policy_top1", checkpoint.get("policy_top1_acc")))
     entry["val_loss"] = _safe_float(checkpoint.get("val_loss", checkpoint.get("loss")))
     entry["policy_loss"] = _safe_float(checkpoint.get("val_policy_loss", checkpoint.get("policy_loss")))
@@ -694,6 +697,9 @@ def load_checkpoint_metadata(checkpoint_path, base_dir=None):
         entry["input_planes"] = input_spec.get("input_planes")
         entry["policy_codec_id"] = policy_spec.get("codec_id")
         model_kwargs = model_spec.get("model_kwargs") or {}
+        entry["optimizer_no_decay_bias_norm"] = bool(
+            model_kwargs.get("optimizer_no_decay_bias_norm", False)
+        )
     else:
         model_kwargs = checkpoint.get("model_architecture") or {}
         entry["architecture_id"] = model_kwargs.get(

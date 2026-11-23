@@ -53,6 +53,8 @@ def prepare_legal_masked_soft_policy_target(
     row_mask=None,
     legal_indices=None,
     min_support=2,
+    logits_shape=None,
+    device=None,
 ):
     """Prepare target-only tensors once for one or more policy heads.
 
@@ -79,12 +81,18 @@ def prepare_legal_masked_soft_policy_target(
         valid rows and effective sample weights. This bundle can be reused
         across heads that share the same targets and weighting.
     """
-    if logits_reference.ndim != 2:
-        raise ValueError(
-            "logits_reference must have shape (batch, actions), "
-            f"got {tuple(logits_reference.shape)}"
-        )
-    batch_size, action_count = logits_reference.shape
+    if logits_reference is None:
+        if logits_shape is None or device is None:
+            raise ValueError("logits_shape and device are required without logits_reference")
+        batch_size, action_count = tuple(logits_shape)
+    else:
+        if logits_reference.ndim != 2:
+            raise ValueError(
+                "logits_reference must have shape (batch, actions), "
+                f"got {tuple(logits_reference.shape)}"
+            )
+        batch_size, action_count = logits_reference.shape
+        device = logits_reference.device
     if batch_size <= 0 or action_count <= 0:
         raise ValueError("logits must have a non-empty batch and action dimension")
     temperature = float(temperature)
@@ -92,7 +100,7 @@ def prepare_legal_masked_soft_policy_target(
         raise ValueError(f"temperature must be finite and positive, got {temperature!r}")
     min_support = max(1, int(min_support))
 
-    device = logits_reference.device
+    device = torch.device(device)
     with torch.no_grad():
         legal = torch.ones((batch_size, action_count), dtype=torch.bool, device=device)
         if legal_mask is not None:

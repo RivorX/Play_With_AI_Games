@@ -18,6 +18,15 @@ def _with_defaults(defaults, values):
     return result
 
 
+def _validate_drop_path_rate(value, path):
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f'{path} must be a finite numeric value in [0, 1)')
+    rate = float(value)
+    if not math.isfinite(rate) or not 0.0 <= rate < 1.0:
+        raise ValueError(f'{path} must be a finite numeric value in [0, 1)')
+    return rate
+
+
 # The YAML is grouped by the pipeline stage that owns each knob.  Runtime code
 # still receives the compact legacy-shaped mapping, so cache and training code
 # do not need to know presentation details.
@@ -100,17 +109,13 @@ _AUTO_TUNE_DEFAULTS = {
 }
 
 _IL_DEFAULTS = {
+    'dataloader_num_workers': 2,
+    'drop_path_rate': 0.05,
     'lr_plateau_patience': 'auto',
     'lr_plateau_factor': 0.7,
     'lr_plateau_min_scale': 0.35,
     'lr_plateau_cooldown': 1,
     'lr_plateau_reset_patience': True,
-    'swa_auto_min_epoch': 36,
-    'swa_anneal_epochs': 5,
-    'swa_min_updates_before_stop': 8,
-    'swa_lr_ratio': 0.08,
-    'swa_lr_max': 0.00012,
-    'swa_bn_refresh_max_batches': 512,
 }
 
 _HARDWARE_DEFAULTS = {
@@ -158,6 +163,10 @@ _CENTRAL_INFERENCE_DEFAULTS = {
     'stall_warning_s': 15,
     'load_timeout_s': 300,
     'use_compile': True,
+    # Eager central models can run one batch-1 forward during model loading.
+    # This primes eager kernels before the first request, at explicit startup
+    # cost; compiled models already warm every configured compile bucket.
+    'eager_warmup_on_load': False,
     # Central batch sizes vary, so autotuning's new-shape cost outweighs
     # steady-state gains by default. Users may explicitly enable it.
     'cudnn_benchmark': False,
@@ -294,6 +303,7 @@ _RL_KEY_ALIASES = {
 # Stable implementation defaults. Public loss settings are also declared in
 # the grouped YAML and normalized here for flat/legacy configs.
 _RL_DEFAULTS = {
+    'drop_path_rate': 0.02,
     # Optional loss-side KL attention is disabled when cap retention already uses KL.
     'policy_surprise_weight': 0.0,
     # Self-play/search runtime.
@@ -468,6 +478,10 @@ def normalize_rl_config(config):
 
     has_grouped_rl = any(section in rl_cfg for section in _RL_SECTION_PREFIXES)
     if not has_grouped_rl:
+        rl_cfg['drop_path_rate'] = _validate_drop_path_rate(
+            rl_cfg.get('drop_path_rate', 0.02),
+            'reinforcement_learning.drop_path_rate',
+        )
         _reject_removed_policy_correction_mixture(rl_cfg)
         rl_cfg.setdefault('mcts_algorithm', 'gumbel')
         _validate_mcts_algorithm(rl_cfg['mcts_algorithm'])
@@ -524,6 +538,10 @@ def normalize_rl_config(config):
     if isinstance(stockfish_cfg, dict):
         normalized['stockfish_elo'] = stockfish_cfg
 
+    normalized['drop_path_rate'] = _validate_drop_path_rate(
+        normalized.get('drop_path_rate', 0.02),
+        'reinforcement_learning.drop_path_rate',
+    )
     _reject_removed_fixed_teacher_budget_keys(normalized)
     _reject_removed_policy_correction_mixture(normalized)
     normalized['mcts_batch_size'] = int(normalized.get('mcts_simulations', 192))
@@ -838,6 +856,10 @@ def normalize_config(config):
     config['imitation_learning'] = _with_defaults(
         _IL_DEFAULTS,
         config.get('imitation_learning', {}),
+    )
+    config['imitation_learning']['drop_path_rate'] = _validate_drop_path_rate(
+        config['imitation_learning'].get('drop_path_rate', 0.05),
+        'imitation_learning.drop_path_rate',
     )
     config['hardware'] = _with_defaults(
         _HARDWARE_DEFAULTS,

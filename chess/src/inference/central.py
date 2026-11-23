@@ -1459,6 +1459,9 @@ def central_inference_server(
     )
     quiet_startup = True
     central_use_compile = bool(_central_inference_option(config, 'use_compile', False))
+    eager_warmup_on_load = bool(
+        _central_inference_option(config, 'eager_warmup_on_load', False)
+    )
     if central_use_compile:
         if _compile_batch_buckets_override is None:
             compile_batch_buckets = _central_compile_batch_buckets(max_batch)
@@ -1666,10 +1669,17 @@ def central_inference_server(
                 flush=True,
             )
 
-        def _warmup_central_model(model, label):
-            if not central_use_compile or device.type != 'cuda':
+        def _warmup_central_model(model, label, *, eager_only=False):
+            if device.type != 'cuda':
                 return None
-            warmup_batches = list(compile_batch_buckets)
+            if eager_only:
+                if not eager_warmup_on_load:
+                    return None
+                warmup_batches = [1]
+            else:
+                if not central_use_compile:
+                    return None
+                warmup_batches = list(compile_batch_buckets)
             if not warmup_batches:
                 return None
             model_spec = getattr(model, 'model_spec', {}) or {}
@@ -1885,6 +1895,19 @@ def central_inference_server(
                         f"({type(exc).__name__}: {exc}); using the original model.",
                         flush=True,
                     )
+            if not load_info["compiled"] and eager_warmup_on_load:
+                try:
+                    load_info["warmup_s"] = _warmup_central_model(
+                        model,
+                        label,
+                        eager_only=True,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Central inference requested eager warmup for model "
+                        f"'{label}', but its batch-1 forward failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
             models[label] = model
             model_specs[label] = model_spec
             if debug_enabled:
@@ -2994,13 +3017,21 @@ def central_inference_server(
                             return f"{label}(reused)"
                         folded_pairs = int(info.get("folded_conv_bn_pairs", 0) or 0)
                         if folded_pairs:
-                            return f"{label}(folded {folded_pairs} Conv-BN)"
+                            summary = f"{label}(folded {folded_pairs} Conv-BN"
+                            warmup_s = info.get("warmup_s")
+                            if warmup_s is not None:
+                                summary += f", warmup {float(warmup_s):.2f}s"
+                            return summary + ")"
                         if info.get("fvi_inference_copy"):
-                            return (
+                            summary = (
                                 f"{label}(FVI scales folded "
                                 f"{info.get('fvi_scale_modules_folded', 0)}, "
-                                f"runtime {info.get('fvi_runtime_scale_modules', 0)})"
+                                f"runtime {info.get('fvi_runtime_scale_modules', 0)}"
                             )
+                            warmup_s = info.get("warmup_s")
+                            if warmup_s is not None:
+                                summary += f", warmup {float(warmup_s):.2f}s"
+                            return summary + ")"
                         warmup_s = info.get("warmup_s")
                         if warmup_s is not None:
                             return f"{label}(warmup {float(warmup_s):.2f}s)"

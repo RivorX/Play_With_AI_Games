@@ -343,6 +343,8 @@ def predict_single_position(
             value_scalar = value_logits_to_scalar(value_logits)[0]
             return policy_probs[0].float().cpu().numpy(), float(value_scalar.item())
     finally:
-        for module, training in module_modes:
+        if was_training and callable(getattr(model, "train", None)):
+            model.train(True)
+        for module, training in module_modes[1:]:
             module.training = training
 

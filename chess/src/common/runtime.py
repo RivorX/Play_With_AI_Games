@@ -129,6 +129,7 @@ def build_model_architecture_metadata(config):
         'use_se_bottleneck',
         'se_reduction',
         'drop_path_rate',
+        'drop_path_rates',
         'use_coord_conv',
         'use_layer_scale',
         'layer_scale_init',
@@ -146,6 +147,9 @@ def build_model_architecture_metadata(config):
         'outer_blocks',
         'inner_residual_units',
         'global_pool_blocks',
+        'directional_context_blocks',
+        'directional_context_diagonals',
+        'activation_id',
         'input_encoder_id',
         'policy_codec_id',
         'value_head_id',
@@ -154,6 +158,13 @@ def build_model_architecture_metadata(config):
     for key in keys:
         if key in model_cfg:
             metadata[key] = model_cfg[key]
+    if str(model_cfg.get('architecture_id', '')) == 'nested_cnn_v10':
+        from src.models.contracts import resolve_v10_drop_path_rates
+
+        metadata['drop_path_rates'] = resolve_v10_drop_path_rates(
+            config,
+            model_cfg,
+        )
     return metadata
 
 

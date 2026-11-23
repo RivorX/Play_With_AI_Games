@@ -1519,6 +1519,16 @@ def _soft_target_value_key_config(cfg):
     return key_cfg
 
 
+def _validate_wdl_value_key(cfg):
+    value_key_cfg = _soft_target_value_key_config(cfg)
+    if bool((cfg or {}).get('value', True)) and not bool(value_key_cfg.get('include_turn', True)):
+        raise ValueError(
+            'soft_targets.value_key.include_turn must be true because PGN WDL labels '
+            'are expressed from the side-to-move POV.'
+        )
+    return value_key_cfg
+
+
 def _soft_target_key_signature_tuple(cfg):
     cfg = dict(cfg or {})
     return (
@@ -2172,7 +2182,7 @@ def _aggregate_soft_targets_parallel(binary_file, position_size, source_indices,
     chunks = list(_soft_target_index_chunks(source_indices_array, chunk_size))
     workers = _resolve_soft_target_workers(cfg, len(chunks))
 
-    value_key_cfg = _soft_target_value_key_config(cfg)
+    value_key_cfg = _validate_wdl_value_key(cfg) if value_enabled else _soft_target_value_key_config(cfg)
     final_key_workers = _resolve_soft_target_workers(cfg, len(final_indices_array))
     final_key_chunk_size = _soft_target_chunk_size(cfg, len(final_indices_array), final_key_workers)
     final_key_bytes, final_value_key_bytes = _build_final_soft_target_key_arrays(
@@ -2818,6 +2828,8 @@ def _build_soft_targets(binary_file, position_size, source_indices, final_indice
     if not cfg.get('enabled', False):
         return None
 
+    _validate_wdl_value_key(cfg)
+
     final_indices_array = np.asarray(final_indices, dtype=np.uint32)
     policy_mass_threshold = float(cfg.get('policy_mass_threshold', 0.995) or 0.995)
     policy_mass_threshold = max(0.0, min(1.0, policy_mass_threshold))
@@ -3063,13 +3075,39 @@ def _signature_hash_array_for_indices(binary_file, position_size, indices, cfg, 
     hashes = np.zeros((len(indices),), dtype=np.uint64)
     if len(indices) == 0:
         return hashes
+
+    history_positions = max(0, int(history_positions or 0))
+    mode = str((cfg or {}).get('mode', 'fen'))
+    use_sorted_history = (
+        mode in {'fen', 'fen_no_counters', 'pieces'}
+        and bool((cfg or {}).get('include_history', True))
+        and history_positions > 0
+        and (len(indices) < 2 or bool(np.all(indices[1:] > indices[:-1])))
+    )
+    signature_cfg = dict(cfg or {})
+    signature_cfg['mode'] = mode
+
     with open(binary_file, 'rb') as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            for row, idx in enumerate(indices):
-                key = _position_signature_for_index(mm, position_size, int(idx), cfg, history_positions)
-                if key is not None:
-                    hashes[row] = np.frombuffer(key[:8], dtype=np.uint64, count=1)[0]
+            if use_sorted_history:
+                signatures = _iter_sorted_sample_signatures(
+                    mm,
+                    position_size,
+                    indices,
+                    signature_cfg,
+                    history_positions,
+                )
+                for row, (_, key) in enumerate(signatures):
+                    if key is not None:
+                        hashes[row] = np.frombuffer(key[:8], dtype=np.uint64, count=1)[0]
+            else:
+                for row, idx in enumerate(indices):
+                    key = _position_signature_for_index(
+                        mm, position_size, int(idx), cfg, history_positions
+                    )
+                    if key is not None:
+                        hashes[row] = np.frombuffer(key[:8], dtype=np.uint64, count=1)[0]
         finally:
             mm.close()
     return hashes
@@ -3976,9 +4014,13 @@ def _build_index_cache_paths(metadata, config):
     binary_identity = {
         'binary_file': str(binary_path.resolve()),
         'binary_size': binary_size,
+        'binary_mtime_ns': binary_mtime_ns,
         'total_positions': int(metadata.get('total_positions', 0) or 0),
         'position_size': int(metadata.get('position_size', 0) or 0),
     }
+    source_fingerprint = str(metadata.get('merge_source_fingerprint') or '').strip()
+    if source_fingerprint:
+        binary_identity['merge_source_fingerprint'] = source_fingerprint
     range_payload = {
         **binary_identity,
         'game_range_cache_schema': 1,
@@ -4057,6 +4099,15 @@ def _build_index_cache_paths(metadata, config):
     ).hexdigest()[:16]
     range_digest = hashlib.sha1(
         json.dumps(range_payload, sort_keys=True, default=str).encode('utf-8')
+    ).hexdigest()[:16]
+    selection_cache_payload = {
+        'selection_cache_schema': 1,
+        'binary_identity': binary_identity,
+        'index_digest': index_digest,
+        'soft_digest': soft_digest,
+    }
+    selection_cache_digest = hashlib.sha1(
+        json.dumps(selection_cache_payload, sort_keys=True, default=str).encode('utf-8')
     ).hexdigest()[:16]
 
     legacy_range_payload = dict(range_payload)
@@ -4141,6 +4192,10 @@ def _build_index_cache_paths(metadata, config):
         'index_digest': index_digest,
         'soft_digest': soft_digest,
         'manifest': cache_dir / f"il_prepare_{index_digest}_{soft_digest}.json",
+        'selection_manifest': cache_dir / f"il_selection_{selection_cache_digest}.json",
+        'selection_cache_digest': selection_cache_digest,
+        'binary_identity': binary_identity,
+        'soft_targets_enabled': bool((data_cfg.get('soft_targets', {}) or {}).get('enabled', False)),
         'game_ranges': cache_dir / f"il_game_ranges_{range_digest}.npz",
         'legacy_game_ranges': [cache_dir / f"il_game_ranges_{digest}.npz" for digest in legacy_range_digests],
         'train': cache_dir / f"il_indices_{index_digest}_train.npy",
@@ -4274,6 +4329,214 @@ def _save_prepare_manifest(path, metadata, config, index_cache_paths, train_indi
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding='utf-8')
 
 
+def _cache_file_identity(path):
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    return {'size': int(stat.st_size), 'mtime_ns': int(stat.st_mtime_ns)}
+
+
+def _load_completed_selection_cache(index_cache_paths, metadata, soft_targets_cfg):
+    """Load a complete selected-pool cache only when its source and files match."""
+    manifest_path = index_cache_paths.get('selection_manifest')
+    if manifest_path is None or not Path(manifest_path).is_file():
+        return None
+
+    try:
+        manifest = json.loads(Path(manifest_path).read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    digests = manifest.get('digests')
+    if not isinstance(digests, dict):
+        return None
+
+    if (
+        manifest.get('selection_cache_schema') != 1
+        or manifest.get('selection_cache_digest')
+        != index_cache_paths.get('selection_cache_digest')
+        or manifest.get('binary_identity') != index_cache_paths.get('binary_identity')
+        or digests.get('indices')
+        != index_cache_paths.get('index_digest')
+        or digests.get('soft_targets')
+        != index_cache_paths.get('soft_digest')
+    ):
+        return None
+
+    try:
+        counts = manifest.get('counts')
+        epoch_counts = manifest.get('epoch_counts')
+        stages = manifest.get('selection_stages')
+        cached_files = manifest.get('cached_files')
+        if not all(isinstance(value, dict) for value in (counts, epoch_counts, cached_files)):
+            return None
+        if not isinstance(stages, list):
+            return None
+        expected_train = int(counts['train_indices'])
+        expected_val = int(counts['val_indices'])
+        expected_total = int(metadata.get('total_positions', 0) or 0)
+        if expected_train <= 0 or expected_val <= 0:
+            return None
+        train_path = Path(index_cache_paths['train'])
+        val_path = Path(index_cache_paths['val'])
+        if (
+            cached_files.get('train_indices') != _cache_file_identity(train_path)
+            or cached_files.get('val_indices') != _cache_file_identity(val_path)
+        ):
+            return None
+        train_indices = np.load(train_path, mmap_mode='r')
+        val_indices = np.load(val_path, mmap_mode='r')
+        if (
+            train_indices.ndim != 1
+            or val_indices.ndim != 1
+            or train_indices.dtype != np.uint32
+            or val_indices.dtype != np.uint32
+            or len(train_indices) != expected_train
+            or len(val_indices) != expected_val
+            or int(train_indices[-1]) >= expected_total
+            or int(val_indices[-1]) >= expected_total
+        ):
+            return None
+
+        train_soft_targets = None
+        val_soft_targets = None
+        soft_files = {}
+        if bool(soft_targets_cfg.get('enabled', False)):
+            train_paths = _soft_target_paths(index_cache_paths, 'train')
+            val_paths = _soft_target_paths(index_cache_paths, 'val')
+            train_soft_targets = _load_soft_target_arrays(train_paths, expected_train)
+            val_soft_targets = _load_soft_target_arrays(val_paths, expected_val)
+            if train_soft_targets is None or val_soft_targets is None:
+                return None
+            for split, paths in (('train', train_paths), ('val', val_paths)):
+                for key, path in paths.items():
+                    identity = _cache_file_identity(path)
+                    if identity is not None:
+                        soft_files[f'{split}_{key}'] = identity
+            if soft_files != cached_files.get('soft_targets'):
+                return None
+
+        return {
+            'train_indices': train_indices,
+            'val_indices': val_indices,
+            'train_soft_targets': train_soft_targets,
+            'val_soft_targets': val_soft_targets,
+            'game_count': int(counts['games']),
+            'train_game_count': int(counts['train_games']),
+            'val_game_count': int(counts['val_games']),
+            'epoch_train_count': epoch_counts.get('train'),
+            'epoch_val_count': epoch_counts.get('val'),
+            'selection_stages': [
+                (str(stage['stage']), int(stage['train']), int(stage['val']))
+                for stage in stages
+            ],
+        }
+    except (KeyError, OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def _load_cached_game_length_lookup(index_cache_paths, total_positions):
+    """Read the cached game ranges into the compact lookup used by IL batches."""
+    path = index_cache_paths.get('game_ranges')
+    if path is None or not Path(path).is_file():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as cached:
+            game_ids = np.asarray(cached['game_id'], dtype=np.uint32)
+            starts = np.asarray(cached['start'], dtype=np.uint32)
+            ends = np.asarray(cached['end'], dtype=np.uint32)
+        if (
+            len(game_ids) == 0
+            or len(game_ids) != len(starts)
+            or len(game_ids) != len(ends)
+            or int(ends.max()) != int(total_positions)
+            or np.any(ends < starts)
+        ):
+            return None
+        max_game_id = int(game_ids.max())
+        if max_game_id <= max(1_000_000, len(game_ids) * 4):
+            lengths = np.zeros(max_game_id + 1, dtype=np.uint16)
+            lengths[game_ids] = np.minimum(65535, ends - starts).astype(np.uint16, copy=False)
+            return lengths
+        return {
+            int(game_id): min(65535, int(end) - int(start))
+            for game_id, start, end in zip(game_ids, starts, ends)
+        }
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _save_completed_selection_cache(index_cache_paths, train_indices, val_indices,
+                                    game_count, train_game_count, val_game_count,
+                                    epoch_train_count, epoch_val_count, selection_stages,
+                                    train_soft_targets, val_soft_targets):
+    if (
+        index_cache_paths.get('soft_targets_enabled', False)
+        and (train_soft_targets is None or val_soft_targets is None)
+    ):
+        return
+
+    train_path = Path(index_cache_paths['train'])
+    val_path = Path(index_cache_paths['val'])
+    _save_npy_atomic(train_path, np.asarray(train_indices, dtype=np.uint32))
+    _save_npy_atomic(val_path, np.asarray(val_indices, dtype=np.uint32))
+
+    soft_files = {}
+    for split, arrays in (('train', train_soft_targets), ('val', val_soft_targets)):
+        if arrays is None:
+            continue
+        for key, path in _soft_target_paths(index_cache_paths, split).items():
+            identity = _cache_file_identity(path)
+            if identity is not None:
+                soft_files[f'{split}_{key}'] = identity
+
+    payload = {
+        'selection_cache_schema': 1,
+        'selection_cache_digest': index_cache_paths['selection_cache_digest'],
+        'binary_identity': index_cache_paths['binary_identity'],
+        'digests': {
+            'indices': index_cache_paths['index_digest'],
+            'soft_targets': index_cache_paths['soft_digest'],
+        },
+        'counts': {
+            'games': int(game_count or 0),
+            'train_games': int(train_game_count or 0),
+            'val_games': int(val_game_count or 0),
+            'train_indices': int(len(train_indices)),
+            'val_indices': int(len(val_indices)),
+        },
+        'epoch_counts': {
+            'train': None if epoch_train_count is None else int(epoch_train_count),
+            'val': None if epoch_val_count is None else int(epoch_val_count),
+        },
+        'selection_stages': _selection_stages_payload(selection_stages),
+        'cached_files': {
+            'train_indices': _cache_file_identity(train_path),
+            'val_indices': _cache_file_identity(val_path),
+            'soft_targets': soft_files,
+        },
+    }
+    manifest_path = Path(index_cache_paths['selection_manifest'])
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = manifest_path.with_name(
+        f'.{manifest_path.name}.{os.getpid()}.tmp'
+    )
+    try:
+        with open(temporary_path, 'w', encoding='utf-8') as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, manifest_path)
+    finally:
+        if temporary_path.exists():
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
+
+
 class BinaryChessDataset(Dataset):
     """
     Memory-mapped dataset with POV and Dynamic Sliding Window support
@@ -4389,7 +4652,9 @@ class BinaryChessDataset(Dataset):
             try:
                 cached = np.load(cache_path, mmap_mode='r')
                 if len(cached) == len(indices) and cached.dtype == np.uint32:
-                    return cached
+                    result = cached
+                    cached = None
+                    return result
             except (OSError, ValueError):
                 pass
             finally:
@@ -4440,21 +4705,33 @@ class BinaryChessDataset(Dataset):
                 self._repetition_file.fileno(), 0, access=mmap.ACCESS_READ
             )
 
-    def _repetition_count_at(self, position_index):
-        if self._repetition_mmap is None:
-            return None
-        value = int(self._repetition_mmap[int(position_index)])
-        return None if value == 255 else min(2, value)
-
-    @staticmethod
-    def _set_repetition_plane(tensor, repetition_count):
-        value = -1.0 if repetition_count is None else min(2, int(repetition_count)) / 2.0
-        tensor[12].fill(value)
-    
     def __len__(self):
         return len(self.indices)
     
     def __getitem__(self, idx):
+        return self._get_item(idx)
+
+    def __getitems__(self, indices):
+        """Fetch a batch while writing v10 boards into one contiguous array."""
+        if (
+            self.input_encoder_id != 'planes_history_v2'
+            or not self.return_numpy
+            or len(indices) == 0
+        ):
+            return [self._get_item(idx) for idx in indices]
+
+        from src.models.data.nested_cnn_v10.encoder import input_planes
+
+        batch_boards = np.empty(
+            (len(indices), input_planes(self.history_positions), 8, 8),
+            dtype=self.board_np_dtype,
+        )
+        return [
+            self._get_item(idx, board_out=batch_boards[batch_idx])
+            for batch_idx, idx in enumerate(indices)
+        ]
+
+    def _get_item(self, idx, *, board_out=None):
         """
         Get item with POV and dynamic sliding window history
         
@@ -4480,8 +4757,40 @@ class BinaryChessDataset(Dataset):
         move_idx   = struct.unpack('H', data[42:44])[0]   # 🔧 FIXED: offset +2
         move_target = struct.unpack('H', data[44:46])[0]  # 🔧 FIXED: offset +2
         outcome    = struct.unpack('f', data[46:50])[0]   # 🔧 FIXED: offset +2
+        turn = get_turn_from_move_idx(move_idx)
         if move_target >= ACTION_SIZE and move_target < AZ_ACTION_SIZE:
             move_target = az_index_to_policy_index(move_target)
+        reply_action_index = -1
+        reply_target_index = -1
+        if self.input_encoder_id == 'planes_history_v2':
+            # Compact records are written in source-game ply order. Only use
+            # the following record when its identity and ply prove it is the
+            # immediate reply; never infer an action from a soft policy target.
+            record_count = len(self._mmap) // self.position_size
+            next_position_idx = position_idx + 1
+            if (
+                0 <= move_target < ACTION_SIZE
+                and move_idx < 0xFFFF
+                and next_position_idx < record_count
+            ):
+                next_offset = next_position_idx * self.position_size
+                next_data = self._mmap[next_offset:next_offset + self.position_size]
+                next_game_id = struct.unpack('I', next_data[38:42])[0]
+                next_move_idx = struct.unpack('H', next_data[42:44])[0]
+                next_target = struct.unpack('H', next_data[44:46])[0]
+                if next_target >= ACTION_SIZE and next_target < AZ_ACTION_SIZE:
+                    try:
+                        next_target = az_index_to_policy_index(next_target)
+                    except ValueError:
+                        next_target = -1
+                if (
+                    next_game_id == game_id
+                    and next_move_idx == move_idx + 1
+                    and get_turn_from_move_idx(next_move_idx) != turn
+                    and 0 <= next_target < ACTION_SIZE
+                ):
+                    reply_action_index = int(move_target)
+                    reply_target_index = int(next_target)
         total_moves = None
         if self.game_length_by_id is not None:
             total_moves = _lookup_game_length(self.game_length_by_id, game_id)
@@ -4491,26 +4800,28 @@ class BinaryChessDataset(Dataset):
             raise ValueError(f"Invalid compact board size: {len(compact_board)} (expected 38)")
         
         # Determine whose turn it is
-        turn = get_turn_from_move_idx(move_idx)
         is_black_turn = turn == chess.BLACK
 
         if self.input_encoder_id == 'planes_history_v2':
-            from src.models.data.nested_cnn_v10.helpers import compact_to_tensor as v10_compact_to_tensor
-
-            board_tensor = v10_compact_to_tensor(
-                compact_board,
-                turn=turn,
-                flip_perspective=is_black_turn,
-                dtype=self.board_np_dtype,
+            from src.models.data.nested_cnn_v10.encoder import (
+                input_planes as v10_input_planes,
             )
-            if self.repetition_plane_mode == 'exact':
-                self._set_repetition_plane(
-                    board_tensor, self._repetition_count_at(position_idx)
+            expected_planes = v10_input_planes(self.history_positions)
+            if board_out is None:
+                v10_stack = np.empty(
+                    (expected_planes, 8, 8), dtype=self.board_np_dtype
                 )
-            if board_tensor.shape != (20, 8, 8):
-                raise ValueError(
-                    f"Invalid v10 current tensor shape: {board_tensor.shape} (expected (20, 8, 8))"
-                )
+            else:
+                if (
+                    not isinstance(board_out, np.ndarray)
+                    or board_out.shape != (expected_planes, 8, 8)
+                    or board_out.dtype != self.board_np_dtype
+                    or not board_out.flags.c_contiguous
+                    or not board_out.flags.aligned
+                    or not board_out.flags.writeable
+                ):
+                    raise ValueError("board_out must be a writable contiguous v10 sample array")
+                v10_stack = board_out
         else:
             # Keep the established v9 encoding path and output byte-for-byte stable.
             board_tensor = compact_to_tensor(compact_board, flip_perspective=is_black_turn)
@@ -4522,6 +4833,7 @@ class BinaryChessDataset(Dataset):
         # changes (= different game) or we run out of file.  This correctly assembles
         # history regardless of which positions the per-game selector returned.
         history_tensors = []
+        v10_history_count = 0
         
         if self.history_positions > 0:
             current_offset = position_idx - 1
@@ -4538,46 +4850,51 @@ class BinaryChessDataset(Dataset):
                 if hist_game_id != game_id:
                     break
                 
-                hist_compact_board = hist_data[:38]  # 🔧 FIXED: 38 bytes
-                
                 # All history boards use the CURRENT player's POV for consistency.
                 if self.input_encoder_id == 'planes_history_v2':
-                    hist_move_idx = struct.unpack('H', hist_data[42:44])[0]
-                    hist_turn = get_turn_from_move_idx(hist_move_idx)
-                    hist_tensor = v10_compact_to_tensor(
-                        hist_compact_board,
-                        turn=hist_turn,
-                        flip_perspective=is_black_turn,
-                        dtype=self.board_np_dtype,
-                    )
-                    if self.repetition_plane_mode == 'exact':
-                        self._set_repetition_plane(
-                            hist_tensor, self._repetition_count_at(current_offset)
-                        )
-                    history_tensors.append(hist_tensor[:13])
+                    v10_history_count += 1
                 else:
+                    hist_compact_board = hist_data[:38]  # 🔧 FIXED: 38 bytes
                     hist_tensor = compact_to_tensor(hist_compact_board, flip_perspective=is_black_turn)
                     history_tensors.append(hist_tensor)
                 # Newest first, reversed below.
                 collected_history += 1
                 current_offset -= 1
             
-            # Reverse to get oldest-first order
-            history_tensors.reverse()
-            
-            # Pad with zeros at the front if not enough history available
-            while len(history_tensors) < self.history_positions:
-                history_tensors.insert(0, self._empty_history_tensor)
+            if self.input_encoder_id != 'planes_history_v2':
+                # Reverse to get oldest-first order
+                history_tensors.reverse()
+
+                # Pad with zeros at the front if not enough history available
+                while len(history_tensors) < self.history_positions:
+                    history_tensors.insert(0, self._empty_history_tensor)
+
+        if self.input_encoder_id == 'planes_history_v2':
+            # The history rows and current row are contiguous in the mmap.
+            # One native call decodes them directly into the final sample.
+            from src.mcts.native import get_native_mcts
+
+            packed_rows = np.frombuffer(self._mmap, dtype=np.uint8)
+            repetition_rows = (
+                np.frombuffer(self._repetition_mmap, dtype=np.uint8)
+                if self.repetition_plane_mode == 'exact' else None
+            )
+            get_native_mcts().write_v10_compact_stack(
+                packed_rows,
+                current_index=position_idx,
+                record_stride=self.position_size,
+                history_count=v10_history_count,
+                history_capacity=self.history_positions,
+                black_pov=is_black_turn,
+                repetitions=repetition_rows,
+                out=v10_stack,
+            )
         
         if self.input_encoder_id == 'planes_history_v2':
             # Repetition planes are either the exact aligned PGN sidecar values
             # or explicit unknown sentinels under the legacy checkpoint contract.
-            if history_tensors:
-                all_tensors = history_tensors + [board_tensor[:13], board_tensor[13:20]]
-            else:
-                all_tensors = [board_tensor]
-            stacked_board = np.concatenate(all_tensors, axis=0)
-            expected_planes = 13 * (1 + self.history_positions) + 7
+            stacked_board = v10_stack
+            expected_planes = v10_input_planes(self.history_positions)
             if stacked_board.shape != (expected_planes, 8, 8):
                 raise ValueError(
                     f"Invalid v10 stacked tensor shape: {stacked_board.shape}; "
@@ -4591,7 +4908,8 @@ class BinaryChessDataset(Dataset):
         
         # 🔧 CRITICAL FIX: .copy() to avoid mmap non-resizable storage issue
         # DataLoader collate requires resizable tensors
-        stacked_board = stacked_board.astype(self.board_np_dtype, copy=True)
+        if self.input_encoder_id != 'planes_history_v2':
+            stacked_board = stacked_board.astype(self.board_np_dtype, copy=True)
         if getattr(self, 'return_numpy', False):
             result = {
                 'board': stacked_board,
@@ -4599,6 +4917,9 @@ class BinaryChessDataset(Dataset):
                 'value': np.asarray([outcome], dtype=np.float32),
                 'move_idx': np.int16(move_idx),
             }
+            if self.input_encoder_id == 'planes_history_v2':
+                result['reply_action_indices'] = np.int64(reply_action_index)
+                result['reply_target_indices'] = np.int64(reply_target_index)
             if total_moves is not None:
                 result['total_moves'] = np.int16(total_moves)
             if self.soft_targets is not None:
@@ -4641,6 +4962,13 @@ class BinaryChessDataset(Dataset):
                 'value': torch.tensor([outcome], dtype=torch.float32),
                 'move_idx': torch.tensor(move_idx, dtype=torch.int16),
             }
+        if self.input_encoder_id == 'planes_history_v2':
+            result['reply_action_indices'] = torch.tensor(
+                reply_action_index, dtype=torch.int64
+            )
+            result['reply_target_indices'] = torch.tensor(
+                reply_target_index, dtype=torch.int64
+            )
         if self.soft_targets is not None:
             result['policy_indices'] = torch.from_numpy(
                 np.array(self.soft_targets['policy_indices'][idx], dtype=np.int16, copy=True)
@@ -4700,10 +5028,14 @@ def _il_collate_value(values, key):
         return torch.stack(values, dim=0)
 
     if isinstance(first, np.ndarray):
-        arr = np.stack(values, axis=0)
+        arr = _shared_preallocated_batch(values) if key == 'board' else None
+        if arr is None:
+            arr = np.stack(values, axis=0)
     else:
         dtype = None
-        if key in {'move', 'move_idx', 'total_moves', 'policy_indices'}:
+        if key in {'reply_action_indices', 'reply_target_indices'}:
+            dtype = np.int64
+        elif key in {'move', 'move_idx', 'total_moves', 'policy_indices'}:
             dtype = np.int16
         elif key in {
             'value',
@@ -4731,10 +5063,39 @@ def _il_collate_value(values, key):
         'policy_mass_kept',
     } and arr.dtype != np.float32:
         arr = arr.astype(np.float32, copy=False)
+    elif key in {'reply_action_indices', 'reply_target_indices'} and arr.dtype != np.int64:
+        arr = arr.astype(np.int64, copy=False)
     elif key in {'move', 'move_idx', 'total_moves', 'policy_indices'} and arr.dtype != np.int16:
         arr = arr.astype(np.int16, copy=False)
 
     return torch.from_numpy(np.ascontiguousarray(arr))
+
+
+def _shared_preallocated_batch(values):
+    """Reuse a board batch already filled by ``BinaryChessDataset.__getitems__``."""
+    first = values[0]
+    backing = first.base
+    if (
+        not isinstance(backing, np.ndarray)
+        or backing.ndim != first.ndim + 1
+        or backing.shape[0] != len(values)
+        or backing.shape[1:] != first.shape
+        or not backing.flags.c_contiguous
+        or not backing.flags.writeable
+    ):
+        return None
+
+    base_pointer = backing.__array_interface__['data'][0]
+    for index, value in enumerate(values):
+        if (
+            value.base is not backing
+            or value.shape != first.shape
+            or value.strides != first.strides
+            or value.__array_interface__['data'][0]
+            != base_pointer + index * backing.strides[0]
+        ):
+            return None
+    return backing
 
 
 def il_collate_fn(batch):
@@ -5478,8 +5839,45 @@ def create_dataloaders(metadata, config):
     encoder = get_input_encoder(input_encoder_id)
     input_planes = int(encoder.input_planes(history_positions))
     hw_cfg = config.get('hardware', {})
-    
-    if split_by_game:
+
+    completed_selection = _load_completed_selection_cache(
+        index_cache_paths,
+        metadata,
+        soft_targets_cfg,
+    )
+    cached_game_lengths = None
+    if completed_selection is not None:
+        cached_game_lengths = _load_cached_game_length_lookup(
+            index_cache_paths,
+            total_positions,
+        )
+        if cached_game_lengths is None:
+            completed_selection = None
+
+    if split_by_game and completed_selection is not None:
+        train_indices = completed_selection['train_indices']
+        val_indices = completed_selection['val_indices']
+        game_count = completed_selection['game_count']
+        train_game_count = completed_selection['train_game_count']
+        val_game_count = completed_selection['val_game_count']
+        epoch_train_count = completed_selection['epoch_train_count']
+        epoch_val_count = completed_selection['epoch_val_count']
+        selection_stages = completed_selection['selection_stages']
+        train_soft_targets = completed_selection['train_soft_targets']
+        val_soft_targets = completed_selection['val_soft_targets']
+        game_length_by_id = cached_game_lengths
+        print(
+            f"\nPreparing IL dataset (positions={total_positions:,}, "
+            f"positions/game={'on' if positions_per_game_enabled else 'off'}, "
+            f"dedup={'on' if sample_dedup_cfg.get('enabled', False) else 'off'}, "
+            f"soft={'on' if soft_targets_cfg.get('enabled', False) else 'off'})"
+        )
+        print(
+            "  - Loaded completed IL selection cache "
+            f"(train={len(train_indices):,}, val={len(val_indices):,})"
+        )
+        _print_il_selection_stage_report(selection_stages)
+    elif split_by_game:
         if need_game_length:
             print(
                 "\nPreparing IL dataset "
@@ -5652,6 +6050,19 @@ def create_dataloaders(metadata, config):
                 game_count,
                 train_game_count,
                 val_game_count,
+                train_soft_targets,
+                val_soft_targets,
+            )
+            _save_completed_selection_cache(
+                index_cache_paths,
+                train_indices,
+                val_indices,
+                game_count,
+                train_game_count,
+                val_game_count,
+                epoch_train_count,
+                epoch_val_count,
+                selection_stages,
                 train_soft_targets,
                 val_soft_targets,
             )
@@ -5885,8 +6296,12 @@ def create_dataloaders(metadata, config):
     if eval_batch_size <= 0:
         eval_multiplier = float(il_cfg.get('eval_batch_size_multiplier', 1.0) or 1.0)
         eval_batch_size = max(1, int(round(train_batch_size * max(1.0, eval_multiplier))))
-    train_num_workers = int(hw_cfg.get('num_workers', 0) or 0)
-    val_num_workers = int(hw_cfg.get('val_num_workers', train_num_workers) or 0)
+    train_num_workers = int(
+        il_cfg.get('dataloader_num_workers', hw_cfg.get('num_workers', 0)) or 0
+    )
+    val_num_workers = int(
+        hw_cfg.get('val_num_workers', min(train_num_workers, 2)) or 0
+    )
     train_prefetch_factor = int(hw_cfg.get('train_prefetch_factor', hw_cfg.get('prefetch_factor', 1)) or 1)
     val_prefetch_factor = int(hw_cfg.get('val_prefetch_factor', hw_cfg.get('prefetch_factor', 1)) or 1)
     train_pin_memory = bool(hw_cfg.get('pin_memory', True))
@@ -5955,6 +6370,7 @@ def create_dataloaders(metadata, config):
     train_loader = DataLoader(
         train_dataset,
         batch_size=train_batch_size,
+        drop_last=True,
         shuffle=(train_sampler is None),
         sampler=train_sampler,
         num_workers=train_num_workers,
@@ -5970,6 +6386,7 @@ def create_dataloaders(metadata, config):
     val_loader = DataLoader(
         val_dataset,
         batch_size=eval_batch_size,
+        drop_last=True,
         shuffle=False,
         num_workers=val_num_workers,
         pin_memory=val_pin_memory,
@@ -5979,6 +6396,17 @@ def create_dataloaders(metadata, config):
         collate_fn=il_collate_fn,
         worker_init_fn=il_worker_init_fn if val_num_workers > 0 else None,
     )
+
+    if len(train_loader) == 0:
+        raise ValueError(
+            "IL training split is smaller than one full batch: "
+            f"positions={len(train_dataset)}, batch_size={train_batch_size}."
+        )
+    if len(val_loader) == 0:
+        raise ValueError(
+            "IL validation split is smaller than one full batch: "
+            f"positions={len(val_dataset)}, batch_size={eval_batch_size}."
+        )
     
     print(
         f"DataLoaders: batch={train_batch_size}/{eval_batch_size}, "

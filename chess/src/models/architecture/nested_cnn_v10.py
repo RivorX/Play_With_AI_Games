@@ -15,6 +15,14 @@ from src.models.data.nested_cnn_v10.encoder import (
     input_planes as encoder_input_planes,
     normalize_repetition_plane_mode,
 )
+from src.models.contracts import (
+    normalize_v10_dropout_config,
+    resolve_v10_drop_path_rates,
+)
+
+
+ACTIVATION_ID = "silu_v1"
+REPLY_POLICY_HEAD_ID = "action_conditioned_spatial_v1"
 
 
 class CoordConv2d(nn.Module):
@@ -74,29 +82,103 @@ class GatedGlobalPoolAffine(nn.Module):
         nn.init.zeros_(self.projection.weight)
         nn.init.zeros_(self.projection.bias)
 
-    def add_shift_offset(self, offset: torch.Tensor) -> None:
-        """Fold an FVI threshold into the shift half, never into the gate."""
-        if offset.numel() != self.channels:
-            raise ValueError(
-                f"Expected {self.channels} FVI offsets, got {offset.numel()}"
-            )
-        with torch.no_grad():
-            self.projection.bias[self.channels :].add_(
-                offset.to(dtype=self.projection.bias.dtype)
-            )
-
     def forward(
         self,
         x: torch.Tensor,
         pooled: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if pooled is None:
-            pooled = torch.cat(
-                (x.mean(dim=(-2, -1)), x.amax(dim=(-2, -1))), dim=1
-            )
+            if self.training and x.dtype == torch.bfloat16:
+                # Inductor can generate non-finite input gradients when this
+                # BF16 max reduction is fused with its convolution producer.
+                # Accumulate the pool in FP32, then restore the pooled dtype
+                # before projection; forward values remain BF16.
+                pool_source = x.float()
+                pooled = torch.cat(
+                    (
+                        pool_source.mean(dim=(-2, -1)),
+                        pool_source.amax(dim=(-2, -1)),
+                    ),
+                    dim=1,
+                ).to(dtype=x.dtype)
+            else:
+                pooled = torch.cat(
+                    (x.mean(dim=(-2, -1)), x.amax(dim=(-2, -1))), dim=1
+                )
         gate_logits, shift = self.projection(pooled).split(self.channels, dim=1)
         scale = 2.0 * torch.sigmoid(gate_logits)
         return x * scale[:, :, None, None] + shift[:, :, None, None]
+
+
+class DirectionalRankFileContext(nn.Module):
+    """Add board-centered means along ranks, files and optionally diagonals."""
+
+    def __init__(self, channels: int, include_diagonals: bool = False) -> None:
+        super().__init__()
+        self.channels = int(channels)
+        if self.channels < 1:
+            raise ValueError("directional context requires positive channels")
+        # Channel gains are a direct low-cost projection of the two pooled
+        # axes. Zero initialization keeps the residual path exactly neutral.
+        self.rank_gain = nn.Parameter(torch.zeros(self.channels))
+        self.file_gain = nn.Parameter(torch.zeros(self.channels))
+        self.register_parameter(
+            "diagonal_gain",
+            nn.Parameter(torch.zeros(self.channels)) if include_diagonals else None,
+        )
+        self.register_buffer(
+            "diagonal_context_matrix",
+            self._make_diagonal_context_matrix() if include_diagonals else None,
+            persistent=False,
+        )
+
+    @staticmethod
+    def _make_diagonal_context_matrix() -> torch.Tensor:
+        """Pool both true-length diagonals and fold board centering into M."""
+        matrix = torch.zeros((64, 64), dtype=torch.float32)
+        squares = [(rank, file) for rank in range(8) for file in range(8)]
+        for target, (rank, file) in enumerate(squares):
+            descending = [
+                source
+                for source, (other_rank, other_file) in enumerate(squares)
+                if other_rank - other_file == rank - file
+            ]
+            ascending = [
+                source
+                for source, (other_rank, other_file) in enumerate(squares)
+                if other_rank + other_file == rank + file
+            ]
+            matrix[target, descending] += 0.5 / len(descending)
+            matrix[target, ascending] += 0.5 / len(ascending)
+        # Every row of the pooling matrix sums to one, so this constant term
+        # is exactly equivalent to subtracting the board mean after pooling.
+        matrix.sub_(1.0 / 64.0)
+        return matrix
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim != 4 or x.shape[-2:] != (8, 8):
+            raise ValueError(
+                f"Directional context expects (B,C,8,8), got {tuple(x.shape)}"
+            )
+        rank_means = x.mean(dim=-1)
+        file_means = x.mean(dim=-2)
+        board_mean = rank_means.mean(dim=-1, keepdim=True)
+        rank_gain = self.rank_gain.to(dtype=rank_means.dtype)
+        file_gain = self.file_gain.to(dtype=file_means.dtype)
+        rank_context = (rank_means - board_mean) * rank_gain.view(1, -1, 1)
+        file_context = (file_means - board_mean) * file_gain.view(1, -1, 1)
+        result = x + rank_context.unsqueeze(-1) + file_context.unsqueeze(-2)
+        if self.diagonal_gain is None:
+            return result
+
+        batch = x.shape[0]
+        flat = x.permute(0, 2, 3, 1).reshape(batch, 64, self.channels)
+        diagonal_context = torch.matmul(self.diagonal_context_matrix, flat)
+        diagonal_gain = self.diagonal_gain.to(dtype=diagonal_context.dtype)
+        diagonal_context = diagonal_context * diagonal_gain.view(1, 1, -1)
+        diagonal_context = diagonal_context.reshape(batch, 8, 8, self.channels)
+        diagonal_context = diagonal_context.permute(0, 3, 1, 2)
+        return result + diagonal_context
 
 
 class FixedVarianceScale(nn.Module):
@@ -129,35 +211,34 @@ class _FVIInferenceScale(nn.Module):
         return x if self.scale_factor == 1.0 else x * self.scale_factor
 
 
-class _FVIInferenceShift(nn.Module):
-    """Frozen per-channel threshold retained in a disposable eval copy."""
+class _FVIInferenceAffine(nn.Module):
+    """Frozen scale and offset retained directly before a nonlinearity."""
 
-    def __init__(self, offset: torch.Tensor) -> None:
+    def __init__(self, scale: float, offset: torch.Tensor) -> None:
         super().__init__()
-        self.register_buffer("offset", offset.detach().clone())
-        # Central eager inference commonly autocasts activations to BF16. Keep
-        # that exact cast with the inference copy so each forward does not
-        # launch a tiny dtype-conversion kernel for every retained shift.
-        self.register_buffer(
-            "_offset_bfloat16",
-            offset.detach().to(dtype=torch.bfloat16),
-            persistent=False,
-        )
-        self.register_buffer(
-            "_offset_float16",
-            offset.detach().to(dtype=torch.float16),
-            persistent=False,
-        )
+        self.scale_factor = float(scale)
+        with torch.inference_mode(False), torch.no_grad():
+            frozen_offset = offset.detach().clone()
+            self.register_buffer("offset", frozen_offset)
+            self.register_buffer(
+                "_offset_bfloat16",
+                frozen_offset.to(dtype=torch.bfloat16),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_offset_float16",
+                frozen_offset.to(dtype=torch.float16),
+                persistent=False,
+            )
 
     def _refresh_dtype_caches(self) -> None:
-        # Rebuild from the current source buffer after dtype/device transforms
-        # or state loading; cached casts must never outlive their source value.
-        self._buffers["_offset_bfloat16"] = self.offset.detach().to(
-            dtype=torch.bfloat16
-        )
-        self._buffers["_offset_float16"] = self.offset.detach().to(
-            dtype=torch.float16
-        )
+        with torch.inference_mode(False), torch.no_grad():
+            self._buffers["_offset_bfloat16"] = self.offset.detach().to(
+                dtype=torch.bfloat16
+            )
+            self._buffers["_offset_float16"] = self.offset.detach().to(
+                dtype=torch.float16
+            )
 
     def _apply(self, fn, recurse: bool = True):
         result = super()._apply(fn, recurse=recurse)
@@ -186,13 +267,14 @@ class _FVIInferenceShift(nn.Module):
         self._refresh_dtype_caches()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scaled = x if self.scale_factor == 1.0 else x * self.scale_factor
         if x.dtype == torch.bfloat16 and self._offset_bfloat16.dtype == x.dtype:
             offset = self._offset_bfloat16
         elif x.dtype == torch.float16 and self._offset_float16.dtype == x.dtype:
             offset = self._offset_float16
         else:
             offset = self.offset.to(dtype=x.dtype)
-        return x + offset.view(1, -1, 1, 1)
+        return scaled + offset.view(1, -1, 1, 1)
 
 
 class NestedResidualUnit(nn.Module):
@@ -211,12 +293,165 @@ class NestedResidualUnit(nn.Module):
             channels
         )
         self.conv1 = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
+        self.reparam_conv1 = nn.Conv2d(channels, channels, 1, bias=False)
         self.norm2 = FixedVarianceScale(1.0, channels)
         self.conv2 = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
+        self.reparam_conv2 = nn.Conv2d(channels, channels, 1, bias=False)
+        self.register_buffer("_eval_conv1_weight", None, persistent=False)
+        self.register_buffer("_eval_conv2_weight", None, persistent=False)
+        self._reparameterized_eval = False
+        self._eval_source_weight_versions = None
+        self._managed_compiled_reparameterization = False
+
+    def _source_weight_versions(self):
+        if self.reparam_conv1 is None or self.reparam_conv2 is None:
+            return None
+        try:
+            return (
+                self.conv1.weight._version,
+                self.reparam_conv1.weight._version,
+                self.conv2.weight._version,
+                self.reparam_conv2.weight._version,
+            )
+        except RuntimeError as exc:
+            if "Inference tensors do not track version counter" not in str(exc):
+                raise
+            return None
+
+    @staticmethod
+    def _cache_fused_weight(
+        destination: torch.Tensor | None,
+        weight: torch.Tensor,
+    ) -> torch.Tensor:
+        if (
+            destination is not None
+            and not destination.is_inference()
+            and destination.shape == weight.shape
+            and destination.device == weight.device
+            and destination.dtype == weight.dtype
+        ):
+            with torch.no_grad():
+                destination.copy_(weight)
+            return destination
+        return weight.detach()
+
+    def _refresh_eval_reparameterization(self) -> None:
+        if self.reparam_conv1 is None or self.reparam_conv2 is None:
+            self._clear_eval_reparameterization()
+            return
+        with torch.inference_mode(False), torch.no_grad():
+            fused_conv1 = self.conv1.weight.detach().clone()
+            fused_conv1[:, :, 1, 1].add_(
+                self.reparam_conv1.weight.detach()[:, :, 0, 0].to(
+                    dtype=fused_conv1.dtype
+                )
+            )
+            fused_conv2 = self.conv2.weight.detach().clone()
+            fused_conv2[:, :, 1, 1].add_(
+                self.reparam_conv2.weight.detach()[:, :, 0, 0].to(
+                    dtype=fused_conv2.dtype
+                )
+            )
+            self._buffers["_eval_conv1_weight"] = self._cache_fused_weight(
+                self._eval_conv1_weight, fused_conv1
+            )
+            self._buffers["_eval_conv2_weight"] = self._cache_fused_weight(
+                self._eval_conv2_weight, fused_conv2
+            )
+        self._reparameterized_eval = True
+        self._eval_source_weight_versions = self._source_weight_versions()
+
+    def _clear_eval_reparameterization(self) -> None:
+        if (
+            not self._reparameterized_eval
+            and self._eval_conv1_weight is None
+            and self._eval_conv2_weight is None
+        ):
+            return
+        self._reparameterized_eval = False
+        self._eval_source_weight_versions = None
+        self._buffers["_eval_conv1_weight"] = None
+        self._buffers["_eval_conv2_weight"] = None
+
+    def invalidate_reparameterization_cache(self) -> None:
+        """Refresh fused kernels after external in-place parameter updates."""
+        if self.training:
+            self._clear_eval_reparameterization()
+        else:
+            self._refresh_eval_reparameterization()
+
+    def _ensure_reparameterization_mode(self) -> None:
+        if self.training:
+            self._managed_compiled_reparameterization = False
+            self._clear_eval_reparameterization()
+        elif self.reparam_conv1 is None or self.reparam_conv2 is None:
+            self._clear_eval_reparameterization()
+        elif not self._reparameterized_eval:
+            self._refresh_eval_reparameterization()
+        elif not torch.compiler.is_compiling():
+            if self._eval_source_weight_versions != self._source_weight_versions():
+                self._refresh_eval_reparameterization()
+
+    def train(self, mode: bool = True):
+        result = super().train(mode)
+        self._managed_compiled_reparameterization = False
+        self._ensure_reparameterization_mode()
+        return result
+
+    def _apply(self, fn, recurse: bool = True):
+        result = super()._apply(fn, recurse=recurse)
+        if self._reparameterized_eval:
+            self._refresh_eval_reparameterization()
+        return result
+
+    def _conv_with_optional_pointwise(
+        self,
+        x: torch.Tensor,
+        spatial_conv: nn.Conv2d,
+        pointwise_conv: nn.Conv2d | None,
+        cached_weight: torch.Tensor | None,
+    ) -> torch.Tensor:
+        use_cache = self._reparameterized_eval and not torch.is_grad_enabled() and (
+            not torch.compiler.is_compiling()
+            or self._managed_compiled_reparameterization
+        )
+        if use_cache:
+            fused_weight = cached_weight
+        elif pointwise_conv is not None:
+            # Sum live parameters so training keeps gradients to both branches.
+            fused_weight = spatial_conv.weight + F.pad(
+                pointwise_conv.weight,
+                (1, 1, 1, 1),
+            )
+        else:
+            return spatial_conv(x)
+
+        return F.conv2d(
+            x,
+            fused_weight,
+            bias=None,
+            stride=spatial_conv.stride,
+            padding=spatial_conv.padding,
+            dilation=spatial_conv.dilation,
+            groups=spatial_conv.groups,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        residual = self.conv1(F.relu(self.norm1(x), inplace=False))
-        residual = self.conv2(F.relu(self.norm2(residual), inplace=False))
+        self._ensure_reparameterization_mode()
+        first_input = F.silu(self.norm1(x), inplace=False)
+        residual = self._conv_with_optional_pointwise(
+            first_input,
+            self.conv1,
+            self.reparam_conv1,
+            self._eval_conv1_weight,
+        )
+        second_input = F.silu(self.norm2(residual), inplace=False)
+        residual = self._conv_with_optional_pointwise(
+            second_input,
+            self.conv2,
+            self.reparam_conv2,
+            self._eval_conv2_weight,
+        )
         return x + residual
 
 
@@ -229,7 +464,6 @@ class NestedResidualBlock(nn.Module):
         bottleneck_channels: int,
         inner_units: int,
         use_global_pool: bool,
-        drop_path_rate: float,
         outer_index: int,
     ) -> None:
         super().__init__()
@@ -261,10 +495,8 @@ class NestedResidualBlock(nn.Module):
         )
         self.expand = nn.Conv2d(bottleneck_channels, trunk_channels, 1, bias=False)
         self.output_norm = FixedVarianceScale(1.0, trunk_channels)
-        self.drop_path_rate = float(drop_path_rate)
 
-    def _drop_path(self, x: torch.Tensor) -> torch.Tensor:
-        rate = self.drop_path_rate
+    def _drop_path(self, x: torch.Tensor, rate: float) -> torch.Tensor:
         if rate <= 0.0 or not self.training:
             return x
         keep = 1.0 - rate
@@ -272,18 +504,25 @@ class NestedResidualBlock(nn.Module):
         mask = torch.empty(shape, dtype=x.dtype, device=x.device).bernoulli_(keep)
         return x * mask / keep
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        residual = self.reduce(F.relu(self.reduce_norm(x), inplace=False))
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        drop_path_rate: float = 0.0,
+    ) -> torch.Tensor:
+        residual = self.reduce(F.silu(self.reduce_norm(x), inplace=False))
         residual = self.inner_units(residual)
         if self.global_pool is not None:
             residual = self.global_pool(residual)
-        residual = self.expand(F.relu(self.expand_norm(residual), inplace=False))
+        residual = self.expand(
+            F.silu(self.expand_norm(residual), inplace=False)
+        )
         residual = self.output_norm(residual)
-        return x + self._drop_path(residual)
+        return x + self._drop_path(residual, drop_path_rate)
 
 
 class NestedCNNV10(nn.Module):
-    """Nested v10 chess CNN with FVI, One-BN training and WDL heads."""
+    """Residual v10 chess CNN with FVI, reparameterization and WDL heads."""
 
     ACTION_PLANES = 73
     ACTION_SIZE = 1858
@@ -292,10 +531,17 @@ class NestedCNNV10(nn.Module):
 
     def __init__(self, config: dict, input_planes: int | None = None) -> None:
         super().__init__()
+        self._reparameterization_mode_training = True
         model_cfg = dict(config.get("model", {}) or {})
         self.model_version = str(model_cfg.get("version", "v10"))
         self.architecture_id = "nested_cnn_v10"
         self.model_config = model_cfg
+        self.activation_id = str(model_cfg.get("activation_id", ACTIVATION_ID))
+        if self.activation_id != ACTIVATION_ID:
+            raise ValueError(
+                "nested_cnn_v10 requires model.activation_id='silu_v1'; "
+                f"received {self.activation_id!r}."
+            )
         if self.model_version != self.REQUIRED_VERSION:
             raise ValueError(
                 "nested_cnn_v10 requires model.version='v10'. "
@@ -308,6 +554,17 @@ class NestedCNNV10(nn.Module):
                 "nested_cnn_v10 requires normalization_mode="
                 "'fixed_variance_one_bn'"
             )
+        self.policy_head_normalization = str(
+            model_cfg.get("policy_head_normalization", "fixed_variance")
+        ).strip().lower()
+        if self.policy_head_normalization not in {
+            "fixed_variance",
+            "group_norm_8_v1",
+        }:
+            raise ValueError(
+                "nested_cnn_v10 policy_head_normalization must be "
+                "'fixed_variance' or 'group_norm_8_v1'."
+            )
         if not bool(model_cfg.get("auxiliary_soft_policy", False)):
             raise ValueError("nested_cnn_v10 requires auxiliary_soft_policy=true")
         self._is_fvi_inference_copy = False
@@ -318,6 +575,21 @@ class NestedCNNV10(nn.Module):
         if self.value_hidden_init != "fan_in_he":
             raise ValueError(
                 "nested_cnn_v10 requires value_hidden_init='fan_in_he'"
+            )
+        self.inner_block_variant = str(
+            model_cfg.get("inner_block_variant", "repvgg_1x1_v1")
+        ).strip().lower()
+        if self.inner_block_variant != "repvgg_1x1_v1":
+            raise ValueError(
+                "nested_cnn_v10 requires inner_block_variant='repvgg_1x1_v1'"
+            )
+        self.reply_policy_head_id = str(
+            model_cfg.get("reply_policy_head_id", "")
+        ).strip().lower()
+        if self.reply_policy_head_id != REPLY_POLICY_HEAD_ID:
+            raise ValueError(
+                "nested_cnn_v10 requires model.reply_policy_head_id="
+                f"{REPLY_POLICY_HEAD_ID!r}; start a fresh v10 run."
             )
         self.soft_policy_temperature = float(
             model_cfg.get("soft_policy_temperature", 4.0)
@@ -335,7 +607,7 @@ class NestedCNNV10(nn.Module):
             model_cfg.get("repetition_plane_mode", "unknown")
         )
 
-        history_positions = int(model_cfg.get("history_positions", 4))
+        history_positions = int(model_cfg.get("history_positions", 8))
         if history_positions < 0:
             raise ValueError("history_positions must be >= 0")
         expected_input_planes = encoder_input_planes(history_positions)
@@ -354,24 +626,25 @@ class NestedCNNV10(nn.Module):
         self.history_positions = history_positions
 
         trunk_channels = int(model_cfg.get("trunk_channels", 192))
-        bottleneck_channels = int(model_cfg.get("bottleneck_channels", 96))
-        outer_blocks = int(model_cfg.get("outer_blocks", 6))
-        inner_units = int(model_cfg.get("inner_residual_units", 2))
+        bottleneck_channels = int(model_cfg.get("bottleneck_channels", 104))
+        outer_blocks = int(model_cfg.get("outer_blocks", 8))
+        inner_units = int(model_cfg.get("inner_residual_units", 1))
         if min(trunk_channels, bottleneck_channels, outer_blocks, inner_units) < 1:
             raise ValueError("v10 channel widths and residual block counts must be positive")
         if bottleneck_channels > trunk_channels:
             raise ValueError("bottleneck_channels must be <= trunk_channels")
 
-        drop_path_rate = float(model_cfg.get("drop_path_rate", 0.05))
-        if not 0.0 <= drop_path_rate < 1.0:
-            raise ValueError("drop_path_rate must be in [0, 1)")
+        self.drop_path_rates = resolve_v10_drop_path_rates(config, model_cfg)
+        self.model_config["drop_path_rates"] = dict(self.drop_path_rates)
         self.policy_head_channels = int(model_cfg.get("policy_head_channels", 96))
         self.value_head_filters = int(model_cfg.get("value_head_filters", 32))
         value_hidden_dim = int(model_cfg.get("value_hidden_dim", 192))
         moves_left_hidden_dim = int(model_cfg.get("moves_left_hidden_dim", 128))
         if min(self.policy_head_channels, self.value_head_filters, value_hidden_dim, moves_left_hidden_dim) < 1:
             raise ValueError("v10 head widths must be positive")
-        dropout = float(model_cfg.get("dropout", 0.08))
+        self.dropout_profiles = normalize_v10_dropout_config(
+            model_cfg.get("dropout", 0.08)
+        )
 
         self.trunk_channels = trunk_channels
         self.bottleneck_channels = bottleneck_channels
@@ -379,19 +652,48 @@ class NestedCNNV10(nn.Module):
 
         self.stem_conv = CoordConv2d(self.input_planes, trunk_channels)
         self.stem_norm = FixedVarianceScale(1.0, trunk_channels)
-        context_blocks = {int(i) for i in model_cfg.get("global_pool_blocks", [2, 4, 6])}
+        context_blocks = {
+            int(i) for i in model_cfg.get("global_pool_blocks", [2, 4, 6, 8])
+        }
         if any(i < 1 or i > outer_blocks for i in context_blocks):
             raise ValueError(
                 f"global_pool_blocks must use 1-based ordinals in 1..{outer_blocks}"
             )
-        rates = torch.linspace(0.0, drop_path_rate, outer_blocks).tolist()
+        directional_context_blocks = {
+            int(i) for i in model_cfg.get("directional_context_blocks", [4])
+        }
+        if any(i < 1 or i > outer_blocks for i in directional_context_blocks):
+            raise ValueError(
+                "directional_context_blocks must use 1-based ordinals in "
+                f"1..{outer_blocks}"
+            )
+        self.directional_context_blocks = tuple(sorted(directional_context_blocks))
+        self.directional_context_diagonals = model_cfg.get(
+            "directional_context_diagonals", False
+        )
+        if not isinstance(self.directional_context_diagonals, bool):
+            raise ValueError("directional_context_diagonals must be a boolean")
+        self.directional_context = nn.ModuleDict(
+            {
+                str(block_index): DirectionalRankFileContext(
+                    trunk_channels,
+                    include_diagonals=self.directional_context_diagonals,
+                )
+                for block_index in self.directional_context_blocks
+            }
+        )
+        self.drop_path_schedules = {
+            profile: tuple(
+                torch.linspace(0.0, maximum, outer_blocks).tolist()
+            )
+            for profile, maximum in self.drop_path_rates.items()
+        }
         self.residual_tower = nn.ModuleList(
             NestedResidualBlock(
                 trunk_channels=trunk_channels,
                 bottleneck_channels=bottleneck_channels,
                 inner_units=inner_units,
                 use_global_pool=(i + 1) in context_blocks,
-                drop_path_rate=rates[i],
                 outer_index=i,
             )
             for i in range(outer_blocks)
@@ -409,7 +711,20 @@ class NestedCNNV10(nn.Module):
         self.policy_conv = nn.Conv2d(
             trunk_channels, self.policy_head_channels, 3, padding=1, bias=False
         )
-        self.policy_norm = FixedVarianceScale(1.0, self.policy_head_channels)
+        if self.policy_head_normalization == "group_norm_8_v1":
+            if self.policy_head_channels % 8:
+                raise ValueError(
+                    "group_norm_8_v1 requires policy_head_channels divisible by 8"
+                )
+            self.policy_norm = nn.GroupNorm(
+                num_groups=8,
+                num_channels=self.policy_head_channels,
+                affine=True,
+            )
+        else:
+            # Keep the legacy module and parameter keys unchanged for old v10
+            # checkpoint specs that omit policy_head_normalization.
+            self.policy_norm = FixedVarianceScale(1.0, self.policy_head_channels)
         self.policy_global_bias = GlobalPoolBias(
             trunk_channels, self.policy_head_channels
         )
@@ -420,6 +735,17 @@ class NestedCNNV10(nn.Module):
         self.register_buffer(
             "policy_index_to_az",
             torch.as_tensor(policy_to_az, dtype=torch.long),
+            persistent=False,
+        )
+        reply_from_squares, reply_to_squares = self._reply_policy_square_maps()
+        self.register_buffer(
+            "reply_from_squares",
+            reply_from_squares,
+            persistent=False,
+        )
+        self.register_buffer(
+            "reply_to_squares",
+            reply_to_squares,
             persistent=False,
         )
         self.soft_policy_logits_conv = nn.Conv2d(
@@ -433,7 +759,6 @@ class NestedCNNV10(nn.Module):
         value_input_dim = self.value_head_filters * 8 * 8 + self.value_global_dim
         self.value_norm_flat = nn.LayerNorm(value_input_dim)
         self.value_fc1 = nn.Linear(value_input_dim, value_hidden_dim)
-        self.value_dropout = nn.Dropout(dropout)
         self.value_fc2 = nn.Linear(value_hidden_dim, 3)
         self.search_q_fc = nn.Linear(value_hidden_dim, 1)
 
@@ -463,7 +788,6 @@ class NestedCNNV10(nn.Module):
         self.bn_value_norm = FixedVarianceScale(1.0, self.value_head_filters)
         self.bn_value_norm_flat = nn.LayerNorm(value_input_dim)
         self.bn_value_fc1 = nn.Linear(value_input_dim, value_hidden_dim)
-        self.bn_value_dropout = nn.Dropout(dropout)
         self.bn_value_fc2 = nn.Linear(value_hidden_dim, 3)
         self.bn_search_q_fc = nn.Linear(value_hidden_dim, 1)
         self.bn_moves_left_fc1 = nn.Linear(
@@ -471,6 +795,33 @@ class NestedCNNV10(nn.Module):
         )
         self.bn_moves_left_norm = nn.LayerNorm(moves_left_hidden_dim)
         self.bn_moves_left_fc2 = nn.Linear(moves_left_hidden_dim, 1)
+
+        # Training-only next-ply policy head. It receives the action just
+        # played in the current position's canonical policy codec, combines a
+        # compact spatial trunk projection at its from/to squares with global
+        # trunk context, then predicts the responder's canonical policy.
+        reply_action_embedding_dim = 32
+        reply_spatial_channels = 24
+        reply_hidden_dim = 64
+        self.reply_action_embedding = nn.Embedding(
+            self.ACTION_SIZE, reply_action_embedding_dim
+        )
+        self.reply_spatial_projection = nn.Linear(
+            trunk_channels, reply_spatial_channels, bias=True
+        )
+        self.reply_state_projection = nn.Linear(
+            self.value_global_dim, reply_hidden_dim
+        )
+        self.reply_action_projection = nn.Linear(
+            reply_action_embedding_dim, reply_hidden_dim, bias=False
+        )
+        self.reply_marker_fusion = nn.Linear(
+            reply_hidden_dim + 2 * reply_spatial_channels,
+            reply_hidden_dim,
+        )
+        self.reply_policy_projection = nn.Linear(
+            reply_hidden_dim, self.ACTION_SIZE
+        )
         self._initialize_weights()
 
         if bool(model_cfg.get("print_summary", True)):
@@ -478,6 +829,7 @@ class NestedCNNV10(nn.Module):
                 f"[MODEL {self.model_version}] nested_cnn_v10: "
                 f"input={self.input_planes}, trunk={outer_blocks}x"
                 f"({trunk_channels}/{bottleneck_channels}), "
+                f"inner={inner_units}x residual unit, "
                 f"policy={self.policy_head_channels}, value={self.value_head_filters}"
             )
             self._print_parameter_summary()
@@ -485,8 +837,9 @@ class NestedCNNV10(nn.Module):
     def _initialize_weights(self) -> None:
         for module in self.modules():
             if isinstance(module, nn.Conv2d):
-                # Fan-in He initialization keeps the second moment of each
-                # ReLU/conv pair near one, which is the premise used by FVI.
+                # Keep the established fan-in He/FVI initialization. A
+                # single-layer SiLU gain does not capture this residual graph's
+                # accumulated variance, so do not rescale weights speculatively.
                 nn.init.kaiming_normal_(module.weight, mode="fan_in", nonlinearity="relu")
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
@@ -517,6 +870,11 @@ class NestedCNNV10(nn.Module):
                 nn.init.zeros_(module.projection.bias)
             elif isinstance(module, GatedGlobalPoolAffine):
                 module.reset_identity()
+            elif isinstance(module, NestedResidualUnit):
+                # Start each reparameterization path as an exact no-op. It can
+                # then learn a direct pointwise correction to its 3x3 kernel.
+                nn.init.zeros_(module.reparam_conv1.weight)
+                nn.init.zeros_(module.reparam_conv2.weight)
 
         nn.init.normal_(self.policy_logits_conv.weight, std=0.01)
         nn.init.zeros_(self.policy_logits_conv.bias)
@@ -538,12 +896,147 @@ class NestedCNNV10(nn.Module):
         nn.init.zeros_(self.moves_left_fc2.bias)
         nn.init.normal_(self.bn_moves_left_fc2.weight, std=0.01)
         nn.init.zeros_(self.bn_moves_left_fc2.bias)
+        nn.init.normal_(self.reply_policy_projection.weight, std=0.01)
+        nn.init.zeros_(self.reply_policy_projection.bias)
+
+    @classmethod
+    def _reply_policy_square_maps(cls) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode compact actions into canonical-POV origin and destination squares."""
+        from src.game.backend import square_index
+        from src.models.data.se_cnn_v9.policy import index_to_move
+
+        from_squares = []
+        to_squares = []
+        for action_index in range(cls.ACTION_SIZE):
+            move = index_to_move(action_index, is_black_turn=False)
+            if move is None:
+                raise RuntimeError(
+                    f"Policy codec index {action_index} has no decoded move"
+                )
+            from_squares.append(square_index(move.origin))
+            to_squares.append(square_index(move.destination))
+        return (
+            torch.tensor(from_squares, dtype=torch.long),
+            torch.tensor(to_squares, dtype=torch.long),
+        )
+
+    def _forward_reply_policy(
+        self,
+        trunk: torch.Tensor,
+        pooled: torch.Tensor,
+        reply_action_indices: torch.Tensor,
+        dropout_profile: str,
+    ) -> torch.Tensor:
+        batch_size = int(trunk.shape[0])
+        if not torch.is_tensor(reply_action_indices):
+            raise TypeError("reply_action_indices must be a Tensor with shape [B]")
+        if reply_action_indices.ndim != 1 or int(reply_action_indices.shape[0]) != batch_size:
+            raise ValueError(
+                "reply_action_indices must have shape [B], matching the model batch"
+            )
+        if (
+            reply_action_indices.dtype == torch.bool
+            or reply_action_indices.is_floating_point()
+            or reply_action_indices.is_complex()
+        ):
+            raise TypeError("reply_action_indices must contain integer codec indices")
+        action_indices = reply_action_indices.to(
+            device=trunk.device, dtype=torch.long
+        ).clamp(min=0, max=self.ACTION_SIZE - 1)
+
+        spatial = trunk.flatten(2)
+        from_squares = self.reply_from_squares.index_select(0, action_indices)
+        to_squares = self.reply_to_squares.index_select(0, action_indices)
+        from_features = spatial.gather(
+            2,
+            from_squares[:, None, None].expand(-1, spatial.shape[1], 1),
+        ).squeeze(2)
+        to_features = spatial.gather(
+            2,
+            to_squares[:, None, None].expand(-1, spatial.shape[1], 1),
+        ).squeeze(2)
+        from_features = self.reply_spatial_projection(from_features)
+        to_features = self.reply_spatial_projection(to_features)
+        state_hidden = self.reply_state_projection(pooled)
+        action_hidden = self.reply_action_projection(
+            self.reply_action_embedding(action_indices)
+        )
+        state_action = F.silu(state_hidden + action_hidden, inplace=False)
+        fused = torch.cat((state_action, from_features, to_features), dim=1)
+        fused = F.silu(self.reply_marker_fusion(fused), inplace=False)
+        fused = F.dropout(
+            fused,
+            p=self.dropout_profiles[dropout_profile]["opponent_reply"],
+            training=self.training,
+        )
+        return self.reply_policy_projection(fused)
+
+    def _inner_residual_units(self):
+        for block in self.residual_tower:
+            yield from block.inner_units
+
+    def _sync_reparameterization_mode(self) -> None:
+        """Honor direct writes to ``model.training`` as well as train()/eval()."""
+        mode = bool(self.training)
+        if mode == self._reparameterization_mode_training:
+            return
+        for module in self.modules():
+            module.training = mode
+        for unit in self._inner_residual_units():
+            unit._managed_compiled_reparameterization = False
+            unit.invalidate_reparameterization_cache()
+        self._reparameterization_mode_training = mode
+
+    def invalidate_reparameterization_cache(self) -> None:
+        """Refresh fused eval kernels after external in-place weight updates."""
+        self._sync_reparameterization_mode()
+        for unit in self._inner_residual_units():
+            unit.invalidate_reparameterization_cache()
+
+    def prepare_for_compiled_inference(self):
+        """Select cached fused kernels for a managed compiled eval wrapper.
+
+        Call after loading the final weights and before ``torch.compile``.
+        ``load_state_dict`` refreshes the same buffers in-place if weights are
+        later reloaded through this model.
+        """
+        self.eval()
+        self.invalidate_reparameterization_cache()
+        for unit in self._inner_residual_units():
+            if unit.reparam_conv1 is not None and unit.reparam_conv2 is not None:
+                unit._managed_compiled_reparameterization = True
+        return self
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Load logical trainable weights and refresh eval fusion in-place."""
+        self._sync_reparameterization_mode()
+        try:
+            has_inference_parameters = any(
+                parameter.is_inference() for parameter in self.parameters()
+            )
+            if has_inference_parameters:
+                with torch.inference_mode():
+                    result = super().load_state_dict(
+                        state_dict,
+                        strict=strict,
+                        assign=assign,
+                    )
+            else:
+                result = super().load_state_dict(
+                    state_dict,
+                    strict=strict,
+                    assign=assign,
+                )
+        finally:
+            self.invalidate_reparameterization_cache()
+        return result
 
     def _print_parameter_summary(self) -> None:
         core_inference_modules = (
             self.stem_conv,
             self.stem_norm,
             self.residual_tower,
+            self.directional_context,
             self.deploy_trunk_scale,
             self.policy_conv,
             self.policy_norm,
@@ -578,6 +1071,12 @@ class NestedCNNV10(nn.Module):
             self.bn_moves_left_fc1,
             self.bn_moves_left_norm,
             self.bn_moves_left_fc2,
+            self.reply_action_embedding,
+            self.reply_spatial_projection,
+            self.reply_state_projection,
+            self.reply_action_projection,
+            self.reply_marker_fusion,
+            self.reply_policy_projection,
         )
         core_count = sum(
             parameter.numel()
@@ -596,20 +1095,57 @@ class NestedCNNV10(nn.Module):
         )
         inference_count = core_count + optional_count
         total_count = sum(parameter.numel() for parameter in self.parameters())
+        reparam_count = sum(
+            parameter.numel()
+            for module in self.modules()
+            if isinstance(module, NestedResidualUnit)
+            for branch in (module.reparam_conv1, module.reparam_conv2)
+            if branch is not None
+            for parameter in branch.parameters()
+        )
+        reply_head_count = sum(
+            parameter.numel()
+            for module in (
+                self.reply_action_embedding,
+                self.reply_spatial_projection,
+                self.reply_state_projection,
+                self.reply_action_projection,
+                self.reply_marker_fusion,
+                self.reply_policy_projection,
+            )
+            for parameter in module.parameters()
+        )
         print(f"  > Core policy/value inference parameters: {core_count:,}")
         print(f"  > Optional search/moves-left parameters: {optional_count:,}")
-        print(f"  > Training-only BN/soft-policy parameters: {training_only_count:,}")
-        print(f"  > Active inference parameters: {inference_count:,}")
+        print(
+            f"  > Reparameterization branch parameters (folded for deployment): "
+            f"{reparam_count:,}"
+        )
+        print(
+            f"  > Training-only BN/soft/reply parameters: {training_only_count:,}"
+        )
+        print(f"  > Training-only reply-policy parameters: {reply_head_count:,}")
+        print(f"  > Active direct-eval parameters before folding: {inference_count:,}")
         print(f"  > Total training parameters: {total_count:,}")
 
     @staticmethod
     def _global_mean_max(x: torch.Tensor) -> torch.Tensor:
         return torch.cat((x.mean(dim=(-2, -1)), x.amax(dim=(-2, -1))), dim=1)
 
-    def _forward_trunk(self, x: torch.Tensor) -> torch.Tensor:
-        trunk = F.relu(self.stem_norm(self.stem_conv(x)), inplace=False)
-        for block in self.residual_tower:
-            trunk = block(trunk)
+    def _forward_trunk(
+        self,
+        x: torch.Tensor,
+        *,
+        drop_path_profile: str = "il",
+    ) -> torch.Tensor:
+        trunk = F.silu(self.stem_norm(self.stem_conv(x)), inplace=False)
+        drop_path_schedule = self.drop_path_schedules[drop_path_profile]
+        for index, block in enumerate(self.residual_tower):
+            trunk = block(trunk, drop_path_rate=drop_path_schedule[index])
+            block_index = index + 1
+            key = str(block_index)
+            if key in self.directional_context:
+                trunk = self.directional_context[key](trunk)
         return trunk
 
     def _policy_branch(
@@ -618,7 +1154,9 @@ class NestedCNNV10(nn.Module):
         *,
         pooled: torch.Tensor | None = None,
         bn_branch: bool = False,
+        dropout_profile: str = "il",
         include_soft_policy: bool = False,
+        soft_policy_row_indices: torch.Tensor | None = None,
         apply_log_softmax: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         trunk_global = pooled if pooled is not None else self._global_mean_max(trunk)
@@ -627,30 +1165,69 @@ class NestedCNNV10(nn.Module):
             policy_norm = self.bn_policy_norm
             policy_global_bias = self.bn_policy_global_bias
             policy_logits_conv = self.bn_policy_logits_conv
-            soft_logits_conv = self.bn_soft_policy_logits_conv
+            soft_logits_conv = (
+                self.bn_soft_policy_logits_conv if include_soft_policy else None
+            )
         else:
             policy_conv = self.policy_conv
             policy_norm = self.policy_norm
             policy_global_bias = self.policy_global_bias
             policy_logits_conv = self.policy_logits_conv
-            soft_logits_conv = self.soft_policy_logits_conv
+            soft_logits_conv = (
+                self.soft_policy_logits_conv if include_soft_policy else None
+            )
 
-        features = policy_norm(policy_conv(trunk))
-        features = features + policy_global_bias(trunk, pooled=trunk_global)
-        features = F.relu(features, inplace=False)
+        conv_features = policy_conv(trunk)
+        global_bias = policy_global_bias(trunk, pooled=trunk_global)
+        if not bn_branch and self.policy_head_normalization == "group_norm_8_v1":
+            # New v10 profiles normalize the combined local and pooled policy
+            # features. Legacy FVI keeps its original post-conv, pre-bias order.
+            features = policy_norm(conv_features + global_bias)
+        else:
+            features = policy_norm(conv_features) + global_bias
+        features = F.silu(features, inplace=False)
+        policy_features = F.dropout(
+            features,
+            p=self.dropout_profiles[dropout_profile]["policy"],
+            training=self.training,
+        )
+        soft_features = None
+        if include_soft_policy and soft_logits_conv is not None:
+            if soft_policy_row_indices is None:
+                soft_features = features
+            else:
+                row_indices = soft_policy_row_indices.to(
+                    device=features.device, dtype=torch.long
+                )
+                soft_features = features.index_select(0, row_indices)
+            soft_features = F.dropout(
+                soft_features,
+                p=self.dropout_profiles[dropout_profile]["soft_policy"],
+                training=self.training,
+            )
 
-        def legal_logits(conv: nn.Module) -> torch.Tensor:
-            planes = conv(features)
+        def legal_logits(conv: nn.Module, head_features: torch.Tensor) -> torch.Tensor:
+            planes = conv(head_features)
             az_logits = (
                 planes.permute(0, 2, 3, 1)
                 .contiguous()
-                .view(planes.shape[0], -1)
+                .flatten(1)
             )
             return az_logits.index_select(1, self.policy_index_to_az)
 
-        policy_logits = legal_logits(policy_logits_conv)
+        policy_logits = legal_logits(policy_logits_conv, policy_features)
         policy = F.log_softmax(policy_logits, dim=1) if apply_log_softmax else policy_logits
-        soft_logits = legal_logits(soft_logits_conv) if include_soft_policy else None
+        soft_logits = None
+        if soft_features is not None and soft_logits_conv is not None:
+            if soft_features.shape[0] == 0:
+                # Keep zero gradients connected without reducing full tensors;
+                # a full BF16 reduction could overflow before multiplication by 0.
+                zero = soft_features.sum() + soft_logits_conv.weight.reshape(-1)[:0].sum()
+                if soft_logits_conv.bias is not None:
+                    zero = zero + soft_logits_conv.bias.reshape(-1)[:0].sum()
+                soft_logits = zero.mul(0.0).expand(0, self.ACTION_SIZE)
+            else:
+                soft_logits = legal_logits(soft_logits_conv, soft_features)
         return policy, soft_logits
 
     def _value_branch(
@@ -659,6 +1236,7 @@ class NestedCNNV10(nn.Module):
         *,
         pooled: torch.Tensor | None = None,
         bn_branch: bool = False,
+        dropout_profile: str = "il",
         return_moves_left: bool = False,
         return_search_aux: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -667,7 +1245,6 @@ class NestedCNNV10(nn.Module):
             value_norm = self.bn_value_norm
             value_norm_flat = self.bn_value_norm_flat
             value_fc1 = self.bn_value_fc1
-            value_dropout = self.bn_value_dropout
             value_fc2 = self.bn_value_fc2
             moves_left_fc1 = self.bn_moves_left_fc1
             moves_left_norm = self.bn_moves_left_norm
@@ -678,7 +1255,6 @@ class NestedCNNV10(nn.Module):
             value_norm = self.value_norm
             value_norm_flat = self.value_norm_flat
             value_fc1 = self.value_fc1
-            value_dropout = self.value_dropout
             value_fc2 = self.value_fc2
             moves_left_fc1 = self.moves_left_fc1
             moves_left_norm = self.moves_left_norm
@@ -690,14 +1266,30 @@ class NestedCNNV10(nn.Module):
         value_features = torch.cat((value_spatial.flatten(1), trunk_global), dim=1)
         value_features = value_norm_flat(value_features)
         value_hidden = F.silu(value_fc1(value_features), inplace=False)
-        value = value_fc2(value_dropout(value_hidden))
+        value = value_fc2(F.dropout(
+            value_hidden,
+            p=self.dropout_profiles[dropout_profile]["wdl"],
+            training=self.training,
+        ))
 
         moves_left = None
         if return_moves_left:
-            moves_hidden = F.relu(moves_left_fc1(trunk_global), inplace=False)
+            moves_hidden = F.silu(moves_left_fc1(trunk_global), inplace=False)
             moves_hidden = moves_left_norm(moves_hidden)
-            moves_left = moves_left_fc2(moves_hidden)
-        search_q = torch.tanh(search_q_fc(value_hidden)) if return_search_aux else None
+            moves_left = moves_left_fc2(F.dropout(
+                moves_hidden,
+                p=self.dropout_profiles[dropout_profile]["moves_left"],
+                training=self.training,
+            ))
+        if return_search_aux:
+            search_hidden = F.dropout(
+                value_hidden,
+                p=self.dropout_profiles[dropout_profile]["search_q"],
+                training=self.training,
+            )
+            search_q = torch.tanh(search_q_fc(search_hidden))
+        else:
+            search_q = None
         return value, moves_left, search_q
 
     def _forward_training_aux(
@@ -706,40 +1298,75 @@ class NestedCNNV10(nn.Module):
         *,
         return_moves_left: bool,
         return_search_aux: bool,
-    ) -> dict[str, tuple | torch.Tensor]:
+        reply_action_indices: torch.Tensor | None,
+        dropout_profile: str,
+        include_soft_policy: bool = True,
+        soft_policy_row_indices: torch.Tensor | None = None,
+        reply_policy_row_indices: torch.Tensor | None = None,
+    ) -> dict[str, tuple | torch.Tensor | None]:
         if not self.training:
             raise RuntimeError(
                 "return_training_aux=True is a training-only path; call model.train()"
             )
-        deployed_trunk = F.relu(self.deploy_trunk_scale(trunk_raw), inplace=False)
-        bn_trunk = F.relu(self.training_trunk_bn(trunk_raw), inplace=False)
+        deployed_trunk = F.silu(self.deploy_trunk_scale(trunk_raw), inplace=False)
+        bn_trunk = F.silu(self.training_trunk_bn(trunk_raw), inplace=False)
         deployed_global = self._global_mean_max(deployed_trunk)
         bn_global = self._global_mean_max(bn_trunk)
 
         main_policy, main_soft = self._policy_branch(
-            deployed_trunk, pooled=deployed_global, include_soft_policy=True
+            deployed_trunk,
+            pooled=deployed_global,
+            dropout_profile=dropout_profile,
+            include_soft_policy=include_soft_policy,
+            soft_policy_row_indices=soft_policy_row_indices,
         )
         main_value, main_moves, main_search = self._value_branch(
             deployed_trunk,
             pooled=deployed_global,
+            dropout_profile=dropout_profile,
             return_moves_left=return_moves_left,
             return_search_aux=return_search_aux,
         )
         bn_policy, bn_soft = self._policy_branch(
-            bn_trunk, pooled=bn_global, bn_branch=True, include_soft_policy=True
+            bn_trunk,
+            pooled=bn_global,
+            bn_branch=True,
+            dropout_profile=dropout_profile,
+            include_soft_policy=include_soft_policy,
+            soft_policy_row_indices=soft_policy_row_indices,
         )
         bn_value, bn_moves, bn_search = self._value_branch(
             bn_trunk,
             pooled=bn_global,
             bn_branch=True,
+            dropout_profile=dropout_profile,
             return_moves_left=return_moves_left,
             return_search_aux=return_search_aux,
         )
+        reply_policy = None
+        if reply_action_indices is not None:
+            reply_trunk = deployed_trunk
+            reply_global = deployed_global
+            reply_actions = reply_action_indices
+            if reply_policy_row_indices is not None:
+                row_indices = reply_policy_row_indices.to(
+                    device=deployed_trunk.device, dtype=torch.long
+                )
+                reply_trunk = deployed_trunk.index_select(0, row_indices)
+                reply_global = deployed_global.index_select(0, row_indices)
+                reply_actions = reply_action_indices.index_select(0, row_indices)
+            reply_policy = self._forward_reply_policy(
+                reply_trunk,
+                reply_global,
+                reply_actions,
+                dropout_profile,
+            )
         return {
             "main": (main_policy, main_value, main_moves, main_search),
             "bn": (bn_policy, bn_value, bn_moves, bn_search),
             "soft_policy": main_soft,
             "bn_soft_policy": bn_soft,
+            "reply_policy": reply_policy,
         }
 
     @staticmethod
@@ -763,7 +1390,7 @@ class NestedCNNV10(nn.Module):
         """Fold ``scale * conv(x) + beta`` into an eval-only convolution."""
         scale = float(scale_module.scale_factor)
         if scale <= 0.0:
-            raise ValueError("Only positive FVI scales can be folded across ReLU")
+            raise ValueError("FVI affine folding requires a positive scale")
         if conv.bias is None:
             conv.bias = nn.Parameter(
                 torch.zeros(
@@ -778,78 +1405,78 @@ class NestedCNNV10(nn.Module):
             conv.bias.add_(scale_module.beta.detach().to(dtype=conv.bias.dtype))
 
     @staticmethod
-    def _fold_pre_activation_scale(
-        scale_module: FixedVarianceScale,
-        following_conv: nn.Conv2d,
+    def _fold_parallel_pointwise(
+        pointwise: nn.Conv2d | None,
+        spatial_conv: nn.Conv2d,
     ) -> None:
-        """Move a positive scalar through ReLU into the following convolution."""
-        scale = float(scale_module.scale_factor)
-        if scale <= 0.0:
-            raise ValueError("Only positive FVI scales can be folded across ReLU")
-        if scale != 1.0:
-            with torch.no_grad():
-                following_conv.weight.mul_(scale)
+        """Add a 1x1 branch into the center of its same-width 3x3 kernel."""
+        if pointwise is None:
+            return
+        if (
+            pointwise.kernel_size != (1, 1)
+            or spatial_conv.kernel_size != (3, 3)
+            or pointwise.in_channels != spatial_conv.in_channels
+            or pointwise.out_channels != spatial_conv.out_channels
+            or pointwise.groups != spatial_conv.groups
+            or pointwise.bias is not None
+        ):
+            raise ValueError("Incompatible inner residual reparameterization branches")
+        with torch.no_grad():
+            spatial_conv.weight[:, :, 1, 1].add_(
+                pointwise.weight[:, :, 0, 0].to(dtype=spatial_conv.weight.dtype)
+            )
 
     @staticmethod
-    def _replace_with_inference_shift(
+    def _replace_with_inference_affine(
         parent: nn.Module,
         name: str,
         scale_module: FixedVarianceScale,
     ) -> None:
-        """Keep a residual/ReLU threshold as a frozen, activation-dtype shift."""
-        beta = scale_module.beta.detach()
-        if not bool(torch.count_nonzero(beta).item()):
-            setattr(parent, name, nn.Identity())
-            return
-        offset = beta / float(scale_module.scale_factor)
-        setattr(parent, name, _FVIInferenceShift(offset))
+        """Retain the affine in a disposable copy when SiLU blocks folding."""
+        setattr(
+            parent,
+            name,
+            _FVIInferenceAffine(
+                scale_module.scale_factor,
+                scale_module.beta.detach(),
+            ),
+        )
 
     def _make_fvi_inference_copy(self) -> "NestedCNNV10":
-        """Fold learned FVI offsets into a disposable eval copy where exact."""
+        """Fold FVI affines only across adjacent linear operations."""
+        self._sync_reparameterization_mode()
         model = copy.deepcopy(self)
-        model.eval()
+        # The source is eval-only and syncing above updates any directly set
+        # root training flag. Deepcopy preserves all module modes. Calling
+        # eval() here would rebuild the clone's version-stale reparameterized
+        # kernels immediately before the loop below discards them.
         # Post-convolution affine FVI: scale the weights and set the output
         # bias to s*b + beta. These locations have no residual identity input.
         self._fold_affine_post_conv(model.stem_norm, model.stem_conv.conv)
         model.stem_norm = nn.Identity()
 
         for block in model.residual_tower:
-            # Before ReLU, reduce_norm and inner norm1 shift only a residual
-            # branch while its input also follows an identity skip. Keep beta
-            # there; the positive scalar commutes through ReLU into the next
-            # convolution's weights.
-            self._fold_pre_activation_scale(block.reduce_norm, block.reduce)
-            self._replace_with_inference_shift(
+            # These affines feed SiLU after residual sums, so keep scale and
+            # offset before the nonlinearity instead of moving scale through it.
+            self._replace_with_inference_affine(
                 block, "reduce_norm", block.reduce_norm
             )
             for unit in block.inner_units:
-                self._fold_pre_activation_scale(unit.norm1, unit.conv1)
-                self._replace_with_inference_shift(unit, "norm1", unit.norm1)
+                unit._clear_eval_reparameterization()
+                self._fold_parallel_pointwise(unit.reparam_conv1, unit.conv1)
+                self._fold_parallel_pointwise(unit.reparam_conv2, unit.conv2)
+                unit.reparam_conv1 = None
+                unit.reparam_conv2 = None
+                self._replace_with_inference_affine(unit, "norm1", unit.norm1)
 
-                # norm2 follows conv1 and precedes its residual-branch ReLU.
-                # Its offset can be absorbed into conv1's bias while its scale
-                # moves through ReLU into conv2.
-                self._add_beta_to_conv_bias(
-                    unit.conv1,
-                    unit.norm2.beta.detach() / unit.norm2.scale_factor,
-                )
-                self._fold_pre_activation_scale(unit.norm2, unit.conv2)
+                # norm2 directly follows conv1, so fold its full affine into
+                # conv1's weights/bias before the next SiLU.
+                self._fold_affine_post_conv(unit.norm2, unit.conv1)
                 unit.norm2 = nn.Identity()
 
-            # Shift this single-use branch output via the pool projection or
-            # final inner-conv bias, then fold its positive scale into expand.
-            if block.global_pool is None:
-                self._add_beta_to_conv_bias(
-                    block.inner_units[-1].conv2,
-                    block.expand_norm.beta.detach() / block.expand_norm.scale_factor,
-                )
-            else:
-                block.global_pool.add_shift_offset(
-                    block.expand_norm.beta.detach()
-                    / block.expand_norm.scale_factor
-                )
-            self._fold_pre_activation_scale(block.expand_norm, block.expand)
-            block.expand_norm = nn.Identity()
+            self._replace_with_inference_affine(
+                block, "expand_norm", block.expand_norm
+            )
 
             # output_norm is directly after expand, before the outer skip.
             self._fold_affine_post_conv(block.output_norm, block.expand)
@@ -864,21 +1491,72 @@ class NestedCNNV10(nn.Module):
         )
         model.deploy_trunk_scale = _FVIInferenceScale(trunk_scale.scale_factor)
 
-        for prefix in ("policy", "value", "bn_policy", "bn_value"):
+        for prefix in ("policy", "value"):
             norm = getattr(model, f"{prefix}_norm")
             conv = getattr(model, f"{prefix}_conv")
-            self._fold_affine_post_conv(norm, conv)
-            setattr(model, f"{prefix}_norm", nn.Identity())
+            if isinstance(norm, FixedVarianceScale):
+                self._fold_affine_post_conv(norm, conv)
+                setattr(model, f"{prefix}_norm", nn.Identity())
+            # GroupNorm depends on each input example and cannot be folded into
+            # policy_conv. Keep its exact position after policy_global_bias.
 
+        # Newly installed inference-only affine/identity modules default to
+        # training=True, so apply eval after all reparameterization branches
+        # have been removed. This normalizes every submodule mode without
+        # rebuilding any disposable fused kernels.
+        model.eval()
+
+        # These heads are used only by the training-auxiliary forward. Keeping
+        # them in a disposable inference copy wastes resident memory without
+        # changing an inference path. The source model retains every module
+        # and checkpoint key for continued IL/RL training.
+        for name in (
+            "training_trunk_bn",
+            "soft_policy_logits_conv",
+            "bn_policy_conv",
+            "bn_policy_norm",
+            "bn_policy_global_bias",
+            "bn_policy_logits_conv",
+            "bn_soft_policy_logits_conv",
+            "bn_value_conv",
+            "bn_value_norm",
+            "bn_value_norm_flat",
+            "bn_value_fc1",
+            "bn_value_fc2",
+            "bn_search_q_fc",
+            "bn_moves_left_fc1",
+            "bn_moves_left_norm",
+            "bn_moves_left_fc2",
+            "reply_action_embedding",
+            "reply_spatial_projection",
+            "reply_state_projection",
+            "reply_action_projection",
+            "reply_marker_fusion",
+            "reply_policy_projection",
+            "reply_from_squares",
+            "reply_to_squares",
+        ):
+            delattr(model, name)
         model._is_fvi_inference_copy = True
+        training_scale_count = sum(
+            isinstance(module, FixedVarianceScale)
+            for name, module in self.named_modules()
+            if name in {"bn_policy_norm", "bn_value_norm"}
+        )
         scale_count_before = sum(
             isinstance(module, FixedVarianceScale) for module in self.modules()
-        )
+        ) - training_scale_count
         runtime_scales = sum(
             isinstance(module, _FVIInferenceScale) for module in model.modules()
         )
-        model._fvi_folded_scale_count = scale_count_before - runtime_scales
-        model._fvi_runtime_scale_count = runtime_scales
+        runtime_affines = sum(
+            isinstance(module, _FVIInferenceAffine) for module in model.modules()
+        )
+        model._fvi_folded_scale_count = (
+            scale_count_before - runtime_scales - runtime_affines
+        )
+        model._fvi_runtime_affine_count = runtime_affines
+        model._fvi_runtime_scale_count = runtime_scales + runtime_affines
         return model
 
     def make_inference_copy(self) -> "NestedCNNV10":
@@ -894,7 +1572,9 @@ class NestedCNNV10(nn.Module):
             raise RuntimeError(
                 "This FVI-folded v10 copy is inference-only; train the original model."
             )
-        return super().train(mode)
+        result = super().train(mode)
+        self._reparameterization_mode_training = bool(mode)
+        return result
 
     def forward(
         self,
@@ -904,7 +1584,18 @@ class NestedCNNV10(nn.Module):
         return_moves_left: bool = False,
         return_search_aux: bool = False,
         return_training_aux: bool = False,
+        reply_action_indices: torch.Tensor | None = None,
+        dropout_profile: str = "il",
+        include_soft_policy: bool = True,
+        soft_policy_row_indices: torch.Tensor | None = None,
+        reply_policy_row_indices: torch.Tensor | None = None,
     ):
+        if not isinstance(dropout_profile, str) or dropout_profile not in ("il", "rl"):
+            raise ValueError(
+                "dropout_profile must be exactly 'il' or 'rl', "
+                f"got {dropout_profile!r}"
+            )
+        self._sync_reparameterization_mode()
         if x.ndim != 4:
             raise ValueError(f"Expected input shape (B,C,8,8), got {tuple(x.shape)}")
         if x.shape[1] != self.input_planes or x.shape[-2:] != (8, 8):
@@ -915,6 +1606,10 @@ class NestedCNNV10(nn.Module):
             raise TypeError(f"Model input must be floating point, got {x.dtype}")
         if not x.is_contiguous(memory_format=torch.channels_last):
             x = x.contiguous(memory_format=torch.channels_last)
+        if reply_action_indices is not None and not return_training_aux:
+            raise ValueError(
+                "reply_action_indices is only supported with return_training_aux=True"
+            )
         if return_training_aux:
             if policy_only:
                 raise ValueError("policy_only cannot be combined with return_training_aux")
@@ -923,16 +1618,24 @@ class NestedCNNV10(nn.Module):
                     "return_training_aux returns raw policy logits; set apply_log_softmax=False"
                 )
             return self._forward_training_aux(
-                self._forward_trunk(x),
+                self._forward_trunk(x, drop_path_profile=dropout_profile),
                 return_moves_left=return_moves_left,
                 return_search_aux=return_search_aux,
+                reply_action_indices=reply_action_indices,
+                dropout_profile=dropout_profile,
+                include_soft_policy=include_soft_policy,
+                soft_policy_row_indices=soft_policy_row_indices,
+                reply_policy_row_indices=reply_policy_row_indices,
             )
 
-        trunk_raw = self._forward_trunk(x)
-        trunk = F.relu(self.deploy_trunk_scale(trunk_raw), inplace=False)
+        trunk_raw = self._forward_trunk(x, drop_path_profile=dropout_profile)
+        trunk = F.silu(self.deploy_trunk_scale(trunk_raw), inplace=False)
         trunk_global = self._global_mean_max(trunk)
         policy, _ = self._policy_branch(
-            trunk, pooled=trunk_global, apply_log_softmax=apply_log_softmax
+            trunk,
+            pooled=trunk_global,
+            dropout_profile=dropout_profile,
+            apply_log_softmax=apply_log_softmax,
         )
 
         if policy_only:
@@ -945,6 +1648,7 @@ class NestedCNNV10(nn.Module):
         value, moves_left, search_q = self._value_branch(
             trunk,
             pooled=trunk_global,
+            dropout_profile=dropout_profile,
             return_moves_left=return_moves_left,
             return_search_aux=return_search_aux,
         )

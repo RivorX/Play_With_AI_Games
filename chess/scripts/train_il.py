@@ -16,6 +16,7 @@ Imitation Learning Training Script - v4.5
 """
 
 import argparse
+from contextlib import ExitStack
 import torch
 import torch.optim as optim
 import torch._dynamo
@@ -28,6 +29,7 @@ import logging
 import csv
 import json
 import os
+import subprocess
 from pathlib import Path
 import numpy as np
 import gc
@@ -45,11 +47,18 @@ from src.model import (
 from src.models.data import create_dataloaders, process_pgn_files, get_input_encoder
 from src.models.data.se_cnn_v9.helpers import ACTION_SIZE, get_position_size
 from src.config import default_config_path, load_project_config
+from src.models.catalog import load_checkpoint_metadata
 
 # Import training modules
 from src.common.logger import TrainingLogger
 from src.common.torch_cache import configure_torch_compile_cache
-from src.training.il.trainer import train_epoch_il, evaluate_il
+from src.training.il.trainer import (
+    IL_STABILITY_MAX_LOSS,
+    ILTrainingStabilityError,
+    evaluate_il,
+    _supports_training_aux,
+    train_epoch_il,
+)
 from src.training.il.startup import (
     ask_il_architecture,
     plan_il_startup,
@@ -61,13 +70,15 @@ from src.training.il.startup import (
     has_il_checkpoints,
 )
 from src.training.il.auto_tune import (
+    compile_il_joint_objectives,
+    get_il_cuda_memory_budget,
+    il_cuda_allocator_limit,
     resolve_il_hyperparameters,
-    validate_v10_il_training_compile_path,
+    validate_joint_il_compile_path,
 )
 from src.training.il.elo_async import ILEloCoordinator
 from src.training.il.checkpointing import (
     build_runtime_state,
-    finalize_swa_model,
 )
 from src.common.runtime import (
     build_model_file_tag,
@@ -97,8 +108,121 @@ _LAST_RUN_LOG_CSV = None
 _LAST_RUN_LOG_PNG = None
 
 
-def _build_il_optimizer_param_groups(named_params, base_lr, value_head_lr_factor):
-    """Create IL AdamW groups while exempting learnable FVI beta from decay."""
+def _prepare_windows_msvc_environment():
+    """Load the Visual Studio x64 compiler environment into this process."""
+    if os.name != "nt":
+        return
+
+    # PyTorch's compiler probe decodes MSVC output using the active Windows
+    # code page. Request English diagnostics to keep the output ASCII-safe.
+    os.environ["VSLANG"] = "1033"
+
+    if (
+        shutil.which("cl.exe")
+        and os.environ.get("VCToolsInstallDir")
+        and os.environ.get("INCLUDE")
+        and os.environ.get("LIB")
+    ):
+        return
+
+    installer_candidates = []
+    for variable in ("ProgramFiles(x86)", "ProgramFiles"):
+        program_files = os.environ.get(variable)
+        if program_files:
+            installer_candidates.append(
+                Path(program_files) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+            )
+    vswhere = next((path for path in installer_candidates if path.is_file()), None)
+    if vswhere is None:
+        if (
+            shutil.which("cl.exe")
+            and os.environ.get("INCLUDE")
+            and os.environ.get("LIB")
+        ):
+            return
+        raise RuntimeError(
+            "--require-compile needs Microsoft C++ Build Tools. Install Visual Studio "
+            "Build Tools with the Desktop development with C++ workload and the "
+            "English (United States) language pack, then rerun IL."
+        )
+
+    discovery = subprocess.run(
+        [
+            str(vswhere),
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    installation_path = next(
+        (line.strip() for line in discovery.stdout.splitlines() if line.strip()),
+        None,
+    )
+    if discovery.returncode != 0 or installation_path is None:
+        raise RuntimeError(
+            "--require-compile could not locate Visual Studio C++ Build Tools. "
+            "Install the Desktop development with C++ workload and the English "
+            "(United States) language pack, then rerun IL."
+        )
+
+    devcmd = Path(installation_path) / "Common7" / "Tools" / "VsDevCmd.bat"
+    if not devcmd.is_file():
+        raise RuntimeError(
+            f"Visual Studio developer setup script is missing: {devcmd}. "
+            "Repair the Visual Studio C++ Build Tools installation."
+        )
+
+    command_shell = os.environ.get("COMSPEC", "cmd.exe")
+    command = (
+        f'"{command_shell}" /u /d /s /c '
+        f'"call "{devcmd}" -no_logo -arch=x64 -host_arch=x64 >nul && set"'
+    )
+    environment_result = subprocess.run(
+        command,
+        capture_output=True,
+        encoding="utf-16-le",
+        errors="replace",
+        check=False,
+    )
+    if environment_result.returncode != 0:
+        raise RuntimeError(
+            "Visual Studio could not initialize its x64 C++ compiler environment. "
+            "Open an x64 Native Tools Command Prompt and rerun IL to inspect the setup."
+        )
+
+    for line in environment_result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key:
+            os.environ[key] = value
+    os.environ["VSLANG"] = "1033"
+
+    if not shutil.which("cl.exe") or not os.environ.get("INCLUDE") or not os.environ.get("LIB"):
+        raise RuntimeError(
+            "Visual Studio setup completed without exposing the x64 C++ compiler. "
+            "Repair the Visual Studio C++ Build Tools installation."
+        )
+
+
+def _build_il_optimizer_param_groups(
+    named_params,
+    base_lr,
+    value_head_lr_factor,
+    *,
+    no_decay_bias_norm=False,
+):
+    """Create IL AdamW groups with optional v10 bias/norm decay exclusions.
+
+    The default preserves the historical v9 and v10 grouping exactly. New v10
+    profiles can opt into no decay for vector parameters and biases, while the
+    FVI beta parameters remain exempt in either mode.
+    """
     named_params = list(named_params)
     base_lr = float(base_lr)
     value_head_lr_factor = float(value_head_lr_factor)
@@ -115,6 +239,76 @@ def _build_il_optimizer_param_groups(named_params, base_lr, value_head_lr_factor
         for _, param in named_params
         if id(param) not in beta_ids and id(param) not in value_head_ids
     ]
+
+    if no_decay_bias_norm:
+        def _is_no_decay(name, param):
+            lowered = name.lower()
+            return (
+                param.ndim < 2
+                or lowered.endswith(('.bias', '_bias', 'bias'))
+            )
+
+        regular_params = [
+            (name, param)
+            for name, param in named_params
+            if id(param) not in beta_ids
+        ]
+        no_decay_ids = {
+            id(param)
+            for name, param in regular_params
+            if _is_no_decay(name, param)
+        } | beta_ids
+        all_param_ids = {id(param) for _, param in named_params}
+        decay_ids = all_param_ids - no_decay_ids
+        beta_value_ids = {
+            id(param)
+            for name, param in named_params
+            if id(param) in beta_ids and ('value_' in name or 'moves_left_' in name)
+        }
+        value_ids = value_head_ids | beta_value_ids
+        other_decay = [
+            param for name, param in named_params
+            if id(param) in decay_ids and id(param) not in value_ids
+        ]
+        other_no_decay = [
+            param for name, param in named_params
+            if id(param) in no_decay_ids and id(param) not in value_ids
+        ]
+        value_decay = [
+            param for name, param in named_params
+            if id(param) in decay_ids and id(param) in value_ids
+        ]
+        value_no_decay = [
+            param for name, param in named_params
+            if id(param) in no_decay_ids and id(param) in value_ids
+        ]
+
+        def _group(params, lr, multiplier, weight_decay=None):
+            if not params:
+                return None
+            group = {'params': params, 'lr': lr, 'lr_multiplier': multiplier}
+            if weight_decay is not None:
+                group['weight_decay'] = weight_decay
+            return group
+
+        groups = []
+        if value_head_lr_factor != 1.0:
+            groups.extend(
+                group for group in (
+                    _group(other_decay, base_lr, 1.0),
+                    _group(other_no_decay, base_lr, 1.0, 0.0),
+                    _group(value_decay, base_lr * value_head_lr_factor, value_head_lr_factor),
+                    _group(value_no_decay, base_lr * value_head_lr_factor, value_head_lr_factor, 0.0),
+                ) if group is not None
+            )
+            return groups
+        regular_decay = [param for _, param in named_params if id(param) in decay_ids]
+        regular_no_decay = [param for _, param in named_params if id(param) in no_decay_ids]
+        groups.extend(group for group in (
+            _group(regular_decay, base_lr, 1.0),
+            _group(regular_no_decay, base_lr, 1.0, 0.0),
+        ) if group is not None)
+        return groups
 
     # Keep v9/legacy-v10 groups byte-for-byte equivalent. The additional
     # zero-decay groups exist only when learnable FVI offsets are present.
@@ -184,6 +378,35 @@ def _build_il_optimizer_param_groups(named_params, base_lr, value_head_lr_factor
             'weight_decay': 0.0,
         },
     ]
+
+
+def _il_optimizer_no_decay_bias_norm(model, startup_plan, config):
+    """Use and persist the selected v10 checkpoint's optimizer policy."""
+    architecture_id = str(
+        getattr(model, 'architecture_id', '')
+        or (getattr(model, 'model_spec', {}) or {}).get('architecture_id', '')
+    )
+    if architecture_id != 'nested_cnn_v10':
+        return False
+
+    setting = 'optimizer_no_decay_bias_norm'
+    enabled = bool(
+        getattr(model, 'model_config', {}).get(setting, False)
+    )
+    if startup_plan.get('start_mode') == 'resume':
+        selected_entry = startup_plan.get('selected_entry') or {}
+        enabled = bool(selected_entry.get(setting, False))
+
+    # The checkpoint catalog supplies this value from the source model_spec.
+    # Carry it onto the live config and model before save_checkpoint reads the
+    # model_spec, so resuming a legacy v10 checkpoint cannot silently relabel
+    # legacy optimizer moments with the new grouping policy.
+    getattr(model, 'model_config', {})[setting] = enabled
+    config.setdefault('model', {})[setting] = enabled
+    model_spec = getattr(model, 'model_spec', None)
+    if isinstance(model_spec, dict):
+        model_spec.setdefault('model_kwargs', {})[setting] = enabled
+    return enabled
 
 
 def _is_fatal_cuda_error(exc):
@@ -287,13 +510,31 @@ def _format_il_data_volume_plan(config, target_positions):
     )
 
 
-def _checkpoint_resume_tag(checkpoint_path):
+def _checkpoint_resume_tag(checkpoint_path, model=None):
     if checkpoint_path is None:
         return None
     try:
-        stem = Path(checkpoint_path).stem
+        checkpoint_path = Path(checkpoint_path)
+        stem = checkpoint_path.stem
     except TypeError:
         return None
+    # Support versioned checkpoint folders ending in "latest.pt" and preserve
+    # the canonical architecture version when an earlier resume accidentally
+    # created a literal .../latest/latest.pt folder.
+    if stem in {"latest", "best"}:
+        parent_tag = checkpoint_path.parent.name
+        if parent_tag not in {"latest", "best"}:
+            return parent_tag or None
+        model_spec = getattr(model, "model_spec", None)
+        model_kwargs = model_spec.get("model_kwargs", {}) if isinstance(model_spec, dict) else {}
+        canonical_tag = str(model_kwargs.get("version", "")).strip()
+        if canonical_tag and canonical_tag not in {"latest", "best"}:
+            return canonical_tag
+        # An architecture-scoped folder may have the canonical tag one level
+        # above an accidental latest/latest folder (e.g. nested_cnn_v10).
+        architecture_tag = checkpoint_path.parent.parent.name
+        if architecture_tag.startswith("nested_cnn_"):
+            return architecture_tag.removeprefix("nested_cnn_")
     if (
         stem in {"best_model_il", "best_model", "model"}
         or stem.startswith("best_model_il_")
@@ -432,7 +673,13 @@ def _read_csv_metadata_and_epochs(csv_path):
     return metadata, epochs
 
 
-def _find_resume_history_csv(logs_dir, model_version, completed_epoch, current_csv_path=None):
+def _find_resume_history_csv(
+    logs_dir,
+    model_version,
+    completed_epoch,
+    current_csv_path=None,
+    checkpoint_history_csv=None,
+):
     if completed_epoch < 1:
         return None
     csv_dir = Path(logs_dir) / "csv"
@@ -440,9 +687,25 @@ def _find_resume_history_csv(logs_dir, model_version, completed_epoch, current_c
         return None
     current_csv_path = Path(current_csv_path).resolve() if current_csv_path else None
     candidates = []
-    prefix = f"il_training_{model_version}_"
-    for path in csv_dir.glob(f"{prefix}*.csv"):
+    paths = []
+    if checkpoint_history_csv:
+        # Checkpoints store only the CSV basename so logs remain relocatable.
+        stamped_path = csv_dir / Path(str(checkpoint_history_csv)).name
+        if stamped_path.is_file():
+            paths.append((stamped_path, 2))
+    paths.extend(
+        (path, 1) for path in csv_dir.glob(f"IL_{model_version}_*.csv")
+    )
+    paths.extend(
+        (path, 0) for path in csv_dir.glob(f"il_training_{model_version}_*.csv")
+    )
+    seen_paths = set()
+    for path, source_priority in paths:
         try:
+            resolved_path = path.resolve()
+            if resolved_path in seen_paths:
+                continue
+            seen_paths.add(resolved_path)
             if current_csv_path and path.resolve() == current_csv_path:
                 continue
         except OSError:
@@ -452,14 +715,23 @@ def _find_resume_history_csv(logs_dir, model_version, completed_epoch, current_c
             continue
         summary = metadata.get('# run_summary_json') or {}
         summary_version = str(summary.get('version') or '')
-        if summary_version and summary_version != str(model_version):
+        # A checkpoint-stamped CSV is the exact resume lineage even when an
+        # earlier run wrote its filename tag (such as "latest") into the run
+        # summary. Keep that history when restoring the canonical model tag.
+        if source_priority != 2 and summary_version and summary_version != str(model_version):
             continue
         exact_epoch = completed_epoch in set(epochs)
-        candidates.append((exact_epoch, max(epochs), path.stat().st_mtime, path))
+        # Prefer exact checkpoint lineage, then the closest matching run. This
+        # avoids selecting a later unrelated run of the same model version.
+        try:
+            modified = path.stat().st_mtime
+        except OSError:
+            modified = 0
+        candidates.append((source_priority, exact_epoch, -max(epochs), modified, path))
     if not candidates:
         return None
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    return candidates[0][3]
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    return candidates[0][4]
 
 
 def _format_resume_data_line(label, summary):
@@ -717,7 +989,7 @@ def _load_il_model_for_final_elo(checkpoint_path, config, device, fallback_model
         return None, None
 
 
-def main(argv=None):
+def _main_impl(argv=None, runtime_context=None):
     parser = argparse.ArgumentParser(description="Train a chess model with imitation learning.")
     parser.add_argument(
         "--config",
@@ -730,6 +1002,11 @@ def main(argv=None):
         choices=tuple(sorted(MODEL_REGISTRY)),
         default=None,
         help="Select a versioned model profile for a new IL run.",
+    )
+    parser.add_argument(
+        "--require-compile",
+        action="store_true",
+        help="Require a working torch.compile backend for the entire IL run.",
     )
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
@@ -809,6 +1086,14 @@ def main(argv=None):
     debug_enabled = bool(debug_cfg.get('enabled', False))
     if not debug_enabled:
         logging.getLogger("torch._inductor.utils").setLevel(logging.ERROR)
+        cudagraphs_logger = logging.getLogger(
+            "torch._inductor.cudagraph_utils.__cudagraphs"
+        )
+        cudagraphs_logger.addFilter(
+            lambda record: not record.getMessage().startswith(
+                "skipping cudagraphs due to"
+            )
+        )
 
     # Default to compact model logging in IL unless debug mode is enabled.
     config.setdefault('model', {})
@@ -830,6 +1115,12 @@ def main(argv=None):
     # Setup device
     device = torch.device(config['hardware']['device'])
     print(f"Using device: {device}")
+    if args.require_compile:
+        if device.type != "cuda" or not torch.cuda.is_available():
+            raise RuntimeError("--require-compile requires an available CUDA device.")
+        config.setdefault("hardware", {})["use_compile"] = True
+        _prepare_windows_msvc_environment()
+
     
     # Check AMP
     use_amp = config['hardware'].get('use_amp', True)
@@ -939,9 +1230,31 @@ def main(argv=None):
         base_learning_rate=config['imitation_learning']['learning_rate'],
         fallback_best_paths=(legacy_best_model_path,),
     )
+    selected_entry = startup_plan.get("selected_entry") or {}
+    if (
+        startup_plan.get("start_mode") in {"resume", "transfer"}
+        and _supports_training_aux(model)
+    ):
+        suspicious_metrics = {
+            key: float(selected_entry[key])
+            for key in ("loss", "val_loss", "policy_loss", "value_loss", "early_stop_monitor_loss")
+            if selected_entry.get(key) is not None
+            and (
+                not np.isfinite(float(selected_entry[key]))
+                or abs(float(selected_entry[key])) > IL_STABILITY_MAX_LOSS
+            )
+        }
+        if suspicious_metrics:
+            raise ValueError(
+                f"Refusing to load unstable IL checkpoint {startup_plan.get('selected_checkpoint')}: "
+                f"recorded losses {suspicious_metrics} exceed the safety limit of "
+                f"{IL_STABILITY_MAX_LOSS:g}. Choose a known stable checkpoint or start a new run."
+            )
 
     if startup_plan.get("start_mode") == "resume":
-        resume_tag = _checkpoint_resume_tag(startup_plan.get("selected_checkpoint"))
+        resume_tag = _checkpoint_resume_tag(
+            startup_plan.get("selected_checkpoint"), model=model
+        )
         if resume_tag and resume_tag != model_file_tag:
             previous_tag = model_file_tag
             model_version = resume_tag
@@ -981,7 +1294,7 @@ def main(argv=None):
     )
 
     target_runtime_profile = "compiled" if (
-        str(hparam_mode).strip().lower() == "auto" and compile_requested
+        args.require_compile or (str(hparam_mode).strip().lower() == "auto" and compile_requested)
     ) else "eager"
     hparam_resolution = resolve_il_hyperparameters(
         config=config,
@@ -990,10 +1303,18 @@ def main(argv=None):
         base_dir=base_dir,
         mode=hparam_mode,
         runtime_profile=target_runtime_profile,
-        fallback_to_eager_profile=True,
+        fallback_to_eager_profile=not args.require_compile,
     )
 
     runtime_profile_used = str(hparam_resolution.get("runtime_profile_used") or target_runtime_profile)
+    if args.require_compile and runtime_profile_used != "compiled":
+        compile_error = hparam_resolution.get("compile_probe_error")
+        details = f" Details: {compile_error}" if compile_error else ""
+        raise RuntimeError(
+            "--require-compile could not validate a compiled IL profile. "
+            "Training was stopped before the first epoch."
+            f"{details}"
+        )
     if target_runtime_profile == "compiled" and runtime_profile_used != "compiled":
         print("IL auto-tune: compile probe unavailable, using eager profile instead.")
 
@@ -1025,7 +1346,7 @@ def main(argv=None):
                 except OSError:
                     pass
         profile_debug_enabled = bool(il_debug_cfg.get('profile_training', debug_cfg.get('profile_training', False)))
-        profile_mode_label = "every epoch" if profile_debug_enabled else "first epoch of each training phase"
+        profile_mode_label = "every epoch" if profile_debug_enabled else "disabled"
         print(
             f"Debug mode: profile={profile_debug_enabled}, "
             f"gpu_mem_log={il_debug_cfg.get('log_gpu_memory', debug_cfg.get('log_gpu_memory', False))}, "
@@ -1092,10 +1413,19 @@ def main(argv=None):
     # separately from the shared trunk/policy path.
     value_head_lr_factor = config['imitation_learning'].get('value_head_lr_factor', 1.0)
     base_lr = config['imitation_learning']['learning_rate']
+    # The model profile may be newer than the selected checkpoint. Resume the
+    # optimizer policy recorded in that checkpoint's model_spec; old specs omit
+    # this key and therefore retain their historical groups.
+    optimizer_no_decay_bias_norm = _il_optimizer_no_decay_bias_norm(
+        model, startup_plan, config
+    )
 
     def _build_optimizer_for_model(target_model, *, announce_per_layer_lr=False):
         param_groups = _build_il_optimizer_param_groups(
-            target_model.named_parameters(), base_lr, value_head_lr_factor
+            target_model.named_parameters(),
+            base_lr,
+            value_head_lr_factor,
+            no_decay_bias_norm=optimizer_no_decay_bias_norm,
         )
 
         if value_head_lr_factor != 1.0 and announce_per_layer_lr:
@@ -1192,7 +1522,6 @@ def main(argv=None):
     transfer_trainable_param_names = startup_state.get('transfer_trainable_param_names') or []
     transfer_post_unfreeze_lr = startup_state.get('transfer_post_unfreeze_lr')
     transfer_post_unfreeze_lr_active = False
-    selected_entry = startup_plan.get("selected_entry") or {}
 
     source_label = "new (scratch)"
     if start_mode in {"resume", "transfer"}:
@@ -1214,12 +1543,14 @@ def main(argv=None):
 
     resume_history_summary = None
     resume_history_csv = None
+    resume_history_imported = False
     if start_mode == "resume" and start_epoch > 0:
         resume_history_csv = _find_resume_history_csv(
             logs_dir,
             model_version,
             completed_epoch=start_epoch,
             current_csv_path=logger.csv_path,
+            checkpoint_history_csv=startup_state.get("history_csv"),
         )
         if resume_history_csv is not None:
             imported_history = logger.import_il_history_from_csv(
@@ -1227,6 +1558,7 @@ def main(argv=None):
                 completed_epoch=start_epoch,
             )
             if imported_history:
+                resume_history_imported = True
                 resume_history_summary = logger.resume_source_summary
                 print(
                     f"Resume CSV history: copied {resume_history_csv.name} "
@@ -1311,6 +1643,9 @@ def main(argv=None):
     plot_run_context = f"{model_context} | {run_context}"
     logger.set_run_context(plot_run_context)
     logger.set_run_context_lines([model_context, run_context])
+
+    if resume_history_imported:
+        logger.plot()
 
     if start_mode == "resume" and start_epoch >= config['imitation_learning']['epochs']:
         print(f"ℹ️ Checkpoint already at epoch {start_epoch}, no epochs left to run.")
@@ -1697,253 +2032,16 @@ def main(argv=None):
                 ],
             )
 
-    # Stochastic Weight Averaging (SWA) for better generalization with large batches
-    use_swa = config['imitation_learning'].get('use_swa', False)
     il_eval_every = max(1, int(config['imitation_learning'].get('eval_every', 1) or 1))
-    swa_model = None
-    swa_scheduler = None
-    swa_auto_start = bool(config['imitation_learning'].get('swa_auto_start', True))
-    swa_start = total_epochs + 1 if swa_auto_start else int(config['imitation_learning'].get('swa_start_epoch', total_epochs + 1))
-    swa_auto_min_epoch_config = int(config['imitation_learning'].get('swa_auto_min_epoch', swa_start))
-    swa_auto_min_epoch_config = max(1, swa_auto_min_epoch_config)
-    swa_auto_latest_start_fraction = float(
-        config['imitation_learning'].get('swa_auto_latest_start_fraction', 0.75)
-    )
-    swa_auto_latest_start_fraction = max(0.1, min(1.0, swa_auto_latest_start_fraction))
-    swa_auto_plateau_patience = int(config['imitation_learning'].get('swa_auto_plateau_patience', 3))
-    swa_auto_plateau_patience = max(1, swa_auto_plateau_patience)
-    swa_start_on_early_stop = bool(config['imitation_learning'].get('swa_start_on_early_stop', True))
-    swa_auto_min_delta = float(config['imitation_learning'].get('swa_auto_min_delta', min_delta if 'min_delta' in locals() else 0.001))
-    swa_auto_min_delta = max(0.0, swa_auto_min_delta)
-    swa_transfer_unfreeze_offset = int(
-        config['imitation_learning'].get('swa_transfer_unfreeze_offset', 1)
-    )
-    swa_transfer_unfreeze_offset = max(0, swa_transfer_unfreeze_offset)
-    swa_anneal_epochs = max(1, int(config['imitation_learning'].get('swa_anneal_epochs', 10)))
-    swa_stop_after_anneal_no_improve = bool(
-        config['imitation_learning'].get('swa_stop_after_anneal_no_improve', True)
-    )
-    swa_stop_after_anneal_grace_evals = max(
-        1,
-        int(config['imitation_learning'].get('swa_stop_after_anneal_grace_evals', 1)),
-    )
-    swa_min_updates_before_stop = max(
-        1,
-        int(
-            config['imitation_learning'].get(
-                'swa_min_updates_before_stop',
-                min(8, swa_anneal_epochs),
-            )
-        ),
-    )
-    remaining_epochs_this_run = max(1, int(total_epochs) - int(start_epoch or 0))
-    swa_min_updates_this_run = max(1, min(swa_min_updates_before_stop, remaining_epochs_this_run))
-    current_run_first_epoch = int(start_epoch or 0) + 1
-    current_run_fraction_start_epoch = int(start_epoch or 0) + max(
-        1,
-        int(math.ceil(remaining_epochs_this_run * swa_auto_latest_start_fraction)),
-    )
-    swa_auto_latest_start_epoch = current_run_fraction_start_epoch
-    swa_auto_update_window_start_epoch = max(
-        current_run_first_epoch,
-        int(total_epochs) - swa_min_updates_this_run + 1,
-    )
-    swa_auto_latest_start_epoch = min(
-        swa_auto_latest_start_epoch,
-        swa_auto_update_window_start_epoch,
-    )
-    swa_auto_min_epoch = min(
-        max(swa_auto_min_epoch_config, current_run_first_epoch),
-        swa_auto_latest_start_epoch,
-    )
-    swa_quality_gate = bool(config['imitation_learning'].get('swa_quality_gate', True))
-    swa_update_max_loss_delta = max(
-        0.0,
-        float(config['imitation_learning'].get('swa_update_max_loss_delta', 0.008)),
-    )
-    swa_start_reason = "config"
-    swa_best_val_loss = None
-    swa_plateau_counter = 0
-    swa_post_anneal_no_improve_evals = 0
-    swa_skipped_updates = 0
     non_blocking_transfers = bool(
         config.get('hardware', {}).get('non_blocking_transfers', True)
         and device.type == 'cuda'
     )
 
-    if use_swa and swa_auto_start and start_mode == "transfer":
-        first_full_unfrozen_epoch = start_epoch + transfer_freeze_epochs + 1
-        auto_swa_start = max(1, first_full_unfrozen_epoch + swa_transfer_unfreeze_offset)
-        if auto_swa_start < swa_start:
-            swa_start = auto_swa_start
-            swa_start_reason = (
-                "auto-transfer "
-                f"(first_full_epoch={first_full_unfrozen_epoch}, offset={swa_transfer_unfreeze_offset})"
-            )
-
-    def _resolve_swa_lr(start_epoch_for_lr=None):
-        il_cfg_local = config['imitation_learning']
-        swa_lr_mode = str(il_cfg_local.get('swa_lr_mode', 'auto')).strip().lower()
-        manual_swa_lr = float(il_cfg_local.get('swa_lr', 0.0005))
-        if swa_lr_mode not in {"auto", "manual"}:
-            swa_lr_mode = "auto"
-
-        if swa_lr_mode == "manual":
-            return manual_swa_lr, f"manual(config={manual_swa_lr:.6f})"
-
-        effective_base_lr = float(transfer_post_unfreeze_lr or base_lr)
-        resolved_start_epoch = int(start_epoch_for_lr or swa_start)
-        swa_epoch_idx = max(0, min(total_epochs - 1, resolved_start_epoch - 1))
-        lr_factor_at_swa = float(_lr_lambda(swa_epoch_idx))
-        effective_lr_at_swa = effective_base_lr * lr_factor_at_swa
-
-        ratio = float(il_cfg_local.get('swa_lr_ratio', 0.12))
-        ratio = max(0.01, min(0.50, ratio))
-
-        compat_ratio = transfer_match_ratio
-        if compat_ratio is None:
-            compat_ratio = selected_compatibility_ratio
-        compat_scale = 1.0
-        if start_mode == "transfer" and compat_ratio is not None:
-            compat_ratio = float(compat_ratio)
-            if compat_ratio < 0.70:
-                compat_scale = 0.70
-            elif compat_ratio < 0.80:
-                compat_scale = 0.85
-            elif compat_ratio >= 0.90:
-                compat_scale = 1.10
-
-        transfer_scale = 0.90 if (start_mode == "transfer" and transfer_freeze_epochs > 0) else 1.0
-        target_swa_lr = effective_lr_at_swa * ratio * compat_scale * transfer_scale
-
-        swa_lr_min = float(il_cfg_local.get('swa_lr_min', 3e-5))
-        swa_lr_max = float(il_cfg_local.get('swa_lr_max', 2e-4))
-        if swa_lr_min > swa_lr_max:
-            swa_lr_min, swa_lr_max = swa_lr_max, swa_lr_min
-        target_swa_lr = max(swa_lr_min, min(swa_lr_max, target_swa_lr))
-
-        source = (
-            f"auto(base={effective_base_lr:.6g}, lr_at_swa={effective_lr_at_swa:.6g}, "
-            f"ratio={ratio:.3f}, compat_scale={compat_scale:.2f}, transfer_scale={transfer_scale:.2f})"
-        )
-        return target_swa_lr, source
-
-    if use_swa:
-        swa_model = torch.optim.swa_utils.AveragedModel(model)
-        swa_lr, swa_lr_reason = _resolve_swa_lr(swa_start)
-        if debug_enabled:
-            print(
-                f"SWA enabled: planned_start={'auto' if swa_auto_start else swa_start}, auto_start={'on' if swa_auto_start else 'off'}, "
-                f"auto_min_epoch={swa_auto_min_epoch}, plateau_patience={swa_auto_plateau_patience}, "
-                f"latest_start={swa_auto_latest_start_epoch}, "
-                f"min_updates={swa_min_updates_this_run}/{swa_min_updates_before_stop}, "
-                f"anneal_epochs={swa_anneal_epochs}, planned_swa_lr={swa_lr:.6f}, "
-                f"stop_after_anneal_no_improve={'on' if swa_stop_after_anneal_no_improve else 'off'}, "
-                f"source={swa_start_reason}, lr_source={swa_lr_reason}"
-            )
-    else:
-        swa_lr = float(config['imitation_learning'].get('swa_lr', 0.0005))
-        swa_lr_reason = "disabled"
-
-    def _activate_swa_if_due(current_epoch_num, reason):
-        nonlocal swa_scheduler, swa_lr, swa_lr_reason, swa_start, swa_start_reason
-        if not use_swa or swa_model is None or swa_scheduler is not None:
-            return False
-        if int(current_epoch_num) < int(swa_start):
-            return False
-
-        swa_start = int(current_epoch_num)
-        swa_start_reason = str(reason)
-        swa_lr, swa_lr_reason = _resolve_swa_lr(swa_start)
-        swa_scheduler = torch.optim.swa_utils.SWALR(
-            optimizer,
-            swa_lr=swa_lr,
-            anneal_epochs=swa_anneal_epochs,
-        )
-        print(
-            f"SWA activated at epoch {swa_start}: "
-            f"swa_lr={swa_lr:.6f}, anneal_epochs={swa_anneal_epochs}, "
-            f"quality_gate={'on' if swa_quality_gate else 'off'}"
-            f"{f'(+{swa_update_max_loss_delta:g})' if swa_quality_gate else ''}, "
-            f"source={swa_start_reason}, lr_source={swa_lr_reason}"
-        )
-        if debug_log_file is not None:
-            with open(debug_log_file, 'a', encoding='utf-8') as f:
-                f.write(
-                    f"SWA activated at epoch {swa_start}: "
-                    f"swa_lr={swa_lr:.6f}, anneal_epochs={swa_anneal_epochs}, "
-                    f"quality_gate={'on' if swa_quality_gate else 'off'}, "
-                    f"source={swa_start_reason}, lr_source={swa_lr_reason}\n"
-        )
-        return True
-
-    def _swa_updates_collected():
-        if swa_model is None:
-            return 0
-        n_averaged = getattr(swa_model, "n_averaged", None)
-        if n_averaged is None:
-            return 0
-        try:
-            if hasattr(n_averaged, "item"):
-                return int(n_averaged.item())
-            return int(n_averaged)
-        except (TypeError, ValueError):
-            return 0
-
-    def _maybe_update_swa_after_epoch(current_epoch_num, current_monitor_loss=None, current_monitor_label=None):
-        nonlocal swa_skipped_updates
-        if not use_swa or swa_model is None or swa_scheduler is None:
-            return False
-
-        should_average = True
-        skip_reason = None
-        monitor_value = None
-        if swa_quality_gate:
-            try:
-                monitor_value = float(current_monitor_loss)
-            except (TypeError, ValueError):
-                monitor_value = None
-            if monitor_value is None or not math.isfinite(monitor_value):
-                should_average = False
-                skip_reason = "no validation monitor"
-            else:
-                reference_loss = best_val_loss
-                if not math.isfinite(float(reference_loss)):
-                    reference_loss = monitor_value
-                max_allowed_loss = float(reference_loss) + float(swa_update_max_loss_delta)
-                if monitor_value > max_allowed_loss:
-                    should_average = False
-                    label = current_monitor_label or monitor_label
-                    skip_reason = (
-                        f"{label}={monitor_value:.4f} > "
-                        f"best+gate={max_allowed_loss:.4f}"
-                    )
-
-        if should_average:
-            swa_model.update_parameters(model)
-            print(
-                f"       SWA update accepted "
-                f"({_swa_updates_collected()} averaged, {swa_skipped_updates} skipped)"
-            )
-        else:
-            swa_skipped_updates += 1
-            print(f"       SWA update skipped by quality gate: {skip_reason}")
-            if debug_log_file is not None:
-                with open(debug_log_file, 'a', encoding='utf-8') as f:
-                    f.write(
-                        f"SWA update skipped at epoch {current_epoch_num}: "
-                        f"{skip_reason}\n"
-                    )
-
-        swa_scheduler.step()
-        return should_average
-
     def _maybe_decay_lr_on_plateau(current_epoch_num, improved):
         nonlocal lr_plateau_scale, lr_plateau_bad_epochs, lr_plateau_cooldown_remaining
         nonlocal patience_counter
         if not lr_plateau_enabled:
-            return False
-        if use_swa and swa_scheduler is not None:
             return False
         if transfer_post_unfreeze_lr_active:
             return False
@@ -2010,7 +2108,6 @@ def main(argv=None):
         # monitor is on a different scale, so restart monitor patience safely.
         best_val_loss = float("inf")
         patience_counter = 0
-    best_raw_val_loss_for_swa = float("inf")
 
     # Training loop
     print("\nStarting training...")
@@ -2026,8 +2123,6 @@ def main(argv=None):
         )
         print("Debug profiling is active")
     profile_enabled = bool(debug_enabled and il_debug_cfg.get('profile_training', debug_cfg.get('profile_training', False)))
-    profiled_phase_keys = set()
-
     def _profile_phase_key(epoch_idx):
         if start_mode == "transfer" and transfer_freeze_epochs > 0:
             return "transfer_frozen" if epoch_idx < transfer_freeze_until_epoch else "transfer_unfrozen"
@@ -2085,7 +2180,7 @@ def main(argv=None):
     elo_coordinator.print_startup_summary(verbose=debug_enabled)
     if debug_enabled and final_il_elo_enabled:
         print(
-            "Elo final (IL): exact best_model_il Raw NN + MCTS, plus SWA checks, "
+            "Elo final (IL): exact best_model_il Raw NN + MCTS, "
             "levels=auto from Stockfish UCI_Elo, "
             f"cap={final_elo_config_il_mcts.get('adaptive_max_total_games')} games, "
             f"time={float(final_elo_config_il_mcts.get('stockfish_time_limit', 0.0)):.2f}s, "
@@ -2096,12 +2191,18 @@ def main(argv=None):
             )
         )
 
-    # torch.compile: fuses Conv+BN+ReLU kernels → fewer GPU kernel launches.
-    # For transfer warmup we compile the frozen model first, then re-compile the
-    # fully unfrozen eager model once warmup ends.
+    # Compile the tensor-only model+loss objective. Keep ``model`` raw for
+    # optimizer/checkpoint identity; the first diagnostic graph uses donation-off.
     _use_compile = config['hardware'].get('use_compile', False)
     eager_model = model
-    _compile_strategy = None
+    _compile_strategy = (
+        hparam_resolution.get("compile_backend")
+        if runtime_profile_used == "compiled"
+        else None
+    )
+    _compiled_train_objective = None
+    _compiled_diagnostic_objective = None
+    _compiled_evaluation_objective = None
 
     def _compile_warmup_batch_sizes():
         sizes = []
@@ -2118,9 +2219,17 @@ def main(argv=None):
         return sizes
 
     def _maybe_compile_model(current_model, reason_label="startup"):
+        nonlocal _compile_strategy
+        nonlocal _compiled_train_objective, _compiled_diagnostic_objective
+        nonlocal _compiled_evaluation_objective
+        _compiled_train_objective = None
+        _compiled_diagnostic_objective = None
+        _compiled_evaluation_objective = None
         if not _use_compile:
             return current_model
         if not torch.cuda.is_available():
+            if args.require_compile:
+                raise RuntimeError("--require-compile lost access to CUDA before model compilation.")
             print("⚠️ torch.compile pominięty: CUDA niedostępna")
             return current_model
 
@@ -2131,113 +2240,125 @@ def main(argv=None):
         # cached graphs specialized for the previously frozen parameter set.
         torch._dynamo.reset()
 
-        amp_enabled_for_compile = bool(use_amp and device.type == 'cuda')
-        amp_dtype_for_compile = torch.bfloat16 if use_bfloat16 else torch.float16
-
-        # torch.compile jest leniwy — kompilacja i ewentualny błąd dopiero przy pierwszym forward.
-        # Robimy próbny forward pass zaraz po compile, żeby złapać błąd TERAZ (nie w środku epoki).
-        def _try_compile(backend_or_mode, is_mode=True):
-            """Zwraca skompilowany model lub None jeśli się nie uda."""
+        compile_failures = []
+        def _try_compile(backend_name):
             try:
-                if is_mode:
-                    try:
-                        _compiled = torch.compile(current_model, mode=backend_or_mode, dynamic=True)
-                    except TypeError:
-                        _compiled = torch.compile(current_model, mode=backend_or_mode)
-                else:
-                    try:
-                        _compiled = torch.compile(current_model, backend=backend_or_mode, dynamic=True)
-                    except TypeError:
-                        _compiled = torch.compile(current_model, backend=backend_or_mode)
-                # Select a backend against the graph used by the learner, not
-                # just an inference-style forward. V10's actual IL step returns
-                # both supervised branches and soft-policy logits, then runs
-                # backward through those outputs. V9 keeps its prior warmup.
-                if bool(getattr(current_model, "supports_training_aux", False)):
-                    probe_results = validate_v10_il_training_compile_path(
-                        _compiled,
-                        config,
-                        device,
-                        _compile_warmup_batch_sizes(),
-                        use_amp=amp_enabled_for_compile,
-                        use_bfloat16=use_bfloat16,
+                train_objective, diagnostic_objective, evaluation_objective = (
+                    compile_il_joint_objectives(
+                        current_model, config, backend_name=backend_name
                     )
-                    if debug_enabled:
-                        tested = ", ".join(
-                            str(result["batch_size"]) for result in probe_results
-                        )
-                        print(
-                            "  V10 compile validation passed on full IL auxiliary "
-                            f"forward/backward (batch sizes: {tested}; no optimizer step)."
-                        )
-                else:
-                    # Preserve the legacy/V9 compile-selection behavior.
-                    with torch.no_grad():
-                        with torch.amp.autocast(
-                            "cuda",
-                            enabled=amp_enabled_for_compile,
-                            dtype=amp_dtype_for_compile,
-                        ):
-                            for warmup_batch_size in _compile_warmup_batch_sizes():
-                                _dummy = torch.zeros(
-                                    warmup_batch_size, expected_input_planes, 8, 8,
-                                    device=device,
-                                    dtype=torch.float32,
-                                ).to(memory_format=torch.channels_last)
-                                _compiled(_dummy, apply_log_softmax=False)
-                return _compiled
+                )
+                probe_results = validate_joint_il_compile_path(
+                    current_model,
+                    train_objective,
+                    diagnostic_objective,
+                    evaluation_objective,
+                    config,
+                    device,
+                    _compile_warmup_batch_sizes(),
+                    use_amp=bool(use_amp and device.type == 'cuda'),
+                    use_bfloat16=use_bfloat16,
+                )
+                return train_objective, diagnostic_objective, evaluation_objective, probe_results
             except Exception as _e:
+                compile_failures.append(
+                    f"backend={backend_name}: "
+                    f"{type(_e).__name__}: {_e}"
+                )
                 if debug_enabled:
-                    print(f"  ✗ {'mode=' + backend_or_mode if is_mode else 'backend=' + backend_or_mode}: {type(_e).__name__}: {_e}")
+                    print(f"  ✗ backend={backend_name}: {type(_e).__name__}: {_e}")
                 return None
 
-        nonlocal _compile_strategy
         preferred_strategy = _compile_strategy
         if preferred_strategy is not None:
-            preferred_label = (
-                f"mode={preferred_strategy['name']}"
-                if preferred_strategy['is_mode']
-                else f"backend={preferred_strategy['name']}"
-            )
+            preferred_label = f"backend={preferred_strategy}"
             if debug_enabled:
                 print(f"torch.compile: używam zapamiętanej konfiguracji ({preferred_label}, {reason_label})...")
-            _compiled_model = _try_compile(
-                preferred_strategy['name'],
-                is_mode=preferred_strategy['is_mode'],
-            )
-            if _compiled_model is not None:
-                if debug_enabled:
-                    if preferred_strategy['is_mode']:
-                        print(f"✓ torch.compile enabled (mode={preferred_strategy['name']}, cached choice)")
+            compiled = _try_compile(preferred_strategy)
+            if compiled is not None:
+                (_compiled_train_objective, _compiled_diagnostic_objective,
+                 _compiled_evaluation_objective, _) = compiled
+                if debug_enabled or args.require_compile:
+                    print(f"✓ joint IL model+loss compiled (backend={preferred_strategy}, cached choice)")
+                    if _compiled_diagnostic_objective is None:
+                        print("✓ train and validation paths validated")
                     else:
-                        print(f"✓ torch.compile enabled (backend={preferred_strategy['name']}, cached choice)")
-                return _compiled_model
+                        print("✓ train, validation and donation-off diagnostic paths validated")
+                return current_model
             if debug_enabled:
                 print("  ⚠️ Zapamiętana konfiguracja torch.compile nie powiodła się, fallback do pełnego testu.")
 
         warmup_sizes = ", ".join(str(size) for size in _compile_warmup_batch_sizes())
         if debug_enabled:
             print(f"torch.compile: testowanie dostępnych backendów ({reason_label}, warmup_batches=[{warmup_sizes}])...")
-        _compiled_model = None
+        for backend_name in ("default", "cudagraphs"):
+            if backend_name == preferred_strategy:
+                continue
+            compiled = _try_compile(backend_name)
+            if compiled is not None:
+                (_compiled_train_objective, _compiled_diagnostic_objective,
+                 _compiled_evaluation_objective, probe_results) = compiled
+                _compile_strategy = backend_name
+                if debug_enabled or args.require_compile:
+                    print(f"✓ joint IL model+loss compiled (backend={backend_name}, Inductor={backend_name == 'default'})")
+                    if _compiled_diagnostic_objective is None:
+                        print("✓ train and validation paths validated")
+                    else:
+                        print("✓ train, validation and donation-off diagnostic paths validated")
+                return current_model
 
-        # 1. Inductor default (wymaga Triton — najlepszy wynik)
-        _compiled_model = _try_compile('default', is_mode=True)
-        if _compiled_model is not None:
-            _compile_strategy = {'name': 'default', 'is_mode': True}
-            if debug_enabled:
-                print("✓ torch.compile enabled (mode=default, inductor+Triton, warmup ~30-60s)")
-            return _compiled_model
-
-        # 2. cudagraphs (nie wymaga Triton, ~10-15% gain, stabilny na Windows)
-        _compiled_model = _try_compile('cudagraphs', is_mode=False)
-        if _compiled_model is not None:
-            _compile_strategy = {'name': 'cudagraphs', 'is_mode': False}
-            if debug_enabled:
-                print("✓ torch.compile enabled (backend=cudagraphs, ~10-15% gain, bez Triton)")
-            return _compiled_model
-
+        if args.require_compile:
+            compile_details = " | ".join(compile_failures)
+            raise RuntimeError(
+                "--require-compile could not compile the joint IL model+loss "
+                "train/validation paths and any enabled task-gradient diagnostic. "
+                "Training was stopped "
+                "before entering the next epoch. "
+                f"Backend errors: {compile_details}"
+            )
         print("⚠️ torch.compile niedostępny dla bieżącej konfiguracji — trening bez kompilacji")
         return current_model
+
+    if (
+        device.type == 'cuda'
+        and torch.cuda.is_available()
+        and str(hparam_resolution.get('source', '')).startswith('auto-')
+    ):
+        fresh_budget = get_il_cuda_memory_budget(device, config)
+        fresh_limit_bytes = min(
+            int(hparam_resolution.get('budget_bytes', 0) or 0),
+            int(fresh_budget.get('budget_bytes', 0) or 0),
+        )
+        estimated_peak = int(hparam_resolution.get('estimated_peak_bytes', 0) or 0)
+        if not fresh_budget.get('safe') or fresh_limit_bytes <= 0:
+            raise RuntimeError(
+                "Auto-selected IL batch was not started: current free CUDA memory "
+                "no longer meets the safe headroom requirement. Close GPU workloads "
+                "and rerun auto-tuning."
+            )
+        if estimated_peak <= 0 or estimated_peak > fresh_limit_bytes:
+            raise RuntimeError(
+                "Auto-selected IL batch was not started: its measured peak is "
+                f"{estimated_peak} bytes but the fresh safe CUDA cap is {fresh_limit_bytes} bytes. "
+                "Close GPU workloads and rerun auto-tuning."
+            )
+        if runtime_context is None:
+            raise RuntimeError(
+                "IL runtime CUDA safety context is unavailable for auto-selected parameters."
+            )
+        runtime_context.enter_context(
+            il_cuda_allocator_limit(
+                device,
+                int(fresh_budget.get('dedicated_vram_bytes', 0) or 0),
+                fresh_limit_bytes,
+            )
+        )
+        print(
+            "IL auto-selected CUDA allocator cap: "
+            f"{fresh_limit_bytes / (1024.0 ** 3):.2f} GiB "
+            f"(fresh free headroom "
+            f"{int(fresh_budget.get('available_growth_bytes', 0) or 0) / (1024.0 ** 3):.2f} GiB)."
+        )
 
     model = _maybe_compile_model(model)
 
@@ -2259,6 +2380,8 @@ def main(argv=None):
     completed_epochs_this_run = 0
     last_val_losses = None
     last_val_metrics = None
+    stability_guard_triggered = False
+    stability_guard_message = None
 
     try:
         for epoch in range(start_epoch, total_epochs):
@@ -2287,8 +2410,6 @@ def main(argv=None):
                     optimizer_state = optimizer.state_dict()
                     scheduler_state = scheduler.state_dict()
                     scaler_state = scaler.state_dict()
-                    swa_model_state = swa_model.state_dict() if swa_model is not None else None
-                    swa_scheduler_state = swa_scheduler.state_dict() if swa_scheduler is not None else None
 
                     new_eager_model = create_model(config).to(device)
                     new_eager_model = new_eager_model.to(memory_format=torch.channels_last)
@@ -2305,20 +2426,6 @@ def main(argv=None):
                     scaler = _build_grad_scaler()
                     if scaler_state:
                         scaler.load_state_dict(scaler_state)
-
-                    if use_swa:
-                        swa_model = torch.optim.swa_utils.AveragedModel(model)
-                        if swa_model_state is not None:
-                            swa_model.load_state_dict(swa_model_state)
-                        if swa_scheduler_state is not None:
-                            swa_scheduler = torch.optim.swa_utils.SWALR(
-                                optimizer,
-                                swa_lr=swa_lr,
-                                anneal_epochs=swa_anneal_epochs,
-                            )
-                            swa_scheduler.load_state_dict(swa_scheduler_state)
-                        else:
-                            swa_scheduler = None
 
                     elo_coordinator.model = model
                     gc.collect()
@@ -2338,12 +2445,10 @@ def main(argv=None):
             epoch_lr = optimizer.param_groups[0]['lr']
 
             phase_key = _profile_phase_key(epoch)
-            if profile_enabled:
-                profile_this_epoch = True
-            else:
-                profile_this_epoch = phase_key not in profiled_phase_keys
-                if profile_this_epoch:
-                    profiled_phase_keys.add(phase_key)
+            # Profiling synchronizes CUDA repeatedly inside the batch loop. It
+            # must stay opt-in because the default path relies on overlapping
+            # data transfer and model execution for throughput.
+            profile_this_epoch = profile_enabled
             if profile_this_epoch and device.type == 'cuda':
                 torch.cuda.synchronize()
             epoch_start_time = time.perf_counter()
@@ -2352,23 +2457,6 @@ def main(argv=None):
             if profile_this_epoch and device.type == 'cuda':
                 torch.cuda.synchronize()
             train_start_time = time.perf_counter()
-            if (
-                use_swa
-                and swa_auto_start
-                and swa_scheduler is None
-                and (epoch + 1) >= int(swa_auto_latest_start_epoch)
-            ):
-                swa_start = epoch + 1
-                swa_start_reason = (
-                    "latest-start fallback "
-                    f"(remaining_run_epochs={remaining_epochs_this_run}, "
-                    f"min_updates={swa_min_updates_this_run}/{swa_min_updates_before_stop})"
-                )
-            if use_swa and swa_scheduler is None and (epoch + 1) >= int(swa_start):
-                _activate_swa_if_due(epoch + 1, swa_start_reason)
-            use_swa_scheduler_this_epoch = bool(
-                use_swa and swa_scheduler is not None
-            )
             train_losses, train_metrics, train_profile = train_epoch_il(
                 model,
                 train_loader,
@@ -2380,9 +2468,11 @@ def main(argv=None):
                 epoch=epoch,
                 debug_log_file=debug_log_file,
                 profile=profile_this_epoch,
-                step_scheduler=(not use_swa_scheduler_this_epoch) and (not transfer_post_unfreeze_lr_active),
+                step_scheduler=not transfer_post_unfreeze_lr_active,
                 non_blocking_transfer=non_blocking_transfers,
                 progress_callback=elo_coordinator.poll_results,
+                compiled_train_objective=_compiled_train_objective,
+                compiled_diagnostic_objective=_compiled_diagnostic_objective,
             )
             if profile_this_epoch and device.type == 'cuda':
                 torch.cuda.synchronize()
@@ -2422,6 +2512,7 @@ def main(argv=None):
                     config,
                     device,
                     non_blocking_transfer=non_blocking_transfers,
+                    compiled_evaluation_objective=_compiled_evaluation_objective,
                 )
                 if profile_this_epoch and device.type == 'cuda':
                     torch.cuda.synchronize()
@@ -2456,7 +2547,6 @@ def main(argv=None):
                 improved_this_epoch = improvement > min_delta
                 if improved_this_epoch:
                     best_val_loss = current_monitor_loss
-                    best_raw_val_loss_for_swa = float(val_losses['total'])
                     patience_counter = 0
 
                     print(
@@ -2487,6 +2577,7 @@ def main(argv=None):
                         'version': model_version,    # 🆕 Track version
                         'startup_mode': start_mode,
                         'model_architecture': model_architecture,
+                        'history_csv': logger.csv_path.name,
                     }
                     best_metadata.update(elo_metadata)
                     saved_best_path = Path(save_checkpoint(
@@ -2516,93 +2607,11 @@ def main(argv=None):
 
                 _maybe_decay_lr_on_plateau(epoch + 1, improved_this_epoch)
 
-                if use_swa_scheduler_this_epoch:
-                    _maybe_update_swa_after_epoch(
-                        epoch + 1,
-                        current_monitor_loss=current_monitor_loss,
-                        current_monitor_label=current_monitor_label,
-                    )
-
-                if use_swa and swa_stop_after_anneal_no_improve and swa_scheduler is not None:
-                    swa_anneal_complete_epoch = int(swa_start) + int(swa_anneal_epochs) - 1
-                    if (epoch + 1) >= swa_anneal_complete_epoch:
-                        if improvement > min_delta:
-                            swa_post_anneal_no_improve_evals = 0
-                        else:
-                            swa_post_anneal_no_improve_evals += 1
-                            print(
-                                "SWA anneal complete and validation did not improve: "
-                                f"{swa_post_anneal_no_improve_evals}/"
-                                f"{swa_stop_after_anneal_grace_evals} post-anneal eval(s)."
-                            )
-                            if swa_post_anneal_no_improve_evals >= swa_stop_after_anneal_grace_evals:
-                                print("\nSWA post-anneal stop triggered.")
-                                print(f"Best monitor loss: {best_val_loss:.4f} ({monitor_label})")
-                                should_stop = True
-
-                if use_swa and swa_auto_start and swa_scheduler is None:
-                    current_val_loss = float(val_losses['total'])
-                    if swa_best_val_loss is None or (swa_best_val_loss - current_val_loss) > swa_auto_min_delta:
-                        swa_best_val_loss = current_val_loss
-                        swa_plateau_counter = 0
-                    else:
-                        swa_plateau_counter += 1
-
-                    if (epoch + 1) >= swa_auto_min_epoch and swa_plateau_counter >= swa_auto_plateau_patience:
-                        next_epoch = min(total_epochs, epoch + 2)
-                        if next_epoch < swa_start:
-                            swa_start = next_epoch
-                            swa_start_reason = (
-                                f"auto-plateau(best={swa_best_val_loss:.4f}, "
-                                f"patience={swa_plateau_counter}/{swa_auto_plateau_patience}, "
-                                f"min_delta={swa_auto_min_delta:g})"
-                            )
-                            print(f"SWA auto-start scheduled for epoch {swa_start}: {swa_start_reason}")
-                            if debug_log_file is not None:
-                                with open(debug_log_file, 'a', encoding='utf-8') as f:
-                                    f.write(f"SWA auto-start scheduled for epoch {swa_start}: {swa_start_reason}\n")
-
                 # Early stopping
                 if patience_counter >= max_patience:
-                    if (
-                        use_swa
-                        and swa_auto_start
-                        and swa_start_on_early_stop
-                        and swa_scheduler is None
-                    ):
-                        swa_start = epoch + 1
-                        started_swa = _activate_swa_if_due(
-                            epoch + 1,
-                            (
-                                "early-stop fallback "
-                                f"(patience={patience_counter}/{max_patience}, "
-                                f"configured_min={swa_auto_min_epoch_config}, "
-                                f"resolved_min={swa_auto_min_epoch})"
-                            ),
-                        )
-                        if started_swa:
-                            _maybe_update_swa_after_epoch(
-                                epoch + 1,
-                                current_monitor_loss=current_monitor_loss,
-                                current_monitor_label=current_monitor_label,
-                            )
-
-                    swa_updates = _swa_updates_collected()
-                    if (
-                        use_swa
-                        and swa_scheduler is not None
-                        and swa_updates < swa_min_updates_this_run
-                    ):
-                        print(
-                            "\nEarly stopping delayed for SWA: "
-                            f"collected {swa_updates}/{swa_min_updates_this_run} "
-                            "averaged checkpoints."
-                        )
-                        print(f"Best monitor loss: {best_val_loss:.4f} ({monitor_label})")
-                    else:
-                        print(f"\n🛑 Early stopping triggered!")
-                        print(f"Best monitor loss: {best_val_loss:.4f} ({monitor_label})")
-                        should_stop = True
+                    print(f"\n🛑 Early stopping triggered!")
+                    print(f"Best monitor loss: {best_val_loss:.4f} ({monitor_label})")
+                    should_stop = True
             else:
                 # Log only training metrics
                 logger.log(
@@ -2616,8 +2625,6 @@ def main(argv=None):
                 )
                 completed_epochs_this_run += 1
                 elo_coordinator.poll_results()
-                if use_swa_scheduler_this_epoch:
-                    _maybe_update_swa_after_epoch(epoch + 1)
                 eval_time = 0.0
 
             if profile_this_epoch:
@@ -2633,7 +2640,7 @@ def main(argv=None):
                     eval_time,
                     other_time,
                     epoch_total_time,
-                    len(train_loader.dataset),
+                    train_epoch_samples,
                     len(val_loader.dataset) if eval_time > 0.0 else 0,
                 )
                 _emit_il_profile(
@@ -2697,6 +2704,7 @@ def main(argv=None):
                 'version': model_version,
                 'startup_mode': start_mode,
                 'model_architecture': model_architecture,
+                'history_csv': logger.csv_path.name,
             }
             if val_losses is not None:
                 latest_monitor_loss, latest_monitor_label = _il_monitor_loss(
@@ -2747,11 +2755,26 @@ def main(argv=None):
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+    except ILTrainingStabilityError as exc:
+        training_interrupted = True
+        stability_guard_triggered = True
+        stability_guard_message = str(exc)
+        print(f"\n{exc}")
+        if latest_checkpoint_path.exists():
+            print(
+                "IL training stopped before checkpointing this epoch. "
+                f"The existing latest checkpoint was not modified: {latest_checkpoint_path}."
+            )
+        else:
+            print("IL training stopped before checkpointing this epoch; no latest checkpoint exists yet.")
     except KeyboardInterrupt:
         training_interrupted = True
         print("\nCtrl+C detected. Attempting graceful shutdown...")
 
     elo_coordinator.shutdown(interrupted=training_interrupted)
+
+    if stability_guard_triggered:
+        raise ILTrainingStabilityError(stability_guard_message)
 
     # Final plot
     logger.plot()
@@ -2776,135 +2799,12 @@ def main(argv=None):
             logged_epoch_values.append(int(logged_epoch))
         except (TypeError, ValueError):
             pass
-    final_completed_epoch = max(logged_epoch_values) if logged_epoch_values else max(0, int(start_epoch or 0))
-    latest_estimated_epoch, _latest_estimated_elo = logger.get_latest_estimated_elo_with_epoch()
-    final_epoch_num = max(1, int(latest_estimated_epoch or final_completed_epoch or 1))
-    final_epoch_idx_for_swa = max(0, int(final_completed_epoch or final_epoch_num) - 1)
-
-    # Finalize SWA at training end and also on interrupt (if SWA has updates).
-    swa_elo_stop_event = threading.Event()
-    try:
-        swa_final_result = finalize_swa_model(
-            final_epoch_idx=final_epoch_idx_for_swa,
-            interrupted=training_interrupted,
-            use_swa=use_swa,
-            swa_model=swa_model,
-            use_amp=use_amp,
-            use_bfloat16=use_bfloat16,
-            train_loader=train_loader,
-            val_loader=val_loader,
-            config=config,
-            device=device,
-            best_model_path=best_model_path,
-            swa_start=swa_start,
-            history_positions=history_positions,
-            expected_input_planes=expected_input_planes,
-            model_version=model_version,
-            start_mode=start_mode,
-            best_val_loss=best_val_loss,
-            best_raw_val_loss=best_raw_val_loss_for_swa,
-            evaluate_il_fn=evaluate_il,
-            elo_config=final_elo_config_il if final_il_elo_enabled and not skip_interrupt_final_elo else None,
-            elo_stop_event=swa_elo_stop_event,
-            model_architecture=model_architecture,
-            training_batch_size=trained_batch_size,
-            swa_checkpoint_path=model_alias_file(
-                configured_best_model_path.parent / "best_model_il_swa.pt",
-                architecture_id,
-                "il_swa",
-            ),
-        )
-    except KeyboardInterrupt:
-        swa_elo_stop_event.set()
-        print("\nSecond Ctrl+C detected. Final SWA/Elo step cancelled.")
-        swa_final_result = {"finalized": False, "elo_cancelled": True}
-
-    swa_was_active = bool(use_swa and final_epoch_num >= int(swa_start))
-    if swa_was_active:
-        marker_label = "SWA final" if swa_final_result.get("finalized") else "SWA skipped"
-        logger.add_elo_epoch_marker(final_epoch_num, marker_label)
-
-    if swa_final_result.get("finalized"):
-        swa_elo = swa_final_result.get("estimated_elo")
-        swa_epoch = final_epoch_num
-
-        # Record full SWA metrics for the summary table + gold-star Elo point
-        logger.record_swa_metrics(
-            val_loss=swa_final_result.get("val_loss"),
-            val_policy_loss=swa_final_result.get("val_policy_loss"),
-            val_value_loss=swa_final_result.get("val_value_loss"),
-            top1=swa_final_result.get("val_top1"),
-            top3=swa_final_result.get("val_top3"),
-            mae=swa_final_result.get("val_mae"),
-            wdl_acc=swa_final_result.get("val_wdl_acc"),
-            wdl_ce=swa_final_result.get("val_wdl_ce"),
-            elo=swa_elo,
-            epoch=swa_epoch,
-        )
-        if swa_elo is not None:
-            logger.record_il_mode_elo(
-                swa_epoch,
-                swa_elo,
-                mode="nn",
-                simulations=0,
-                label="SWA final NN",
-                update_csv=True,
-                std_error=swa_final_result.get("estimated_elo_std_error"),
-                ci95=swa_final_result.get("estimated_elo_ci95"),
-            )
-
-        swa_note = (
-            "SWA final: "
-            f"val_loss={swa_final_result['val_loss']:.4f}, "
-            f"top1={swa_final_result['val_top1']:.2%}, "
-            f"mae={swa_final_result['val_mae']:.4f}"
-        )
-        if swa_elo is not None:
-            swa_note += f", elo={int(round(float(swa_elo)))}"
-        else:
-            swa_note += ", elo=n/a"
-        logger.append_final_note(swa_note)
-        logger.plot()
-
-        if final_il_elo_enabled and not skip_interrupt_final_elo and not swa_final_result.get("elo_cancelled"):
-            swa_model_path = Path(
-                swa_final_result.get("model_path")
-                or model_alias_file(
-                    configured_best_model_path.parent / "best_model_il_swa.pt",
-                    architecture_id,
-                    "il_swa",
-                )
-            )
-            swa_elo_model, swa_elo_label = _load_il_model_for_final_elo(
-                swa_model_path,
-                config,
-                device,
-                fallback_model=None,
-            )
-            if swa_elo_model is not None:
-                swa_mcts_result = _run_il_final_elo(
-                    model=swa_elo_model,
-                    config=config,
-                    device=device,
-                    elo_config=final_elo_config_il_mcts,
-                    logger=logger,
-                    epoch_num=int(swa_epoch),
-                    model_label=f"SWA IL: {swa_elo_label} MCTS",
-                    marker_label="SWA final MCTS",
-                    interrupted=training_interrupted,
-                    checkpoint_path=swa_model_path,
-                )
-                if swa_mcts_result.get("estimated_elo") is not None:
-                    logger.append_final_note(
-                        f"SWA final MCTS: {int(round(float(swa_mcts_result['estimated_elo'])))}"
-                    )
-                    logger.plot()
-    elif swa_was_active:
-        logger.append_final_note(f"SWA final: not saved (epoch {final_epoch_num})")
-        logger.plot()
-
+    final_completed_epoch = max(
+        1,
+        max(logged_epoch_values) if logged_epoch_values else max(0, int(start_epoch or 0)),
+    )
     final_best_elo_result = {}
-    if final_il_elo_enabled and not skip_interrupt_final_elo and not swa_final_result.get("elo_cancelled"):
+    if final_il_elo_enabled and not skip_interrupt_final_elo:
         best_elo_model, best_elo_label = _load_il_model_for_final_elo(
             best_model_path,
             config,
@@ -2913,8 +2813,26 @@ def main(argv=None):
         )
         if best_elo_model is not None:
             best_checkpoint_loaded = best_elo_label != "current model"
+            best_checkpoint_epoch = None
+            if best_checkpoint_loaded:
+                try:
+                    checkpoint_metadata = load_checkpoint_metadata(best_model_path, base_dir=base_dir)
+                    checkpoint_epoch = checkpoint_metadata.get("epoch")
+                    if checkpoint_epoch is not None:
+                        checkpoint_epoch = int(checkpoint_epoch)
+                        if checkpoint_epoch >= 0:
+                            best_checkpoint_epoch = checkpoint_epoch + 1
+                except (AttributeError, OSError, TypeError, ValueError, RuntimeError) as exc:
+                    print(f"Final IL checkpoint epoch unavailable: {exc}")
+            evaluation_epoch = (
+                best_checkpoint_epoch
+                if best_checkpoint_epoch is not None
+                else final_completed_epoch
+            )
             final_model_label = f"best IL: {best_elo_label}" if best_checkpoint_loaded else "current model"
             final_marker_label = "Best IL final Elo" if best_checkpoint_loaded else "Current IL final Elo"
+            if best_checkpoint_loaded and best_checkpoint_epoch is None:
+                final_marker_label += " (checkpoint epoch unavailable)"
             final_note_label = "Best IL final Elo" if best_checkpoint_loaded else "Current IL final Elo"
             print("\n" + "=" * 88)
             print("Final best IL strength check")
@@ -2944,7 +2862,7 @@ def main(argv=None):
                     device=device,
                     elo_config=mode_cfg,
                     logger=logger,
-                    epoch_num=final_epoch_num,
+                    epoch_num=evaluation_epoch,
                     model_label=f"{final_model_label} {mode_suffix}",
                     marker_label=mode_marker,
                     interrupted=training_interrupted,
@@ -2954,9 +2872,9 @@ def main(argv=None):
                 if final_best_elo_result.get("cancelled"):
                     break
                 if final_best_elo_result.get("estimated_elo") is not None:
-                    if mode_suffix == "Raw NN":
+                    if mode_suffix == "Raw NN" and best_checkpoint_epoch is not None:
                         logger.record_best_final_elo(
-                            final_epoch_num,
+                            best_checkpoint_epoch,
                             final_best_elo_result["estimated_elo"],
                         )
                     logger.append_final_note(
@@ -3004,8 +2922,7 @@ def main(argv=None):
     if training_interrupted:
         if (
             not skip_interrupt_final_elo
-            and not swa_final_result.get("elo_cancelled")
-            and swa_final_result.get("estimated_elo") is None
+            and final_best_elo_result.get("estimated_elo") is None
         ):
             final_elo_result = final_best_elo_result or {}
             ran_current_final_elo = False
@@ -3022,7 +2939,7 @@ def main(argv=None):
                         device=device,
                         elo_config=mode_cfg,
                         logger=logger,
-                        epoch_num=final_epoch_num,
+                        epoch_num=final_completed_epoch,
                         model_label=f"current model {mode_suffix}",
                         marker_label=f"Ctrl+C final Elo {mode_suffix}",
                         interrupted=True,
@@ -3050,6 +2967,11 @@ def main(argv=None):
     print(f"Logs: {logs_dir}")
     if debug_log_file:
         print(f"Debug log: {debug_log_file}")
+
+
+def main(argv=None):
+    with ExitStack() as runtime_context:
+        return _main_impl(argv, runtime_context)
 
 
 if __name__ == "__main__":

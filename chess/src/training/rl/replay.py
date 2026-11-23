@@ -6,7 +6,16 @@ import numpy as np
 import torch
 
 from src.mcts.policy_budget import teacher_policy_weight_from_effective_simulations
-from src.models.data.se_cnn_v9.helpers import MAX_LEGAL_MOVES
+from src.models.data.se_cnn_v9.helpers import ACTION_SIZE, MAX_LEGAL_MOVES
+from src.models.data.nested_cnn_v10.encoder import (
+    CURRENT_METADATA_START,
+    HALFMOVE_CLOCK_OFFSET,
+    MATERIAL_BALANCE_OFFSET,
+    MATERIAL_BALANCE_PLANES,
+    PLANES_PER_POSITION,
+    REPETITION_PLANE_OFFSET,
+    history_positions_from_input_planes,
+)
 from src.mcts.q_delta import (
     RELIABLE_POLICY_TARGET_GAP_MIN,
     RELIABLE_POLICY_TARGET_TOP1_MIN,
@@ -15,7 +24,7 @@ from src.mcts.q_delta import (
 
 
 _DEFAULT_MAX_POLICY_TARGETS = 256
-_REPLAY_STATE_VERSION = 3
+_REPLAY_STATE_VERSION = 4
 _UNKNOWN_SEARCH_COUNT = -1
 _MAX_SEARCH_COUNT = (1 << 31) - 1
 _COMPACT_BOARD_CODEC_V1 = "planes_history_v1"
@@ -53,6 +62,8 @@ _REPLAY_TENSOR_FIELDS = (
     "_policy_target_iterations",
     "_last_reanalysis_iterations",
     "_reanalysis_counts",
+    "_reply_action_indices",
+    "_reply_targets",
 )
 REPLAY_SOURCE_UNKNOWN = 0
 REPLAY_SOURCE_LEARNER = 1
@@ -199,6 +210,8 @@ class ReplayBuffer:
         self._policy_target_iterations = None
         self._last_reanalysis_iterations = None
         self._reanalysis_counts = None
+        self._reply_action_indices = None
+        self._reply_targets = None
         self._fens = []
         self._history_fens = []
         self._scratch = {}
@@ -245,7 +258,11 @@ class ReplayBuffer:
             if self.compact_board_codec == _COMPACT_BOARD_CODEC_V1:
                 supported = channels >= 16 and channels % 16 == 0
             elif self.compact_board_codec == _COMPACT_BOARD_CODEC_V2:
-                supported = channels >= 20 and (channels - 7) % 13 == 0
+                try:
+                    history_positions_from_input_planes(channels)
+                    supported = True
+                except ValueError:
+                    supported = False
             else:
                 supported = False
             if not supported:
@@ -307,6 +324,8 @@ class ReplayBuffer:
         self._game_ply_indices = torch.full((self.max_size,), -1, dtype=torch.int16)
         self._regret_targets = torch.full((self.max_size,), float("nan"), dtype=torch.float32)
         self._archive_ids = torch.full((self.max_size,), -1, dtype=torch.int64)
+        self._reply_action_indices = torch.full((self.max_size,), -1, dtype=torch.int16)
+        self._reply_targets = torch.full((self.max_size,), -1, dtype=torch.int16)
         self._policy_target_iterations = torch.zeros((self.max_size,), dtype=torch.int32)
         self._last_reanalysis_iterations = torch.zeros((self.max_size,), dtype=torch.int32)
         self._reanalysis_counts = torch.zeros((self.max_size,), dtype=torch.uint8)
@@ -317,10 +336,9 @@ class ReplayBuffer:
     def _copy_boards_to_storage(self, destination, source):
         """Store exact encoder planes using half the memory of FP16.
 
-        Piece/castling/en-passant planes are binary.  In every 16-plane history
-        block the remaining two planes originate from integer clocks divided by
-        50 and 100, so storing those integers in uint8 is lossless for tensors
-        produced by the project encoder.
+        Piece/castling/en-passant/attack/occupancy/checker planes are binary.
+        Repetition, halfmove clock and current material differences use exact
+        uint8 codes; the latter encode signed counts in [-16, 16] with offset 16.
         """
         if not self.compact_boards:
             destination.copy_(source.to(dtype=destination.dtype))
@@ -331,9 +349,11 @@ class ReplayBuffer:
         destination.copy_(source)
         channels = int(destination.shape[-3])
         if self.compact_board_codec == _COMPACT_BOARD_CODEC_V2:
-            history_positions = (channels - 7) // 13 - 1
+            history_positions = history_positions_from_input_planes(channels)
             for frame in range(history_positions + 1):
-                repetition_channel = frame * 13 + 12
+                repetition_channel = (
+                    frame * PLANES_PER_POSITION + REPETITION_PLANE_OFFSET
+                )
                 repetitions = source[..., repetition_channel, :, :].float()
                 valid_repetitions = (
                     (repetitions == -1.0)
@@ -355,7 +375,10 @@ class ReplayBuffer:
                     codes.to(dtype=torch.uint8)
                 )
 
-            halfmove_channel = 13 * (history_positions + 1) + 5
+            halfmove_channel = (
+                CURRENT_METADATA_START(history_positions)
+                + HALFMOVE_CLOCK_OFFSET
+            )
             halfmove = source[..., halfmove_channel, :, :].float()
             scaled_halfmove = halfmove * 150.0
             rounded_halfmove = torch.round(scaled_halfmove)
@@ -372,6 +395,29 @@ class ReplayBuffer:
                 )
             destination[..., halfmove_channel, :, :].copy_(
                 rounded_halfmove.clamp_(0.0, 150.0).to(dtype=torch.uint8)
+            )
+            current_start = history_positions * PLANES_PER_POSITION
+            material_start = current_start + MATERIAL_BALANCE_OFFSET
+            material_end = material_start + MATERIAL_BALANCE_PLANES
+            scaled_material = source[..., material_start:material_end, :, :].float() * 16.0
+            rounded_material = torch.round(scaled_material)
+            material_constant = (
+                scaled_material - scaled_material[..., :1, :1]
+            ).abs() <= 0.05
+            valid_material = (
+                torch.isfinite(scaled_material)
+                & (scaled_material >= -16.0)
+                & (scaled_material <= 16.0)
+                & ((scaled_material - rounded_material).abs() <= 0.05)
+                & material_constant
+            )
+            if not bool(valid_material.all().item()):
+                raise ValueError(
+                    "Compact planes_history_v2 replay requires constant material "
+                    "difference planes containing signed integer counts normalized by 16."
+                )
+            destination[..., material_start:material_end, :, :].copy_(
+                (rounded_material + 16.0).to(dtype=torch.uint8)
             )
             return
 
@@ -399,12 +445,27 @@ class ReplayBuffer:
             return
         channels = int(destination.shape[-3])
         if self.compact_board_codec == _COMPACT_BOARD_CODEC_V2:
-            history_positions = (channels - 7) // 13 - 1
+            history_positions = history_positions_from_input_planes(channels)
             for frame in range(history_positions + 1):
-                repetition_channel = frame * 13 + 12
+                repetition_channel = (
+                    frame * PLANES_PER_POSITION + REPETITION_PLANE_OFFSET
+                )
                 destination[..., repetition_channel, :, :].mul_(0.5).sub_(1.0)
-            halfmove_channel = 13 * (history_positions + 1) + 5
+            halfmove_channel = (
+                CURRENT_METADATA_START(history_positions)
+                + HALFMOVE_CLOCK_OFFSET
+            )
             destination[..., halfmove_channel, :, :].div_(150.0)
+            current_start = history_positions * PLANES_PER_POSITION
+            material_start = current_start + MATERIAL_BALANCE_OFFSET
+            material_end = material_start + MATERIAL_BALANCE_PLANES
+            material_codes = destination[..., material_start:material_end, :, :]
+            if bool((material_codes > 32).any().item()):
+                raise ValueError(
+                    "Compact planes_history_v2 replay contains an invalid "
+                    "material-difference code."
+                )
+            material_codes.sub_(16.0).div_(16.0)
             return
         for offset in range(0, channels, 16):
             destination[..., offset + 14, :, :].div_(50.0)
@@ -454,10 +515,10 @@ class ReplayBuffer:
         if not isinstance(state, dict):
             raise TypeError("Replay checkpoint state must be a mapping.")
         version = int(state.get("format_version", 0) or 0)
-        if version not in (1, 2, _REPLAY_STATE_VERSION):
+        if version not in (1, 2, 3, _REPLAY_STATE_VERSION):
             raise ValueError(
                 f"Unsupported replay checkpoint version {version}; "
-                f"expected 1, 2, or {_REPLAY_STATE_VERSION}."
+                f"expected 1, 2, 3, or {_REPLAY_STATE_VERSION}."
             )
 
         storage = state.get("storage")
@@ -468,6 +529,20 @@ class ReplayBuffer:
         size = max(0, min(int(state.get("size", 0) or 0), stored_max_size))
         if size > 0 and not torch.is_tensor(boards):
             raise ValueError("Non-empty replay checkpoint is missing board storage.")
+        compact_board_codec = str(
+            state.get("compact_board_codec", self.compact_board_codec)
+            or _COMPACT_BOARD_CODEC_V1
+        )
+        if compact_board_codec == _COMPACT_BOARD_CODEC_V2 and torch.is_tensor(boards):
+            try:
+                history_positions_from_input_planes(int(boards.shape[-3]))
+            except (IndexError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Replay checkpoint uses the previous planes_history_v2 input "
+                    "layout (including the old 128-plane H8 profile). Current v10 "
+                    "requires 32 current planes plus 13 planes per history position; "
+                    "start a fresh v10 replay buffer."
+                ) from exc
 
         if torch.is_tensor(boards):
             if boards.ndim < 2 or int(boards.shape[0]) != stored_max_size:
@@ -484,8 +559,16 @@ class ReplayBuffer:
                 "_search_simulations_fresh",
                 "_search_visits_inherited_credit",
             }
+            reply_fields = {"_reply_action_indices", "_reply_targets"}
             for field in _REPLAY_TENSOR_FIELDS:
                 tensor = storage.get(field)
+                if version < _REPLAY_STATE_VERSION and field in reply_fields and not torch.is_tensor(tensor):
+                    setattr(
+                        self,
+                        field,
+                        torch.full((stored_max_size,), -1, dtype=torch.int16),
+                    )
+                    continue
                 if version < _REPLAY_STATE_VERSION and field in provenance_fields and not torch.is_tensor(tensor):
                     setattr(
                         self,
@@ -525,10 +608,7 @@ class ReplayBuffer:
         )
         self.use_fp16 = bool(state.get("use_fp16", self.use_fp16))
         self.compact_boards = bool(state.get("compact_boards", self.compact_boards))
-        self.compact_board_codec = str(
-            state.get("compact_board_codec", self.compact_board_codec)
-            or _COMPACT_BOARD_CODEC_V1
-        )
+        self.compact_board_codec = compact_board_codec
         self.size = size
         self.position = int(state.get("position", 0) or 0) % self.max_size
         self.current_iteration = max(0, int(state.get("current_iteration", 0) or 0))
@@ -619,6 +699,10 @@ class ReplayBuffer:
             "search_visits_inherited_credit": torch.full(
                 (batch_size,), _UNKNOWN_SEARCH_COUNT, dtype=torch.int32
             ),
+            "reply_action_indices": torch.full(
+                (batch_size,), -1, dtype=torch.int16
+            ),
+            "reply_targets": torch.full((batch_size,), -1, dtype=torch.int16),
             "arange": torch.arange(max_len, dtype=torch.int16),
             "legal_arange": torch.arange(max_legal_len, dtype=torch.int16),
         }
@@ -653,6 +737,8 @@ class ReplayBuffer:
         search_simulations_effective = _search_count_or_unknown(position[25]) if len(position) > 25 else _UNKNOWN_SEARCH_COUNT
         search_simulations_fresh = _search_count_or_unknown(position[26]) if len(position) > 26 else _UNKNOWN_SEARCH_COUNT
         search_visits_inherited_credit = _search_count_or_unknown(position[27]) if len(position) > 27 else _UNKNOWN_SEARCH_COUNT
+        reply_action_index = int(position[28]) if len(position) > 28 and position[28] is not None else -1
+        reply_target = int(position[29]) if len(position) > 29 and position[29] is not None else -1
         if self.use_fp16:
             board = board.half().contiguous()
             policy_values = policy_values.half().contiguous()
@@ -676,6 +762,7 @@ class ReplayBuffer:
             regret_target, archive_id,
             search_budget_assigned, search_simulations_effective,
             search_simulations_fresh, search_visits_inherited_credit,
+            reply_action_index, reply_target,
         )
 
     def _store_at_slot(self, slot, position):
@@ -708,6 +795,8 @@ class ReplayBuffer:
             search_simulations_effective,
             search_simulations_fresh,
             search_visits_inherited_credit,
+            reply_action_index,
+            reply_target,
         ) = self._normalize_position(position)
 
         count = int(policy_indices.numel())
@@ -754,6 +843,8 @@ class ReplayBuffer:
         self._search_simulations_effective[slot] = int(search_simulations_effective)
         self._search_simulations_fresh[slot] = int(search_simulations_fresh)
         self._search_visits_inherited_credit[slot] = int(search_visits_inherited_credit)
+        self._reply_action_indices[slot] = int(reply_action_index)
+        self._reply_targets[slot] = int(reply_target)
         self._policy_target_iterations[slot] = int(self.current_iteration)
         self._last_reanalysis_iterations[slot] = 0
         self._reanalysis_counts[slot] = 0
@@ -787,6 +878,8 @@ class ReplayBuffer:
         search_simulations_effective = scratch["search_simulations_effective"]
         search_simulations_fresh = scratch["search_simulations_fresh"]
         search_visits_inherited_credit = scratch["search_visits_inherited_credit"]
+        reply_action_indices = scratch["reply_action_indices"]
+        reply_targets = scratch["reply_targets"]
         self._decode_boards_from_storage(boards, self._boards, indices=idx)
 
         def gather_into(destination, source):
@@ -810,6 +903,8 @@ class ReplayBuffer:
         gather_into(search_simulations_effective, self._search_simulations_effective)
         gather_into(search_simulations_fresh, self._search_simulations_fresh)
         gather_into(search_visits_inherited_credit, self._search_visits_inherited_credit)
+        gather_into(reply_action_indices, self._reply_action_indices)
+        gather_into(reply_targets, self._reply_targets)
 
         if max_len <= 0:
             policy_indices = scratch["policy_indices"][:, :0]
@@ -828,6 +923,7 @@ class ReplayBuffer:
                 orig_q_targets, policy_kld_targets, search_visits,
                 search_budget_assigned, search_simulations_effective,
                 search_simulations_fresh, search_visits_inherited_credit,
+                reply_action_indices, reply_targets,
             )
 
         policy_indices = scratch["policy_indices"]
@@ -850,6 +946,7 @@ class ReplayBuffer:
             policy_kld_targets, search_visits, search_budget_assigned,
             search_simulations_effective, search_simulations_fresh,
             search_visits_inherited_credit,
+            reply_action_indices, reply_targets,
         )
 
     def add(self, position):
@@ -893,6 +990,8 @@ class ReplayBuffer:
         search_simulations_effective=None,
         search_simulations_fresh=None,
         search_visits_inherited_credit=None,
+        reply_action_indices=None,
+        reply_targets=None,
     ):
         if boards is None or int(boards.shape[0]) <= 0:
             return
@@ -993,6 +1092,10 @@ class ReplayBuffer:
         search_visits_inherited_credit = self._normalize_search_count_batch(
             search_visits_inherited_credit, batch_size
         )
+        reply_action_indices = self._normalize_action_index_batch(
+            reply_action_indices, batch_size
+        )
+        reply_targets = self._normalize_action_index_batch(reply_targets, batch_size)
         fens = list(fens or [None] * batch_size)
         history_fens = list(history_fens or [()] * batch_size)
         max_len = int(policy_indices.shape[1]) if policy_indices.dim() == 2 else 0
@@ -1057,6 +1160,8 @@ class ReplayBuffer:
             self._search_simulations_effective[dst_slice].copy_(search_simulations_effective[src_slice])
             self._search_simulations_fresh[dst_slice].copy_(search_simulations_fresh[src_slice])
             self._search_visits_inherited_credit[dst_slice].copy_(search_visits_inherited_credit[src_slice])
+            self._reply_action_indices[dst_slice].copy_(reply_action_indices[src_slice])
+            self._reply_targets[dst_slice].copy_(reply_targets[src_slice])
             self._policy_target_iterations[dst_slice].fill_(int(self.current_iteration))
             self._last_reanalysis_iterations[dst_slice].zero_()
             self._reanalysis_counts[dst_slice].zero_()
@@ -1096,6 +1201,16 @@ class ReplayBuffer:
         return torch.where(
             valid, tensor, torch.full_like(tensor, _UNKNOWN_SEARCH_COUNT)
         ).to(dtype=torch.int32)
+
+    @staticmethod
+    def _normalize_action_index_batch(values, batch_size):
+        if values is None:
+            return torch.full((int(batch_size),), -1, dtype=torch.int16)
+        tensor = torch.as_tensor(values, device="cpu").reshape(-1).to(dtype=torch.int64)
+        if int(tensor.numel()) != int(batch_size):
+            raise ValueError("Reply action batch length does not match replay rows.")
+        valid = (tensor >= 0) & (tensor < int(ACTION_SIZE))
+        return torch.where(valid, tensor, torch.full_like(tensor, -1)).to(dtype=torch.int16)
 
     def _sample_indices_uniform(self, batch_size):
         return np.random.choice(self.size, batch_size, replace=False)
@@ -1362,6 +1477,8 @@ class ReplayBuffer:
                 search_simulations_effective=self._search_simulations_effective[idx],
                 search_simulations_fresh=self._search_simulations_fresh[idx],
                 search_visits_inherited_credit=self._search_visits_inherited_credit[idx],
+                reply_action_indices=self._reply_action_indices[idx],
+                reply_targets=self._reply_targets[idx],
             )
             copied += int(idx.numel())
         return copied
@@ -1492,7 +1609,7 @@ class ReplayBuffer:
                 and self._boards is not None
             ):
                 channels = int(self._boards.shape[-3])
-                history_positions = (channels - 7) // 13 - 1
+                history_positions = history_positions_from_input_planes(channels)
                 history_count = min(
                     history_positions,
                     len(item["history_fens"]),
@@ -1500,7 +1617,9 @@ class ReplayBuffer:
                 first_frame = history_positions - history_count
 
                 def repetition_count_for_frame(frame):
-                    channel = frame * 13 + 12
+                    channel = (
+                        frame * PLANES_PER_POSITION + REPETITION_PLANE_OFFSET
+                    )
                     value = self._boards[int(idx), channel, 0, 0]
                     if self.compact_boards:
                         code = int(value.item())
@@ -1960,6 +2079,8 @@ class ReplayBuffer:
         old_policy_target_iterations = self._policy_target_iterations
         old_last_reanalysis_iterations = self._last_reanalysis_iterations
         old_reanalysis_counts = self._reanalysis_counts
+        old_reply_action_indices = self._reply_action_indices
+        old_reply_targets = self._reply_targets
         old_fens = self._fens
         old_history_fens = self._history_fens
 
@@ -2019,6 +2140,8 @@ class ReplayBuffer:
         self._policy_target_iterations = torch.zeros((self.max_size,), dtype=torch.int32)
         self._last_reanalysis_iterations = torch.zeros((self.max_size,), dtype=torch.int32)
         self._reanalysis_counts = torch.zeros((self.max_size,), dtype=torch.uint8)
+        self._reply_action_indices = torch.full((self.max_size,), -1, dtype=torch.int16)
+        self._reply_targets = torch.full((self.max_size,), -1, dtype=torch.int16)
         self._fens = [None] * self.max_size if self.store_hard_positions else []
         self._history_fens = [None] * self.max_size if self.store_hard_positions else []
 
@@ -2068,6 +2191,8 @@ class ReplayBuffer:
             gather_into(self._policy_target_iterations, old_policy_target_iterations)
             gather_into(self._last_reanalysis_iterations, old_last_reanalysis_iterations)
             gather_into(self._reanalysis_counts, old_reanalysis_counts)
+            gather_into(self._reply_action_indices, old_reply_action_indices)
+            gather_into(self._reply_targets, old_reply_targets)
             if self.store_hard_positions:
                 for dst_idx, src_idx in enumerate(keep_indices):
                     self._fens[dst_idx] = old_fens[int(src_idx)]

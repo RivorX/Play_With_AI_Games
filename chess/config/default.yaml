@@ -17,8 +17,12 @@ imitation_learning:
   # Core training
   epochs: 50
   batch_size: 8192              # fallback; auto-tune may override
+  # IL data workers are separate from RL's shared hardware worker setting.
+  dataloader_num_workers: 2
   learning_rate: 0.001          # fallback/base LR
   weight_decay: 0.002
+  # v10 whole-block DropPath maximum; its per-block schedule starts at zero.
+  drop_path_rate: 0.05
 
   # LR schedule
   min_lr_ratio: 0.005
@@ -29,6 +33,8 @@ imitation_learning:
   value_loss_weight: 1.0
   value_scalar_aux_loss_weight: 0.20
   moves_left_loss_weight: 0.05
+  # Train a one-ply responder-policy auxiliary head at a conservative weight.
+  reply_head_loss_weight: 0.1
   wdl_label_smoothing: 0.01
 
   # Horizontal file symmetry without rebuilding data. Positions whose visible
@@ -39,16 +45,15 @@ imitation_learning:
 
   # Checkpoint selection
   early_stop_monitor: value_aware # total | value_aware
-  max_patience: 5
+  max_patience: 8
   min_delta: 0.0015
-
-  # SWA
-  use_swa: true
 
 # ------------------------------------------------------------------------------
 # REINFORCEMENT LEARNING (RL)
 # ------------------------------------------------------------------------------
 reinforcement_learning:
+  # v10 whole-block DropPath maximum; its per-block schedule starts at zero.
+  drop_path_rate: 0.02
   # Main run size.
   run:
     version: "rl83"
@@ -103,6 +108,9 @@ reinforcement_learning:
     # lowering supervised loss but raw NN fell back to 50%, so three is the
     # measured quality/overfit boundary rather than simply using the maximum.
     train_epochs_per_iteration: 3
+    # Auxiliary one-ply responder-policy objective; it is skipped when no
+    # adjacent reply target is available in replay.
+    reply_head_loss_weight: 0.1
     # Optional BN-only regularization: use running stats without freezing affine
     # parameters; dropout and other train-mode behavior remain enabled.
     freeze_batchnorm_stats: false
@@ -235,6 +243,9 @@ hardware:
 central_inference:
   max_batch_size: 384            # Production 192-sim throughput optimum.
   flush_ms: 0.5                  # Coalesce concurrent MCTS requests.
+  # Optional one-example eager forward during model loading. It adds startup
+  # time but primes kernels before the first request; it does not capture graphs.
+  eager_warmup_on_load: false
   # Batch sizes vary; autotuning adds multi-second latency on each new shape.
   # Set true explicitly to trade first-use latency for tuned steady-state speed.
   cudnn_benchmark: false
@@ -266,3 +277,7 @@ play:
 # ------------------------------------------------------------------------------
 debug:
   enabled: false
+  il:
+    # Adds a retained task-wise autograd probe to the first IL batch and auto-tune.
+    # Enable only when inspecting policy/value gradient balance; it adds extra work.
+    task_gradient_probe: false

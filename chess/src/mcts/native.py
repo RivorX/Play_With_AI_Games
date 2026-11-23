@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 from filelock import FileLock
 
-_API_VERSION = 17
+_API_VERSION = 25
 _INSTANCE = None
 _INSTANCE_LOCK = threading.Lock()
 
@@ -151,6 +151,75 @@ class NativeMCTSKernels:
         lib.mcts_encode_board_planes_f32.restype = ctypes.c_int32
         lib.mcts_encode_board_planes_f16.argtypes = board_plane_args
         lib.mcts_encode_board_planes_f16.restype = ctypes.c_int32
+        history_pair_args = [ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p]
+        lib.mcts_v10_history_pair_f32.argtypes = history_pair_args
+        lib.mcts_v10_history_pair_f32.restype = ctypes.c_int32
+        lib.mcts_v10_history_pair_f16.argtypes = history_pair_args
+        lib.mcts_v10_history_pair_f16.restype = ctypes.c_int32
+        history_frame_args = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_history_frame_f32.argtypes = history_frame_args
+        lib.mcts_v10_history_frame_f32.restype = ctypes.c_int32
+        lib.mcts_v10_history_frame_f16.argtypes = history_frame_args
+        lib.mcts_v10_history_frame_f16.restype = ctypes.c_int32
+        compact_frame_args = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        for suffix in ("f32", "f16"):
+            for frame_kind in ("history", "current"):
+                function = getattr(
+                    lib, f"mcts_v10_compact_{frame_kind}_frame_{suffix}"
+                )
+                function.argtypes = compact_frame_args
+                function.restype = ctypes.c_int32
+        compact_stack_args = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_compact_stack_f32.argtypes = compact_stack_args
+        lib.mcts_v10_compact_stack_f32.restype = ctypes.c_int32
+        lib.mcts_v10_compact_stack_f16.argtypes = compact_stack_args
+        lib.mcts_v10_compact_stack_f16.restype = ctypes.c_int32
+        current_frame_args = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_current_frame_f32.argtypes = current_frame_args
+        lib.mcts_v10_current_frame_f32.restype = ctypes.c_int32
+        lib.mcts_v10_current_frame_f16.argtypes = current_frame_args
+        lib.mcts_v10_current_frame_f16.restype = ctypes.c_int32
+        current_pair_args = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_current_frame_pair_f32.argtypes = current_pair_args
+        lib.mcts_v10_current_frame_pair_f32.restype = ctypes.c_int32
+        lib.mcts_v10_current_frame_pair_f16.argtypes = current_pair_args
+        lib.mcts_v10_current_frame_pair_f16.restype = ctypes.c_int32
         lib.mcts_encode_move_hashes.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -370,6 +439,303 @@ class NativeMCTSKernels:
         )
         if status != 0:
             raise RuntimeError(f"mcts_encode_board_planes failed with status {status}")
+
+    def write_v10_history_pair_planes(
+        self,
+        piece_bitboards: np.ndarray,
+        repetition_value: float,
+        out: np.ndarray,
+    ) -> None:
+        """Write both 13-plane history POVs from canonical white piece masks.
+
+        Output shape is ``(2, 13, 8, 8)`` in white then black POV order. The
+        first twelve planes contain P/N/B/R/Q/K pieces; plane 12 is the shared
+        known-count value or -1 unknown sentinel. No current-only metadata or
+        attack planes are produced.
+        """
+        if (
+            not isinstance(piece_bitboards, np.ndarray)
+            or piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (12,)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be contiguous uint64 with shape (12,)")
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != (2, 13, 8, 8)
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError("out must be a writable C-contiguous array with shape (2, 13, 8, 8)")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_history_pair_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_history_pair_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        status = function(
+            _pointer(piece_bitboards),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_history_pair failed with status {status}")
+
+    def write_v10_history_frame_planes(
+        self,
+        piece_bitboards: np.ndarray,
+        black_pov: bool,
+        repetition_value: float,
+        out: np.ndarray,
+    ) -> None:
+        """Write a single 13-plane history frame through the native kernel."""
+        if (
+            not isinstance(piece_bitboards, np.ndarray)
+            or piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (12,)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be contiguous uint64 with shape (12,)")
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != (13, 8, 8)
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError("out must be a writable C-contiguous array with shape (13, 8, 8)")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_history_frame_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_history_frame_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        status = function(
+            _pointer(piece_bitboards),
+            int(bool(black_pov)),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_history_frame failed with status {status}")
+
+    def write_v10_compact_frame(
+        self,
+        compact_board,
+        black_pov: bool,
+        repetition_value: float,
+        out: np.ndarray,
+        *,
+        history: bool,
+    ) -> None:
+        """Encode a v10 frame directly from the dataset's packed board bytes."""
+        try:
+            compact = np.frombuffer(compact_board, dtype=np.uint8)
+        except (TypeError, ValueError) as exc:
+            raise TypeError("compact_board must expose a contiguous byte buffer") from exc
+        if compact.shape != (38,):
+            raise ValueError("compact_board must contain exactly 38 bytes")
+        expected_shape = (13, 8, 8) if history else (32, 8, 8)
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != expected_shape
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError(
+                f"out must be a writable C-contiguous array with shape {expected_shape}"
+            )
+        if out.dtype == np.float16:
+            suffix = "f16"
+        elif out.dtype == np.float32:
+            suffix = "f32"
+        else:
+            raise ValueError("out must use float16 or float32")
+        frame_kind = "history" if history else "current"
+        function = getattr(
+            self._library,
+            f"mcts_v10_compact_{frame_kind}_frame_{suffix}",
+        )
+        status = function(
+            _pointer(compact),
+            int(bool(black_pov)),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise ValueError(
+                f"native compact v10 {frame_kind} frame rejected the packed board "
+                f"(status {status})"
+            )
+
+    def write_v10_compact_stack(
+        self,
+        records: np.ndarray,
+        current_index: int,
+        record_stride: int,
+        history_count: int,
+        history_capacity: int,
+        black_pov: bool,
+        repetitions: np.ndarray | None,
+        out: np.ndarray,
+    ) -> None:
+        """Encode compact history rows and the current row into one v10 stack."""
+        if (
+            not isinstance(records, np.ndarray)
+            or records.dtype != np.uint8
+            or records.ndim != 1
+            or not records.flags.c_contiguous
+            or not records.flags.aligned
+        ):
+            raise ValueError("records must be a contiguous uint8 view of packed rows")
+        if record_stride < 52 or records.size % int(record_stride):
+            raise ValueError("records length must be divisible by a valid record_stride")
+        history_count = int(history_count)
+        history_capacity = int(history_capacity)
+        if history_count < 0 or history_capacity < history_count:
+            raise ValueError("history_count must be between zero and history_capacity")
+        if repetitions is not None and (
+            not isinstance(repetitions, np.ndarray)
+            or repetitions.dtype != np.uint8
+            or repetitions.ndim != 1
+            or not repetitions.flags.c_contiguous
+            or not repetitions.flags.aligned
+        ):
+            raise ValueError("repetitions must be a contiguous uint8 view or None")
+        expected_shape = (13 * history_capacity + 32, 8, 8)
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != expected_shape
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError(f"out must be a writable contiguous array shaped {expected_shape}")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_compact_stack_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_compact_stack_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        rep_ptr = _pointer(repetitions) if repetitions is not None else ctypes.c_void_p()
+        rep_count = repetitions.size if repetitions is not None else 0
+        status = function(
+            _pointer(records),
+            records.size // int(record_stride),
+            int(record_stride),
+            int(current_index),
+            history_count,
+            history_capacity,
+            int(bool(black_pov)),
+            rep_ptr,
+            rep_count,
+            _pointer(out),
+        )
+        if status != 0:
+            raise ValueError(f"native compact v10 stack encoder failed with status {status}")
+
+    def write_v10_current_frame_planes(
+        self,
+        piece_bitboards: np.ndarray,
+        black_to_move: bool,
+        castling_flags: int,
+        en_passant_square: int,
+        halfmove_clock: int,
+        repetition_value: float,
+        out: np.ndarray,
+    ) -> None:
+        """Write current piece and derived feature planes for one POV.
+
+        The canonical input is white-first P/N/B/R/Q/K bitboards. The native
+        kernel writes pieces 0:12, attacks 20:24, own/opponent occupancy 24:26,
+        opponent checker sources 26, signed material deltas 27:32, and all
+        board metadata/repetition planes from scalar arguments.
+        """
+        if (
+            not isinstance(piece_bitboards, np.ndarray)
+            or piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (12,)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be contiguous uint64 with shape (12,)")
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != (32, 8, 8)
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError("out must be a writable C-contiguous array with shape (32, 8, 8)")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_current_frame_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_current_frame_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        status = function(
+            _pointer(piece_bitboards),
+            int(bool(black_to_move)),
+            int(castling_flags),
+            int(en_passant_square),
+            int(halfmove_clock),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_current_frame failed with status {status}")
+
+    def write_v10_current_frame_pair_planes(
+        self,
+        piece_bitboards: np.ndarray,
+        castling_flags: int,
+        en_passant_square: int,
+        halfmove_clock: int,
+        repetition_value: float,
+        out: np.ndarray,
+    ) -> None:
+        """Write both current frames from canonical white-first piece masks.
+
+        Output shape is ``(2, 32, 8, 8)`` in white then black POV order. The
+        native kernel computes each king's checker sources independently.
+        Repetition and metadata planes 12:20 are filled from the scalars.
+        """
+        if (
+            not isinstance(piece_bitboards, np.ndarray)
+            or piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (12,)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be contiguous uint64 with shape (12,)")
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != (2, 32, 8, 8)
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError("out must be a writable C-contiguous array with shape (2, 32, 8, 8)")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_current_frame_pair_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_current_frame_pair_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        status = function(
+            _pointer(piece_bitboards),
+            int(castling_flags),
+            int(en_passant_square),
+            int(halfmove_clock),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_current_frame_pair failed with status {status}")
 
     def encode_move_hashes(
         self,

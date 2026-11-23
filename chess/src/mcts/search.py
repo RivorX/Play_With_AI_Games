@@ -1875,6 +1875,11 @@ def _maybe_compile_selfplay_model(
             pass
 
     def _compile_and_warmup(target_model):
+        prepare_compiled_inference = getattr(
+            target_model, "prepare_for_compiled_inference", None
+        )
+        if callable(prepare_compiled_inference):
+            prepare_compiled_inference()
         compiled_model = torch.compile(
             target_model,
             mode="reduce-overhead",
@@ -2819,6 +2824,8 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
     search_simulations_effective = np.full((batch_size,), -1, dtype=np.int32)
     search_simulations_fresh = np.full((batch_size,), -1, dtype=np.int32)
     search_visits_inherited_credit = np.full((batch_size,), -1, dtype=np.int32)
+    reply_action_indices = np.full((batch_size,), -1, dtype=np.int16)
+    reply_targets = np.full((batch_size,), -1, dtype=np.int16)
     fens = []
     history_fens = []
 
@@ -2884,6 +2891,10 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
             search_simulations_fresh[row_idx] = _optional_int32_search_count(pos[26])
         if len(pos) > 27:
             search_visits_inherited_credit[row_idx] = _optional_int32_search_count(pos[27])
+        if len(pos) > 28 and pos[28] is not None:
+            reply_action_indices[row_idx] = int(pos[28])
+        if len(pos) > 29 and pos[29] is not None:
+            reply_targets[row_idx] = int(pos[29])
         if count <= 0:
             continue
         policy_indices[row_idx, :count] = _tensor_to_numpy(
@@ -2929,6 +2940,8 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
         'search_simulations_effective': torch.from_numpy(search_simulations_effective),
         'search_simulations_fresh': torch.from_numpy(search_simulations_fresh),
         'search_visits_inherited_credit': torch.from_numpy(search_visits_inherited_credit),
+        'reply_action_indices': torch.from_numpy(reply_action_indices),
+        'reply_targets': torch.from_numpy(reply_targets),
         'num_positions': batch_size,
     }
 
@@ -3098,7 +3111,7 @@ class MultiGameBatchMCTS:
             or model_cfg.get('policy_codec_id', 'lc0_1858_v1')
         )
         self.input_encoder = get_input_encoder(self.input_encoder_id)
-        # V10 always has a path-sensitive 13/20-plane layout. Whether the
+        # V10 always has a path-sensitive history layout. Whether the
         # repetition plane itself was supervised is a separate checkpoint
         # contract: legacy V10 checkpoints were trained with it unknown (-1),
         # even though MCTS still knows exact repetition counts for draw rules.
@@ -3339,8 +3352,9 @@ class MultiGameBatchMCTS:
             self._empty_history_tensor = _EMPTY_HISTORY_TENSOR.astype(
                 self.history_storage_dtype, copy=False
             )
-        # Keep the legacy attribute as the temporal frame width; v10 has 13
-        # planes per historical frame and a separate 20-plane current state.
+        # Keep the legacy attribute as the temporal frame width; v10 history
+        # frames have the encoder's per-position width, with a separate
+        # current-state width that may include current-only feature planes.
         self._board_planes = self._history_frame_planes
         self._history_planes = int(self.history_positions) * self._history_frame_planes
         self._input_planes = int(self.input_encoder.input_planes(self.history_positions))
@@ -3783,6 +3797,20 @@ class MultiGameBatchMCTS:
         detected by tensor versions; call this after writes such as
         ``parameter.data.copy_(...)`` that bypass those counters.
         """
+        model_owner = self.model
+        visited_models = set()
+        while model_owner is not None and id(model_owner) not in visited_models:
+            visited_models.add(id(model_owner))
+            invalidate_reparameterization = getattr(
+                model_owner, "invalidate_reparameterization_cache", None
+            )
+            if callable(invalidate_reparameterization):
+                invalidate_reparameterization()
+                break
+            nested_model = getattr(model_owner, "_orig_mod", None)
+            if nested_model is None:
+                nested_model = getattr(model_owner, "module", None)
+            model_owner = nested_model
         self._search_context_invalidation_epoch = int(
             getattr(self, '_search_context_invalidation_epoch', 0)
         ) + 1
@@ -4025,7 +4053,7 @@ class MultiGameBatchMCTS:
                 self.repetition_plane_mode,
                 repetition_count,
             )
-            white_tensor, black_tensor = self.input_encoder.encode_pair(
+            white_tensor, black_tensor = self.input_encoder.encode_history_pair(
                 board,
                 dtype=storage_dtype,
                 repetition_count=repetition_count,
@@ -4174,11 +4202,11 @@ class MultiGameBatchMCTS:
         # history and side to move. Only build the grouping table when there
         # are at least two rows per game in the batch; sparse batches otherwise
         # spend more on grouping than they save. Fill one complete prefix per
-        # parent/game/POV, then copy it into siblings. Exact repetition
-        # encoders remain per-path and bypass this cache.
+        # parent/game/POV, then copy it into siblings. Shared sibling prefixes
+        # have identical board and repetition values even when repetition is
+        # path-dependent; counts are recomputed on the representative path.
         if (
             _allow_prefix_reuse
-            and not self._encode_exact_repetition
             and len(nodes) >= 2 * len(board_histories)
             and len(nodes) >= 2 * len(set(game_indices))
         ):
@@ -4390,7 +4418,7 @@ class MultiGameBatchMCTS:
                 self.history_positions - len(frames)
             ) + frames
             return np.concatenate(
-                frames + [current_tensor[:13], current_tensor[13:20]],
+                frames + [current_tensor],
                 axis=0,
             )
 
@@ -4404,12 +4432,16 @@ class MultiGameBatchMCTS:
     ):
         if self._is_encoded_history_entry(entry):
             if any(
-                tensor.shape != (self._current_planes, 8, 8)
+                tensor.shape not in {
+                    (self._history_frame_planes, 8, 8),
+                    (self._current_planes, 8, 8),
+                }
                 for tensor in entry
             ):
                 raise ValueError(
                     "Cached self-play history tensor does not match the active "
-                    f"encoder {self.input_encoder_id!r} ({self._current_planes} planes)"
+                    f"encoder {self.input_encoder_id!r} (history/current planes "
+                    f"{self._history_frame_planes}/{self._current_planes})"
                 )
             tensor = entry[1] if use_black_pov else entry[0]
             return self._history_frame_for_model(tensor)
@@ -4423,6 +4455,13 @@ class MultiGameBatchMCTS:
             return self._history_frame_for_model(tensor)
 
         if isinstance(entry, chess.Board):
+            if self._path_dependent_repetition:
+                encoded = self._history_tensor_pair_for_board(
+                    entry,
+                    repetition_count=repetition_count,
+                )
+                tensor = encoded[1] if use_black_pov else encoded[0]
+                return self._history_frame_for_model(tensor)
             tensor = self._board_to_tensor_profiled(
                 entry,
                 flip_perspective=use_black_pov,
@@ -4635,6 +4674,54 @@ class MultiGameBatchMCTS:
             node._legal_indices = encoded[begin:end]
             result[row_idx] = node._legal_indices
         return result
+
+    def encode_move_index(self, move, board, *, root=None):
+        """Encode one self-play action without bypassing the v10 native codec.
+
+        V10's local search already has canonical policy indices from the C++
+        batch encoder. Reuse those at a searched root; for an opening-prefix
+        or other rootless move, send the single move through the same required
+        native codec. Legacy encoders retain their established helper path.
+        """
+        if self.input_encoder_id != "planes_history_v2":
+            return int(move_to_index(move, board))
+
+        if root is not None:
+            legal_moves = root.get_legal_moves()
+            legal_indices = self._encode_legal_indices_native(
+                [root],
+                [legal_moves],
+            )[0]
+            try:
+                move_offset = legal_moves.index(move)
+            except ValueError as exc:
+                raise ValueError(
+                    "Selected v10 self-play action is absent from the cached legal moves"
+                ) from exc
+            return int(legal_indices[move_offset])
+
+        temporary_node = MCTSNode(board, copy_board=False)
+        temporary_moves = (move,)
+        return int(
+            self._encode_legal_indices_native(
+                [temporary_node],
+                [temporary_moves],
+            )[0][0]
+        )
+
+    def encode_legal_move_indices(self, board, legal_moves):
+        """Encode a rootless v10 legal list with the required native codec."""
+        if self.input_encoder_id != "planes_history_v2":
+            raise RuntimeError(
+                "encode_legal_move_indices is reserved for the native v10 codec"
+            )
+        temporary_node = MCTSNode(board, copy_board=False)
+        temporary_moves = tuple(legal_moves)
+        temporary_node._legal_moves = temporary_moves
+        return self._encode_legal_indices_native(
+            [temporary_node],
+            [temporary_moves],
+        )[0]
 
     def _get_legal_index_scratch(self, batch_size, max_legal_count, dtype=np.int64):
         dtype = np.dtype(dtype)
