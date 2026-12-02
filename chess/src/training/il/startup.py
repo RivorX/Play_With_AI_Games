@@ -9,6 +9,39 @@ from src.models.catalog import (
     print_model_table,
     sort_entries_by_folder_and_elo,
 )
+from src.training.optimizers import (
+    normalize_normuon_axis,
+    normalize_optimizer_name,
+    validate_optimizer_checkpoint,
+)
+from src.training.il.scheduler import (
+    normalize_il_scheduler_name,
+    restore_legacy_wsd_plateau_reference,
+)
+
+
+def resolve_il_normuon_axis(config, optimizer_name=None):
+    """Resolve IL's NorMuon axis while ignoring it for other optimizers."""
+    il_cfg = config.get("imitation_learning", {}) or {}
+    policy = normalize_optimizer_name(
+        optimizer_name if optimizer_name is not None else il_cfg.get("optimizer", "adamw")
+    )
+    if policy != "normuon":
+        return normalize_normuon_axis()
+    return normalize_normuon_axis(il_cfg.get("normuon_axis", "row"))
+
+
+def _validate_normuon_axis_resume(saved_policy, saved_axis, active_axis):
+    if normalize_optimizer_name(saved_policy) != "normuon":
+        return
+    saved_axis = normalize_normuon_axis(saved_axis)
+    active_axis = normalize_normuon_axis(active_axis)
+    if saved_axis != active_axis:
+        raise ValueError(
+            "IL resume NorMuon axis mismatch: checkpoint uses "
+            f"{saved_axis}, while the selected config uses {active_axis}. "
+            "Select the checkpoint's axis or start a new run."
+        )
 
 
 def ask_resume_additional_epochs(completed_epochs, default_additional):
@@ -485,6 +518,33 @@ def _build_checkpoint_catalog(candidates, model, device, base_dir):
             entry["error"] = "missing model_state_dict"
             catalog.append(entry)
             continue
+        optimizer_state = checkpoint.get("optimizer_state_dict")
+        optimizer_policy = checkpoint.get("optimizer_policy")
+        if optimizer_policy is None and isinstance(optimizer_state, dict):
+            optimizer_policy = optimizer_state.get("optimizer_policy")
+        entry["optimizer_policy"] = normalize_optimizer_name(
+            optimizer_policy or "adamw"
+        )
+        normuon_axis = checkpoint.get("normuon_axis")
+        if normuon_axis is None and isinstance(optimizer_state, dict):
+            normuon_axis = optimizer_state.get("normuon_axis")
+        entry["normuon_axis"] = normalize_normuon_axis(normuon_axis)
+        scheduler_state = checkpoint.get("scheduler_state_dict")
+        if not isinstance(scheduler_state, dict):
+            scheduler_state = {}
+        scheduler_name = checkpoint.get("il_scheduler_name")
+        if scheduler_name is None:
+            scheduler_name = scheduler_state.get("scheduler_name", "cosine")
+        entry["il_scheduler_name"] = normalize_il_scheduler_name(scheduler_name)
+        if entry["il_scheduler_name"] == "wsd":
+            entry["scheduler_total_epochs"] = scheduler_state.get("total_epochs")
+            entry["scheduler_remaining_cooldown"] = scheduler_state.get(
+                "remaining_cooldown_epochs"
+            )
+            if entry["scheduler_remaining_cooldown"] is not None:
+                entry["scheduler_finished"] = (
+                    int(entry["scheduler_remaining_cooldown"]) == 0
+                )
 
         compat = _compute_compatibility(target_state, model_state)
         source_architecture = str(entry.get("architecture_id") or "se_cnn_v9")
@@ -652,6 +712,7 @@ def plan_il_startup(
     start_mode=None,
     base_learning_rate=None,
     fallback_best_paths=(),
+    normuon_axis=None,
 ):
     """Interactive startup menu + checkpoint selection (no state loading yet)."""
     available_checkpoints = _collect_il_checkpoints(
@@ -680,6 +741,15 @@ def plan_il_startup(
         start_mode = "new"
 
     selected_entry = _find_checkpoint_entry(checkpoint_catalog, selected_checkpoint)
+    if start_mode == "resume" and selected_entry is not None:
+        saved_policy = normalize_optimizer_name(
+            selected_entry.get("optimizer_policy", "adamw")
+        )
+        _validate_normuon_axis_resume(
+            saved_policy,
+            selected_entry.get("normuon_axis", "row"),
+            normuon_axis,
+        )
     selected_checkpoint_label = None
     transfer_freeze_epochs = 0
     transfer_trainable_param_names = []
@@ -820,6 +890,56 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
         checkpoint = load_checkpoint_file(str(selected_checkpoint), device)
         if "model_state_dict" not in checkpoint:
             raise KeyError(f"Checkpoint missing 'model_state_dict': {selected_checkpoint}")
+        if start_mode == "resume":
+            scheduler_state = checkpoint.get("scheduler_state_dict")
+            saved_scheduler_name = checkpoint.get("il_scheduler_name")
+            if saved_scheduler_name is None and isinstance(scheduler_state, dict):
+                saved_scheduler_name = scheduler_state.get("scheduler_name")
+            saved_scheduler_name = normalize_il_scheduler_name(
+                saved_scheduler_name or "cosine"
+            )
+            active_scheduler_name = normalize_il_scheduler_name(
+                getattr(scheduler, "scheduler_name", "cosine")
+            )
+            if saved_scheduler_name != active_scheduler_name:
+                raise ValueError(
+                    "IL resume scheduler mismatch: checkpoint uses "
+                    f"{saved_scheduler_name}, while the selected config uses "
+                    f"{active_scheduler_name}. Select the checkpoint's "
+                    "scheduler or start a new run."
+                )
+            if active_scheduler_name == "wsd" and not isinstance(
+                scheduler_state, dict
+            ):
+                raise ValueError(
+                    "IL WSD resume checkpoint is missing its scheduler state. "
+                    "Select another checkpoint or start a new run."
+                )
+
+            optimizer_state = checkpoint.get("optimizer_state_dict")
+            saved_policy = checkpoint.get("optimizer_policy")
+            if saved_policy is None and isinstance(optimizer_state, dict):
+                saved_policy = optimizer_state.get("optimizer_policy")
+            saved_policy = normalize_optimizer_name(saved_policy or "adamw")
+            active_policy = normalize_optimizer_name(
+                getattr(optimizer, "optimizer_policy", "adamw")
+            )
+            if saved_policy != active_policy:
+                raise ValueError(
+                    "IL resume optimizer mismatch: checkpoint uses "
+                    f"{saved_policy}, while the selected config uses {active_policy}. "
+                    "Select the checkpoint's optimizer or start a new run."
+                )
+            saved_axis = checkpoint.get("normuon_axis")
+            if saved_axis is None and isinstance(optimizer_state, dict):
+                saved_axis = optimizer_state.get("normuon_axis")
+            _validate_normuon_axis_resume(
+                active_policy,
+                saved_axis,
+                getattr(optimizer, "normuon_axis", "row"),
+            )
+            if isinstance(optimizer_state, dict):
+                validate_optimizer_checkpoint(optimizer, optimizer_state)
         history_csv = checkpoint.get("history_csv")
         if start_mode in {"resume", "transfer"}:
             contract_mismatch = _resume_contract_mismatch(
@@ -897,11 +1017,15 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
                     print("WARNING: Resume checkpoint has no optimizer state.")
 
                 if scheduler is not None and "scheduler_state_dict" in checkpoint:
-                    if optimizer_state_loaded:
+                    if optimizer_state_loaded or getattr(scheduler, "scheduler_name", "cosine") == "wsd":
                         try:
                             scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
                             print("Resume: scheduler state loaded")
                         except Exception as exc:
+                            if getattr(scheduler, "scheduler_name", "cosine") == "wsd":
+                                raise ValueError(
+                                    f"Failed to restore WSD scheduler state: {exc}"
+                                ) from exc
                             print(f"WARNING: Failed to load scheduler state ({exc}).")
                     else:
                         print("Resume: scheduler state skipped because optimizer state was not loaded.")
@@ -929,8 +1053,36 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
                     except Exception as exc:
                         print(f"WARNING: Failed to load RNG state ({exc}).")
 
-                best_val_loss = float(checkpoint.get("best_val_loss", checkpoint.get("loss", float("inf"))))
+                if getattr(scheduler, "scheduler_name", "cosine") == "wsd":
+                    saved_best_monitor = checkpoint.get("best_val_loss")
+                    if saved_best_monitor is None:
+                        saved_best_monitor = checkpoint.get(
+                            "early_stop_monitor_loss",
+                            checkpoint.get("loss", float("inf")),
+                        )
+                    best_val_loss = float(saved_best_monitor)
+                else:
+                    best_val_loss = float(
+                        checkpoint.get("best_val_loss", checkpoint.get("loss", float("inf")))
+                    )
                 patience_counter = int(checkpoint.get("patience_counter", 0))
+                loaded_scheduler_state = checkpoint.get("scheduler_state_dict")
+                if (
+                    getattr(scheduler, "scheduler_name", "cosine") == "wsd"
+                    and isinstance(loaded_scheduler_state, dict)
+                    and int(loaded_scheduler_state.get("state_version", 1)) < 2
+                    and scheduler.significant_improvement_reference is None
+                ):
+                    # In WSD v1 best_val_loss was also the min_delta baseline.
+                    # Reuse it for legacy resumes; if unavailable, seed from
+                    # this checkpoint's monitored validation and clear stale
+                    # patience because its comparison baseline is unknown.
+                    restore_legacy_wsd_plateau_reference(
+                        scheduler,
+                        loaded_scheduler_state,
+                        best_monitor_loss=best_val_loss,
+                        latest_monitor_loss=checkpoint.get("early_stop_monitor_loss"),
+                    )
                 if estimated_elo is not None:
                     elo_epoch_info = (
                         f" (epoch {estimated_elo_epoch})"

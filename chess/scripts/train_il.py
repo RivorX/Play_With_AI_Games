@@ -1,4 +1,4 @@
-﻿"""
+"""
 Imitation Learning Training Script - v4.5
 🆕 v4.5: CRITICAL FIXES - Per-Game Split + Promotions + Better Sampling
 🆕 v4.5: CHESS METADATA - Castling, En Passant, Halfmove, Fullmove (16 planes)
@@ -68,6 +68,7 @@ from src.training.il.startup import (
     ask_il_hyperparam_source,
     ask_il_start_mode,
     has_il_checkpoints,
+    resolve_il_normuon_axis,
 )
 from src.training.il.auto_tune import (
     compile_il_joint_objectives,
@@ -79,6 +80,19 @@ from src.training.il.auto_tune import (
 from src.training.il.elo_async import ILEloCoordinator
 from src.training.il.checkpointing import (
     build_runtime_state,
+    should_update_best_monitor_checkpoint,
+)
+from src.training.il.optimizer import build_il_optimizer_param_groups
+from src.training.il.scheduler import (
+    WarmupStableDecayScheduler,
+    build_wsd_phase_plan,
+    normalize_il_scheduler_name,
+)
+from src.training.optimizers import (
+    build_chess_optimizer,
+    is_muon_optimizer,
+    normalize_optimizer_name,
+    validate_optimizer_checkpoint,
 )
 from src.common.runtime import (
     build_model_file_tag,
@@ -217,168 +231,12 @@ def _build_il_optimizer_param_groups(
     *,
     no_decay_bias_norm=False,
 ):
-    """Create IL AdamW groups with optional v10 bias/norm decay exclusions.
-
-    The default preserves the historical v9 and v10 grouping exactly. New v10
-    profiles can opt into no decay for vector parameters and biases, while the
-    FVI beta parameters remain exempt in either mode.
-    """
-    named_params = list(named_params)
-    base_lr = float(base_lr)
-    value_head_lr_factor = float(value_head_lr_factor)
-    beta_params = [param for name, param in named_params if name.endswith('.beta')]
-    beta_ids = {id(param) for param in beta_params}
-    value_head_params = [
-        param
-        for name, param in named_params
-        if id(param) not in beta_ids and ('value_' in name or 'moves_left_' in name)
-    ]
-    value_head_ids = {id(param) for param in value_head_params}
-    other_params = [
-        param
-        for _, param in named_params
-        if id(param) not in beta_ids and id(param) not in value_head_ids
-    ]
-
-    if no_decay_bias_norm:
-        def _is_no_decay(name, param):
-            lowered = name.lower()
-            return (
-                param.ndim < 2
-                or lowered.endswith(('.bias', '_bias', 'bias'))
-            )
-
-        regular_params = [
-            (name, param)
-            for name, param in named_params
-            if id(param) not in beta_ids
-        ]
-        no_decay_ids = {
-            id(param)
-            for name, param in regular_params
-            if _is_no_decay(name, param)
-        } | beta_ids
-        all_param_ids = {id(param) for _, param in named_params}
-        decay_ids = all_param_ids - no_decay_ids
-        beta_value_ids = {
-            id(param)
-            for name, param in named_params
-            if id(param) in beta_ids and ('value_' in name or 'moves_left_' in name)
-        }
-        value_ids = value_head_ids | beta_value_ids
-        other_decay = [
-            param for name, param in named_params
-            if id(param) in decay_ids and id(param) not in value_ids
-        ]
-        other_no_decay = [
-            param for name, param in named_params
-            if id(param) in no_decay_ids and id(param) not in value_ids
-        ]
-        value_decay = [
-            param for name, param in named_params
-            if id(param) in decay_ids and id(param) in value_ids
-        ]
-        value_no_decay = [
-            param for name, param in named_params
-            if id(param) in no_decay_ids and id(param) in value_ids
-        ]
-
-        def _group(params, lr, multiplier, weight_decay=None):
-            if not params:
-                return None
-            group = {'params': params, 'lr': lr, 'lr_multiplier': multiplier}
-            if weight_decay is not None:
-                group['weight_decay'] = weight_decay
-            return group
-
-        groups = []
-        if value_head_lr_factor != 1.0:
-            groups.extend(
-                group for group in (
-                    _group(other_decay, base_lr, 1.0),
-                    _group(other_no_decay, base_lr, 1.0, 0.0),
-                    _group(value_decay, base_lr * value_head_lr_factor, value_head_lr_factor),
-                    _group(value_no_decay, base_lr * value_head_lr_factor, value_head_lr_factor, 0.0),
-                ) if group is not None
-            )
-            return groups
-        regular_decay = [param for _, param in named_params if id(param) in decay_ids]
-        regular_no_decay = [param for _, param in named_params if id(param) in no_decay_ids]
-        groups.extend(group for group in (
-            _group(regular_decay, base_lr, 1.0),
-            _group(regular_no_decay, base_lr, 1.0, 0.0),
-        ) if group is not None)
-        return groups
-
-    # Keep v9/legacy-v10 groups byte-for-byte equivalent. The additional
-    # zero-decay groups exist only when learnable FVI offsets are present.
-    if not beta_params:
-        if value_head_lr_factor != 1.0:
-            return [
-                {'params': other_params, 'lr': base_lr, 'lr_multiplier': 1.0},
-                {
-                    'params': value_head_params,
-                    'lr': base_lr * value_head_lr_factor,
-                    'lr_multiplier': value_head_lr_factor,
-                },
-            ]
-        return [{
-            'params': [param for _, param in named_params],
-            'lr': base_lr,
-            'lr_multiplier': 1.0,
-        }]
-
-    if value_head_lr_factor != 1.0:
-        beta_value_params = [
-            param
-            for name, param in named_params
-            if id(param) in beta_ids and ('value_' in name or 'moves_left_' in name)
-        ]
-        beta_value_ids = {id(param) for param in beta_value_params}
-        beta_other_params = [
-            param
-            for _, param in named_params
-            if id(param) in beta_ids and id(param) not in beta_value_ids
-        ]
-        groups = []
-        if other_params:
-            groups.append({'params': other_params, 'lr': base_lr, 'lr_multiplier': 1.0})
-        if value_head_params:
-            groups.append({
-                'params': value_head_params,
-                'lr': base_lr * value_head_lr_factor,
-                'lr_multiplier': value_head_lr_factor,
-            })
-        if beta_other_params:
-            groups.append({
-                'params': beta_other_params,
-                'lr': base_lr,
-                'lr_multiplier': 1.0,
-                'weight_decay': 0.0,
-            })
-        if beta_value_params:
-            groups.append({
-                'params': beta_value_params,
-                'lr': base_lr * value_head_lr_factor,
-                'lr_multiplier': value_head_lr_factor,
-                'weight_decay': 0.0,
-            })
-        return groups
-
-    return [
-        {
-            'params': other_params + value_head_params,
-            'lr': base_lr,
-            'lr_multiplier': 1.0,
-        },
-        {
-            'params': beta_params,
-            'lr': base_lr,
-            'lr_multiplier': 1.0,
-            'weight_decay': 0.0,
-        },
-    ]
-
+    return build_il_optimizer_param_groups(
+        named_params,
+        base_lr,
+        value_head_lr_factor,
+        no_decay_bias_norm=no_decay_bias_norm,
+    )
 
 def _il_optimizer_no_decay_bias_norm(model, startup_plan, config):
     """Use and persist the selected v10 checkpoint's optimizer policy."""
@@ -780,6 +638,12 @@ def _resolve_lr_plateau_patience(raw_value, max_patience):
     return max(1, int(raw_value))
 
 
+def _resolve_wsd_plateau_patience(raw_value, max_patience):
+    if str(raw_value).strip().lower() in {"0", "off", "disabled"}:
+        return 0
+    return _resolve_lr_plateau_patience(raw_value, max_patience)
+
+
 def _format_il_epoch_profile(
     epoch_num,
     phase_key,
@@ -1049,9 +913,15 @@ def _main_impl(argv=None, runtime_context=None):
             label = f"{version} ({architecture_id})" if version else architecture_id
             available_profiles[architecture_id] = label
 
+        menu_default_architecture = configured_architecture
+        configured_optimizer = normalize_optimizer_name(
+            configured_config.get("imitation_learning", {}).get("optimizer", "adamw")
+        )
+        if is_muon_optimizer(configured_optimizer) and "nested_cnn_v10" in available_profiles:
+            menu_default_architecture = "nested_cnn_v10"
         selected_architecture = ask_il_architecture(
             available_profiles,
-            default_architecture=configured_architecture,
+            default_architecture=menu_default_architecture,
         )
         config = (
             configured_config
@@ -1075,6 +945,32 @@ def _main_impl(argv=None, runtime_context=None):
             f"but --architecture requested {args.architecture!r}. Remove the conflicting "
             "model.architecture_id override or select its matching profile."
         )
+
+    il_scheduler_cfg = config.setdefault("imitation_learning", {})
+    il_optimizer_name = normalize_optimizer_name(il_scheduler_cfg.get("optimizer", "adamw"))
+    il_scheduler_cfg["optimizer"] = il_optimizer_name
+    il_normuon_axis = resolve_il_normuon_axis(config, il_optimizer_name)
+    il_scheduler_name = normalize_il_scheduler_name(
+        il_scheduler_cfg.get("scheduler", "cosine")
+    )
+    il_scheduler_cfg["scheduler"] = il_scheduler_name
+    configured_max_patience = max(1, int(il_scheduler_cfg.get("max_patience", 15)))
+    raw_lr_plateau_patience = il_scheduler_cfg.get("lr_plateau_patience", "auto")
+    wsd_min_stable_epochs = il_scheduler_cfg.get("wsd_min_stable_epochs", 15)
+    wsd_plateau_patience = _resolve_wsd_plateau_patience(
+        raw_lr_plateau_patience,
+        configured_max_patience,
+    )
+    if il_scheduler_name == "wsd":
+        wsd_phase_plan = build_wsd_phase_plan(
+            il_scheduler_cfg.get("epochs", 1),
+            il_scheduler_cfg.get("warmup_pct", 0.05),
+            il_scheduler_cfg.get("wsd_decay_fraction", 0.20),
+            wsd_plateau_patience,
+            wsd_min_stable_epochs,
+            il_scheduler_cfg.get("min_delta", 0.0015),
+        )
+        wsd_min_stable_epochs = int(wsd_phase_plan["min_stable_epochs"])
 
     model_version = config.get('model', {}).get('version', 'v?.?')
     model_file_tag = build_model_file_tag(config)
@@ -1229,8 +1125,36 @@ def _main_impl(argv=None, runtime_context=None):
         start_mode=selected_start_mode,
         base_learning_rate=config['imitation_learning']['learning_rate'],
         fallback_best_paths=(legacy_best_model_path,),
+        normuon_axis=il_normuon_axis,
     )
     selected_entry = startup_plan.get("selected_entry") or {}
+    if startup_plan.get("start_mode") == "resume":
+        saved_scheduler = normalize_il_scheduler_name(
+            selected_entry.get("il_scheduler_name", "cosine")
+        )
+        if saved_scheduler != il_scheduler_name:
+            raise ValueError(
+                "IL resume scheduler mismatch: checkpoint uses "
+                f"{saved_scheduler}, while the selected config uses "
+                f"{il_scheduler_name}. Select the checkpoint's scheduler "
+                "or start a new run."
+            )
+        saved_optimizer = normalize_optimizer_name(
+            selected_entry.get("optimizer_policy", "adamw")
+        )
+        configured_optimizer = normalize_optimizer_name(
+            (config.get("imitation_learning", {}) or {}).get("optimizer", "adamw")
+        )
+        if saved_optimizer != configured_optimizer:
+            raise ValueError(
+                "IL resume optimizer mismatch: checkpoint uses "
+                f"{saved_optimizer}, while the selected config uses "
+                f"{configured_optimizer}. Select the checkpoint's optimizer "
+                "or start a new run."
+            )
+    optimizer_no_decay_bias_norm = _il_optimizer_no_decay_bias_norm(
+        model, startup_plan, config
+    )
     if (
         startup_plan.get("start_mode") in {"resume", "transfer"}
         and _supports_training_aux(model)
@@ -1280,12 +1204,35 @@ def _main_impl(argv=None, runtime_context=None):
         if checkpoint_epoch is not None:
             completed_epochs = int(checkpoint_epoch) + 1
             default_additional = max(0, il_epochs_cfg - completed_epochs)
+            if il_scheduler_name == "wsd" and saved_scheduler == "wsd":
+                if selected_entry.get("scheduler_finished") is True:
+                    default_additional = 0
+                else:
+                    remaining = selected_entry.get("scheduler_remaining_cooldown")
+                    if remaining is not None:
+                        default_additional = max(0, int(remaining))
+                    else:
+                        planned_total = selected_entry.get("scheduler_total_epochs")
+                        if planned_total is not None:
+                            default_additional = max(
+                                0,
+                                int(planned_total) - completed_epochs,
+                            )
             additional_epochs = ask_resume_additional_epochs(completed_epochs, default_additional)
             config['imitation_learning']['epochs'] = completed_epochs + additional_epochs
             print(
                 f"Resume target: completed={completed_epochs}, "
                 f"additional={additional_epochs}, total_target={config['imitation_learning']['epochs']}"
             )
+            if (
+                il_scheduler_name == "wsd"
+                and saved_scheduler == "wsd"
+                and selected_entry.get("scheduler_finished") is True
+            ):
+                print(
+                    "WSD cooldown is complete. Resume cannot add epochs at zero learning rate."
+                )
+                return
 
     compile_requested = bool(
         config.get("hardware", {}).get("use_compile", False)
@@ -1306,6 +1253,8 @@ def _main_impl(argv=None, runtime_context=None):
         fallback_to_eager_profile=not args.require_compile,
     )
 
+    il_cfg = config.setdefault('imitation_learning', {})
+
     runtime_profile_used = str(hparam_resolution.get("runtime_profile_used") or target_runtime_profile)
     if args.require_compile and runtime_profile_used != "compiled":
         compile_error = hparam_resolution.get("compile_probe_error")
@@ -1322,6 +1271,7 @@ def _main_impl(argv=None, runtime_context=None):
     hparam_rows = [
         ("Source", hparam_resolution.get("source", "config")),
         ("Runtime profile", hparam_resolution.get("runtime_profile_used", "eager")),
+        ("Optimizer", il_optimizer_name.upper()),
         ("Batch size", config['imitation_learning']['batch_size']),
         ("Learning rate", f"{float(config['imitation_learning']['learning_rate']):.6g}"),
         ("Model hash", model_hash_short),
@@ -1413,13 +1363,6 @@ def _main_impl(argv=None, runtime_context=None):
     # separately from the shared trunk/policy path.
     value_head_lr_factor = config['imitation_learning'].get('value_head_lr_factor', 1.0)
     base_lr = config['imitation_learning']['learning_rate']
-    # The model profile may be newer than the selected checkpoint. Resume the
-    # optimizer policy recorded in that checkpoint's model_spec; old specs omit
-    # this key and therefore retain their historical groups.
-    optimizer_no_decay_bias_norm = _il_optimizer_no_decay_bias_norm(
-        model, startup_plan, config
-    )
-
     def _build_optimizer_for_model(target_model, *, announce_per_layer_lr=False):
         param_groups = _build_il_optimizer_param_groups(
             target_model.named_parameters(),
@@ -1434,15 +1377,24 @@ def _main_impl(argv=None, runtime_context=None):
                 f"value={base_lr * value_head_lr_factor:.4f} ({value_head_lr_factor}x)"
             )
 
-        return optim.AdamW(
+        optimizer_kwargs = {}
+        if il_optimizer_name == "normuon":
+            optimizer_kwargs["normuon_axis"] = il_normuon_axis
+        return build_chess_optimizer(
+            target_model,
             param_groups,
+            optimizer_name=il_optimizer_name,
             lr=base_lr,
             weight_decay=config['imitation_learning']['weight_decay'],
-            fused=True if torch.cuda.is_available() else False
+            fused=True if torch.cuda.is_available() else False,
+            **optimizer_kwargs,
         )
 
     def _apply_manual_base_lr(target_optimizer, new_base_lr):
         new_base_lr = float(new_base_lr)
+        if il_scheduler_name == "wsd":
+            scheduler.rebase(new_base_lr)
+            return
         for group in target_optimizer.param_groups:
             multiplier = float(group.get('lr_multiplier', 1.0) or 1.0)
             group['lr'] = new_base_lr * multiplier
@@ -1450,7 +1402,25 @@ def _main_impl(argv=None, runtime_context=None):
                 group['initial_lr'] = new_base_lr * multiplier
 
     def _build_scheduler_for_optimizer(target_optimizer):
-        return optim.lr_scheduler.LambdaLR(target_optimizer, lr_lambda=_lr_lambda)
+        if il_scheduler_name == "wsd":
+            return WarmupStableDecayScheduler(
+                target_optimizer,
+                total_epochs=total_epochs,
+                warmup_pct=warmup_pct,
+                decay_fraction=config["imitation_learning"].get(
+                    "wsd_decay_fraction",
+                    0.20,
+                ),
+                plateau_patience=wsd_plateau_patience,
+                min_stable_epochs=wsd_min_stable_epochs,
+                min_delta=config["imitation_learning"].get("min_delta", 0.0015),
+            )
+        scheduler = optim.lr_scheduler.LambdaLR(
+            target_optimizer,
+            lr_lambda=_lr_lambda,
+        )
+        scheduler.scheduler_name = "cosine"
+        return scheduler
 
     def _build_grad_scaler():
         # 🔧 v4.8: GradScaler only for float16, NOT for bfloat16 (same dynamic range as float32)
@@ -1458,10 +1428,17 @@ def _main_impl(argv=None, runtime_context=None):
 
     optimizer = _build_optimizer_for_model(model, announce_per_layer_lr=True)
     
-    if debug_enabled and torch.cuda.is_available():
-        print("✓ Using fused AdamW optimizer")
+    optimizer_label = {
+        "muon": "Muon for v10 inner 3×3 convolutions + AdamW for remaining parameters",
+        "normuon": (
+            "NorMuon for v10 inner 3×3 convolutions + AdamW for remaining parameters "
+            f"(axis={il_normuon_axis})"
+        ),
+    }.get(il_optimizer_name, "AdamW")
+    fused_label = "fused " if torch.cuda.is_available() and il_optimizer_name == "adamw" else ""
+    print(f"IL optimizer: {optimizer_label} ({fused_label}training path)")
     
-    # Learning rate scheduler: linear warmup → cosine decay
+    # Learning rate scheduler: preserve the prior cosine default or use WSD.
     total_epochs = config['imitation_learning']['epochs']
     warmup_pct = config['imitation_learning'].get('warmup_pct', 0.05)
     min_lr_ratio = config['imitation_learning'].get('min_lr_ratio', 0.05)
@@ -1480,7 +1457,7 @@ def _main_impl(argv=None, runtime_context=None):
 
     scheduler = _build_scheduler_for_optimizer(optimizer)
 
-    if debug_enabled:
+    if il_scheduler_name == "cosine" and debug_enabled:
         print(
             f"✓ LR schedule: warmup={warmup_epochs} ep → "
             f"cosine decay (min_lr_ratio={min_lr_ratio})"
@@ -1500,6 +1477,24 @@ def _main_impl(argv=None, runtime_context=None):
         scaler=scaler,
         device=device,
     )
+
+    if il_scheduler_name == "wsd":
+        decay_reason = (
+            "validation plateau"
+            if scheduler.decay_trigger == "validation_plateau"
+            else "planned horizon"
+        )
+        print(
+            "IL LR scheduler: WSD "
+            f"warmup={scheduler.warmup_epochs}, stable={scheduler.stable_epochs}, "
+            f"minimum stable={scheduler.min_stable_epochs}, "
+            f"decay={scheduler.decay_epochs} epochs from epoch "
+            f"{scheduler.active_decay_start_epoch + 1} ({decay_reason}), "
+            f"validation patience={scheduler.plateau_patience}, "
+            f"min_delta={scheduler.min_delta:g}, "
+            f"cooldown remaining={scheduler.remaining_cooldown_epochs}, "
+            "terminal LR=0 (1-sqrt cooldown)"
+        )
 
     start_mode = startup_state['start_mode']
     selected_checkpoint = startup_state['selected_checkpoint']
@@ -1649,6 +1644,11 @@ def _main_impl(argv=None, runtime_context=None):
 
     if start_mode == "resume" and start_epoch >= config['imitation_learning']['epochs']:
         print(f"ℹ️ Checkpoint already at epoch {start_epoch}, no epochs left to run.")
+        return
+    if start_mode == "resume" and il_scheduler_name == "wsd" and scheduler.is_finished:
+        print(
+            "ℹ️ WSD cooldown is complete. Resume cannot add epochs at zero learning rate."
+        )
         return
 
     # Load data with multi-phase processing
@@ -2090,11 +2090,16 @@ def _main_impl(argv=None, runtime_context=None):
     min_delta = config['imitation_learning']['min_delta']
     total_epochs = config['imitation_learning']['epochs']
     monitor_label = _il_monitor_loss({'total': 0.0}, config['imitation_learning'])[1]
-    lr_plateau_enabled = bool(config['imitation_learning'].get('lr_plateau_decay', True))
+    lr_plateau_enabled = (
+        il_scheduler_name != "wsd"
+        and bool(config['imitation_learning'].get('lr_plateau_decay', True))
+    )
     lr_plateau_patience = _resolve_lr_plateau_patience(
         config['imitation_learning'].get('lr_plateau_patience', 'auto'),
         max_patience,
     )
+    if il_scheduler_name == "wsd":
+        lr_plateau_patience = wsd_plateau_patience
     lr_plateau_factor = float(config['imitation_learning'].get('lr_plateau_factor', 0.7))
     lr_plateau_factor = max(0.05, min(0.95, lr_plateau_factor))
     lr_plateau_min_scale = float(config['imitation_learning'].get('lr_plateau_min_scale', 0.35))
@@ -2103,11 +2108,31 @@ def _main_impl(argv=None, runtime_context=None):
     lr_plateau_reset_patience = bool(config['imitation_learning'].get('lr_plateau_reset_patience', True))
     lr_plateau_bad_epochs = 0
     lr_plateau_cooldown_remaining = 0
-    if monitor_label != "val_loss" and start_mode in {"resume", "transfer"}:
-        # Older checkpoints stored raw val_loss as best_val_loss. A value-aware
-        # monitor is on a different scale, so restart monitor patience safely.
-        best_val_loss = float("inf")
-        patience_counter = 0
+    if start_mode in {"resume", "transfer"}:
+        saved_monitor_label = (selected_entry or {}).get("early_stop_monitor")
+        if il_scheduler_name == "wsd":
+            # WSD best values and plateau references are monitor-specific.
+            # Compare labels in both directions before carrying either value.
+            monitor_mismatch = (
+                start_mode == "transfer"
+                or saved_monitor_label is None
+                or saved_monitor_label != monitor_label
+            )
+            if monitor_mismatch:
+                best_val_loss = float("inf")
+                patience_counter = 0
+                scheduler.set_significant_improvement_reference(
+                    None,
+                    reset_bad_epochs=True,
+                )
+                print(
+                    "WSD monitor changed or is unavailable; resetting the best "
+                    "monitor and plateau baseline for the selected validation metric."
+                )
+        elif monitor_label != "val_loss":
+            # Older cosine checkpoints stored raw val_loss as best_val_loss.
+            best_val_loss = float("inf")
+            patience_counter = 0
 
     # Training loop
     print("\nStarting training...")
@@ -2420,6 +2445,7 @@ def _main_impl(argv=None, runtime_context=None):
                     eager_model = new_eager_model
                     model = eager_model
                     optimizer = _build_optimizer_for_model(model)
+                    validate_optimizer_checkpoint(optimizer, optimizer_state)
                     optimizer.load_state_dict(optimizer_state)
                     scheduler = _build_scheduler_for_optimizer(optimizer)
                     scheduler.load_state_dict(scheduler_state)
@@ -2435,10 +2461,15 @@ def _main_impl(argv=None, runtime_context=None):
                     elo_coordinator.model = model
                 if transfer_post_unfreeze_lr is not None:
                     _apply_manual_base_lr(optimizer, transfer_post_unfreeze_lr)
-                    transfer_post_unfreeze_lr_active = True
+                    transfer_post_unfreeze_lr_active = il_scheduler_name != "wsd"
                     print(
                         "  Transfer: applied manual LR after unfreeze: "
                         f"base={float(transfer_post_unfreeze_lr):.6g}"
+                        + (
+                            "; WSD phases continue from the rebased peak"
+                            if il_scheduler_name == "wsd"
+                            else "; scheduler remains paused"
+                        )
                     )
             elo_coordinator.poll_results()
             print(f"\nEpoch {epoch + 1}/{total_epochs}")
@@ -2502,7 +2533,11 @@ def _main_impl(argv=None, runtime_context=None):
 
 
             # Evaluate
-            if (epoch + 1) % il_eval_every == 0:
+            is_wsd_final_epoch = (
+                il_scheduler_name == "wsd"
+                and scheduler.is_last_scheduled_epoch(epoch)
+            )
+            if (epoch + 1) % il_eval_every == 0 or is_wsd_final_epoch:
                 if profile_this_epoch and device.type == 'cuda':
                     torch.cuda.synchronize()
                 eval_start_time = time.perf_counter()
@@ -2544,20 +2579,72 @@ def _main_impl(argv=None, runtime_context=None):
                     config['imitation_learning'],
                 )
                 improvement = best_val_loss - current_monitor_loss
-                improved_this_epoch = improvement > min_delta
-                if improved_this_epoch:
+                if il_scheduler_name == "wsd":
+                    wsd_plateau_triggered = scheduler.observe_validation(
+                        epoch,
+                        current_monitor_loss,
+                    )
+                    improved_this_epoch = (
+                        scheduler.last_validation_significant_improvement
+                    )
+                else:
+                    improved_this_epoch = improvement > min_delta
+                    wsd_plateau_triggered = False
+                is_new_best = should_update_best_monitor_checkpoint(
+                    il_scheduler_name,
+                    current_monitor_loss,
+                    best_val_loss,
+                    min_delta,
+                )
+                if wsd_plateau_triggered:
+                    print(
+                        "WSD validation plateau: starting final decay "
+                        f"at epoch {scheduler.actual_decay_start_epoch + 1}, "
+                        f"cooldown={scheduler.decay_epochs} epochs."
+                    )
+                if is_new_best:
+                    previous_best_val_loss = best_val_loss
                     best_val_loss = current_monitor_loss
-                    patience_counter = 0
+                    if improved_this_epoch:
+                        patience_counter = 0
+                    else:
+                        patience_counter += 1
 
                     print(
                         f"✓ New best model! {current_monitor_label}: {current_monitor_loss:.4f} "
-                        f"(improved by {improvement:.4f}, val_loss={val_losses['total']:.4f})"
+                        f"(improved by {previous_best_val_loss - current_monitor_loss:.4f}, "
+                        f"val_loss={val_losses['total']:.4f})"
                     )
+                    if il_scheduler_name == "wsd" and not improved_this_epoch:
+                        plateau_is_tracking = (
+                            scheduler.plateau_patience > 0
+                            and scheduler.significant_improvement_reference is not None
+                            and epoch >= scheduler.warmup_epochs
+                            and epoch < scheduler.decay_start_epoch
+                            and scheduler.actual_decay_start_epoch is None
+                            and scheduler.plateau_bad_epochs > 0
+                        )
+                        if plateau_is_tracking:
+                            print(
+                                "  WSD: strict best saved; this gain is below min_delta "
+                                "against the significant-improvement reference, "
+                                f"so plateau patience is {scheduler.plateau_bad_epochs}/"
+                                f"{scheduler.plateau_patience}."
+                            )
+                        else:
+                            print(
+                                "  WSD: strict best saved; min_delta only controls "
+                                "plateau timing."
+                            )
                     print(f"  📊 Val Top-1: {val_metrics['policy_top1_acc']:.2%}")
 
                     model_to_save = model
                     elo_metadata, elo_epoch_for_state, elo_for_state = _get_elo_state_for_checkpoint()
                     best_metadata = {
+                        'optimizer_policy': il_optimizer_name,
+                        'normuon_axis': il_normuon_axis,
+                        'il_scheduler_name': il_scheduler_name,
+                        'scheduler_state_dict': scheduler.state_dict(),
                         'val_policy_loss': val_losses['policy'],
                         'val_value_loss': val_losses['value'],
                         'early_stop_monitor': current_monitor_label,
@@ -2579,6 +2666,10 @@ def _main_impl(argv=None, runtime_context=None):
                         'model_architecture': model_architecture,
                         'history_csv': logger.csv_path.name,
                     }
+                    if il_scheduler_name == "wsd":
+                        # This checkpoint is also a valid resume point for the
+                        # configured monitor, including non-total-loss monitors.
+                        best_metadata['best_val_loss'] = current_monitor_loss
                     best_metadata.update(elo_metadata)
                     saved_best_path = Path(save_checkpoint(
                         model_to_save,
@@ -2603,12 +2694,31 @@ def _main_impl(argv=None, runtime_context=None):
                         )
                 else:
                     patience_counter += 1
-                    print(f"No improvement. Patience: {patience_counter}/{max_patience}")
+                    if il_scheduler_name == "wsd":
+                        if epoch < scheduler.warmup_epochs:
+                            print("No improvement during WSD warmup.")
+                        elif epoch < scheduler.decay_start_epoch and scheduler.actual_decay_start_epoch is None:
+                            if scheduler.plateau_patience:
+                                print(
+                                    "No improvement. WSD stable validation: "
+                                    f"{scheduler.plateau_bad_epochs}/"
+                                    f"{scheduler.plateau_patience}"
+                                )
+                            else:
+                                print(
+                                    "No improvement during the WSD stable phase. "
+                                    "Validation-triggered decay is disabled."
+                                )
+                        else:
+                            print("No improvement during WSD decay.")
+                    else:
+                        print(f"No improvement. Patience: {patience_counter}/{max_patience}")
 
-                _maybe_decay_lr_on_plateau(epoch + 1, improved_this_epoch)
+                if il_scheduler_name != "wsd":
+                    _maybe_decay_lr_on_plateau(epoch + 1, improved_this_epoch)
 
                 # Early stopping
-                if patience_counter >= max_patience:
+                if il_scheduler_name != "wsd" and patience_counter >= max_patience:
                     print(f"\n🛑 Early stopping triggered!")
                     print(f"Best monitor loss: {best_val_loss:.4f} ({monitor_label})")
                     should_stop = True
@@ -2626,6 +2736,13 @@ def _main_impl(argv=None, runtime_context=None):
                 completed_epochs_this_run += 1
                 elo_coordinator.poll_results()
                 eval_time = 0.0
+
+            if il_scheduler_name == "wsd" and scheduler.is_finished:
+                print(
+                    "WSD cooldown complete after validation. "
+                    "Stopping at the terminal zero-LR boundary."
+                )
+                should_stop = True
 
             if profile_this_epoch:
                 if device.type == 'cuda':
@@ -2694,6 +2811,9 @@ def _main_impl(argv=None, runtime_context=None):
             model_to_save = model
             elo_metadata, elo_epoch_for_state, elo_for_state = _get_elo_state_for_checkpoint()
             latest_metadata = {
+                'optimizer_policy': il_optimizer_name,
+                'normuon_axis': il_normuon_axis,
+                'il_scheduler_name': il_scheduler_name,
                 'history_positions': history_positions,
                 'input_planes': expected_input_planes,
                 'training_batch_size': trained_batch_size,
@@ -2706,6 +2826,10 @@ def _main_impl(argv=None, runtime_context=None):
                 'model_architecture': model_architecture,
                 'history_csv': logger.csv_path.name,
             }
+            if il_scheduler_name == "wsd":
+                # Keep the monitor identity even when this epoch skips validation,
+                # so a resume can safely retain its strict best and plateau baseline.
+                latest_metadata['early_stop_monitor'] = monitor_label
             if val_losses is not None:
                 latest_monitor_loss, latest_monitor_label = _il_monitor_loss(
                     val_losses,

@@ -36,6 +36,8 @@ _IL_REPLY_POLICY_ROW_BUCKET = 128
 # catch corrupt targets or exploding activations while allowing noisy batches.
 IL_STABILITY_MAX_LOSS = 100.0
 IL_STABILITY_MAX_GRAD_NORM = 1_000.0
+IL_STABILITY_MAX_LARGE_GRAD_SKIPS_PER_EPOCH = 4
+IL_STABILITY_MAX_CONSECUTIVE_LARGE_GRAD_SKIPS = 1
 IL_STABILITY_MAX_POLICY_BIAS_GRAD_SUM_RATIO = 0.05
 IL_STABILITY_MIN_POLICY_BIAS_GRAD_SUM_ABS = 1.0e-4
 
@@ -47,6 +49,7 @@ class ILTrainingStabilityError(RuntimeError):
 def _check_il_training_batch_stability(
     loss, scalar_metrics, grad_norm, epoch, batch_idx, learning_rate,
     allow_scaler_overflow=False, main_policy_bias_grad_stats=None,
+    allow_large_finite_grad=False,
 ):
     """Synchronize the safety scalars once, then reject non-finite/extreme batches."""
     keys = ('total', 'policy', 'value', 'moves_left')
@@ -106,7 +109,17 @@ def _check_il_training_batch_stability(
                 f"zero (ratio limit={IL_STABILITY_MAX_POLICY_BIAS_GRAD_SUM_RATIO:g}, "
                 f"absolute sum floor={IL_STABILITY_MIN_POLICY_BIAS_GRAD_SUM_ABS:g})."
             )
-    if not math.isfinite(grad_norm_value) or grad_norm_value > IL_STABILITY_MAX_GRAD_NORM:
+    if math.isfinite(grad_norm_value) and grad_norm_value > IL_STABILITY_MAX_GRAD_NORM:
+        if allow_large_finite_grad:
+            return 'large_finite_grad'
+        raise ILTrainingStabilityError(
+            f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
+            f"before optimizer update: lr={learning_rate:.6g}, "
+            f"losses={loss_values}, grad_norm={grad_norm_value:.6g}; "
+            f"limits are |loss| <= {IL_STABILITY_MAX_LOSS:g}, "
+            f"grad_norm <= {IL_STABILITY_MAX_GRAD_NORM:g}."
+        )
+    if not math.isfinite(grad_norm_value):
         raise ILTrainingStabilityError(
             f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
             f"before optimizer update: lr={learning_rate:.6g}, "
@@ -218,6 +231,7 @@ class _DeferredILTelemetry:
         self.grad_clip_scale_sum = 0.0
         self.grad_clipped_batches = 0
         self.grad_scaler_skipped_batches = 0
+        self.grad_oversized_skipped_batches = 0
 
     def append(self, scalar_metrics, grad_norm=None, grad_scaler_skipped=False):
         row = [scalar_metrics[key].detach() for key in self._LOSS_KEYS]
@@ -469,6 +483,95 @@ def _gradient_family_norms(model):
         family: (0.0 if squared is None else float(torch.sqrt(squared).item()))
         for family, squared in sums.items()
     }
+
+
+def _format_finite_gradient_spike_diagnostics(
+    model,
+    preclip_total_norm,
+    clip_limit,
+    loss_components,
+    top_parameters=6,
+):
+    """Localize a rare finite spike after clipping using its shared scale.
+
+    Per-parameter norms are measured after global clipping and divided by the
+    clipping coefficient to estimate their preclip values. This is diagnostic
+    only and runs on the exceptional skip path, not on ordinary training steps.
+    """
+    try:
+        total_norm = preclip_total_norm.detach().float().reshape(())
+        if math.isfinite(float(clip_limit)) and clip_limit > 0.0:
+            clip_scale = (
+                float(clip_limit) / (total_norm + 1.0e-6)
+            ).clamp(max=1.0)
+        else:
+            clip_scale = torch.ones_like(total_norm)
+
+        parameter_names = []
+        parameter_norms = []
+        for name, parameter in model.named_parameters():
+            grad = parameter.grad
+            if grad is None:
+                continue
+            parameter_names.append(str(name))
+            parameter_norms.append(grad.detach().norm(2).float().reshape(()))
+
+        component_names = []
+        component_tensors = []
+        for name, value in loss_components.items():
+            if torch.is_tensor(value) and value.numel() == 1:
+                component_names.append(str(name))
+                component_tensors.append(value.detach().float().reshape(()))
+
+        packed = torch.stack(
+            [total_norm, clip_scale, *component_tensors, *parameter_norms]
+        ).cpu().tolist()
+        total_norm_value, clip_scale_value = packed[:2]
+        cursor = 2
+        component_values = packed[cursor:cursor + len(component_names)]
+        cursor += len(component_names)
+        postclip_norms = packed[cursor:]
+
+        denominator = max(float(clip_scale_value), 1.0e-30)
+        estimated = [
+            (name, post_norm / denominator)
+            for name, post_norm in zip(parameter_names, postclip_norms)
+        ]
+        top = sorted(estimated, key=lambda row: row[1], reverse=True)[
+            :max(1, int(top_parameters))
+        ]
+        family_sums = {'backbone': 0.0, 'policy': 0.0, 'value': 0.0}
+        for name, norm in estimated:
+            family = _gradient_family(name)
+            family_sums[family] += norm * norm
+        family_norms = {
+            family: math.sqrt(value)
+            for family, value in family_sums.items()
+        }
+        component_summary = {
+            name: round(value, 6)
+            for name, value in zip(component_names, component_values)
+        }
+        top_summary = [
+            (name, round(norm, 5))
+            for name, norm in top
+        ]
+        family_summary = ", ".join(
+            f"{key}: {value:.5g}"
+            for key, value in family_norms.items()
+        )
+        return (
+            f"gradient_localization[preclip_total={total_norm_value:.5g}, "
+            f"postclip_global_scale={clip_scale_value:.5g}, "
+            f"top_estimated_preclip_parameter_norms={top_summary}, "
+            f"estimated_preclip_families={{{family_summary}}}, "
+            f"component_losses={component_summary}]"
+        )
+    except Exception as exc:
+        return (
+            "gradient localization unavailable "
+            f"({type(exc).__name__}: {exc})"
+        )
 
 
 def _task_gradient_probe(policy_objective, value_objective, model):
@@ -1018,6 +1121,12 @@ def train_epoch_il(
     )
     processed_batches = 0
     expected_batches = len(train_loader)
+    accepted_batches = 0
+    max_large_grad_skips = min(
+        IL_STABILITY_MAX_LARGE_GRAD_SKIPS_PER_EPOCH,
+        max(1, expected_batches // 100),
+    )
+    consecutive_large_grad_skips = 0
     while processed_batches < expected_batches:
         iterator_state['processed_batches'] = processed_batches
         iterator_state['expected_batches'] = expected_batches
@@ -1321,10 +1430,11 @@ def train_epoch_il(
                     preclip_bias_grad.sum(),
                     preclip_bias_grad.abs().sum(),
                 )
-        if batch_idx == 0:
+        if accepted_batches == 0:
             gradient_family_norms = _gradient_family_norms(model)
         total_grad_norm_tensor = torch.nn.utils.clip_grad_norm_(model.parameters(), clip_limit)
         scaler_overflow = False
+        large_finite_grad = False
         if v10_aux_enabled:
             try:
                 if policy_bias_grad_stats is None:
@@ -1332,7 +1442,7 @@ def train_epoch_il(
                         f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
                         "before optimizer update: main policy-bias gradient is missing."
                     )
-                scaler_overflow = _check_il_training_batch_stability(
+                stability_result = _check_il_training_batch_stability(
                     loss,
                     scalar_metrics,
                     total_grad_norm_tensor,
@@ -1341,12 +1451,114 @@ def train_epoch_il(
                     optimizer.param_groups[0]['lr'],
                     allow_scaler_overflow=bool(scaler.is_enabled()),
                     main_policy_bias_grad_stats=policy_bias_grad_stats,
+                    allow_large_finite_grad=True,
                 )
+                scaler_overflow = stability_result is True
+                large_finite_grad = stability_result == 'large_finite_grad'
             except ILTrainingStabilityError as exc:
                 diagnostics = _format_il_stability_batch_diagnostics(
                     policy_pred, boards, targets
                 )
                 raise ILTrainingStabilityError(f"{exc} Batch evidence: {diagnostics}") from exc
+
+        if large_finite_grad:
+            oversized_gradient_skipped_batches = (
+                telemetry.grad_oversized_skipped_batches + 1
+            )
+            consecutive_large_grad_skips += 1
+            loss_value = float(loss.detach().float().item())
+            repeated = (
+                oversized_gradient_skipped_batches > 1
+                or consecutive_large_grad_skips > 1
+            )
+            escalation = (
+                oversized_gradient_skipped_batches > max_large_grad_skips
+                or consecutive_large_grad_skips
+                > IL_STABILITY_MAX_CONSECUTIVE_LARGE_GRAD_SKIPS
+            )
+            label = "repeated" if repeated else "isolated"
+            gradient_evidence = _format_finite_gradient_spike_diagnostics(
+                model,
+                total_grad_norm_tensor,
+                clip_limit,
+                {
+                    "objective": loss,
+                    "total": scalar_metrics.get("total"),
+                    "policy": scalar_metrics.get("policy"),
+                    "value": scalar_metrics.get("value"),
+                    "moves_left": scalar_metrics.get("moves_left"),
+                    "bn_branch": bn_branch_loss,
+                    "soft_policy_aux": soft_policy_aux_loss,
+                    "reply_policy_aux": reply_policy_aux_loss,
+                },
+            )
+            batch_evidence = (
+                _format_il_stability_batch_diagnostics(policy_pred, boards, targets)
+                if escalation
+                else None
+            )
+            # Collect evidence before clearing grads; no optimizer update or
+            # loss/metric accumulation is performed for this skipped batch.
+            optimizer.zero_grad(set_to_none=True)
+            if scaler.is_enabled():
+                # unscale_ marked this optimizer as unscaled. Update with the
+                # unchanged scale to clear GradScaler's per-step state without
+                # backing off a healthy FP16 scale.
+                scaler.update(new_scale=scaler.get_scale())
+            # The forward losses were finite and in range, so any v10
+            # BatchNorm running-stat update remains a valid observation of the
+            # input batch even though its parameter gradients are discarded.
+            telemetry.grad_oversized_skipped_batches = (
+                oversized_gradient_skipped_batches
+            )
+            print(
+                f"IL {label} finite-gradient spike at epoch {epoch + 1}, "
+                f"batch {batch_idx + 1}: preclip_norm="
+                f"{float(total_grad_norm_tensor.detach().item()):.3f}, "
+                f"objective_loss={loss_value:.4f}, skipped={oversized_gradient_skipped_batches}/"
+                f"{max_large_grad_skips}, consecutive={consecutive_large_grad_skips}; "
+                f"{gradient_evidence}; optimizer step and batch metrics/loss "
+                "accumulation skipped."
+            )
+            if escalation:
+                raise ILTrainingStabilityError(
+                    f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
+                    "after repeated finite oversized-gradient batches: "
+                    f"skipped={oversized_gradient_skipped_batches}/"
+                    f"{max_large_grad_skips}, consecutive={consecutive_large_grad_skips}/"
+                    f"{IL_STABILITY_MAX_CONSECUTIVE_LARGE_GRAD_SKIPS}. "
+                    f"The batch was discarded before optimizer update. {gradient_evidence}. "
+                    f"Batch evidence: {batch_evidence}"
+                )
+
+            if profile_enabled:
+                _sync()
+                timers['optim'] += time.perf_counter() - t0
+                t0 = time.perf_counter()
+            processed_batches += 1
+            if (
+                processed_batches % progress_interval == 0
+                or processed_batches == len(train_loader)
+            ):
+                telemetry.flush()
+                if accepted_batches:
+                    pbar.set_postfix({
+                        'loss': f'{telemetry.loss_totals["total"] / accepted_batches:.4f}',
+                        'policy': f'{telemetry.loss_totals["policy"] / accepted_batches:.4f}',
+                        'value': f'{telemetry.loss_totals["value"] / accepted_batches:.4f}',
+                    })
+                if progress_callback is not None:
+                    progress_callback()
+            pbar.update(1)
+            if profile_enabled:
+                _sync()
+                timers['metrics'] += time.perf_counter() - t0
+                batch_count += 1
+                data_timer_start = time.perf_counter()
+            continue
+
+        if not scaler_overflow:
+            consecutive_large_grad_skips = 0
         telemetry.append(
             scalar_metrics,
             total_grad_norm_tensor,
@@ -1476,13 +1688,14 @@ def train_epoch_il(
         if batch_idx % progress_interval == 0 or batch_idx == len(train_loader) - 1:
             telemetry.flush()
             pbar.set_postfix({
-                'loss': f'{telemetry.loss_totals["total"] / (batch_idx + 1):.4f}',
-                'policy': f'{telemetry.loss_totals["policy"] / (batch_idx + 1):.4f}',
-                'value': f'{telemetry.loss_totals["value"] / (batch_idx + 1):.4f}',
+                'loss': f'{telemetry.loss_totals["total"] / (accepted_batches + 1):.4f}',
+                'policy': f'{telemetry.loss_totals["policy"] / (accepted_batches + 1):.4f}',
+                'value': f'{telemetry.loss_totals["value"] / (accepted_batches + 1):.4f}',
             })
             if progress_callback is not None:
                 progress_callback()
         pbar.update(1)
+        accepted_batches += 1
         processed_batches += 1
 
         if profile_enabled:
@@ -1492,13 +1705,18 @@ def train_epoch_il(
             data_timer_start = time.perf_counter()
     pbar.close()
     telemetry.flush()
+    if accepted_batches == 0:
+        raise ILTrainingStabilityError(
+            f"IL stability guard stopped epoch {epoch + 1}: no batch had an "
+                "accepted loss accumulation, so epoch losses and metrics are undefined."
+        )
     
     # Step scheduler once per epoch (if enabled by caller).
     if scheduler is not None and step_scheduler:
         scheduler.step()
     
     # Compute final metrics
-    n = max(1, processed_batches)
+    n = accepted_batches
     
     losses = {
         'total': telemetry.loss_totals['total'] / n,
@@ -1530,6 +1748,7 @@ def train_epoch_il(
         'grad_clip_fraction': telemetry.grad_clipped_batches / n,
         'grad_clip_scale_mean': telemetry.grad_clip_scale_sum / n,
         'grad_scaler_skipped_batches': telemetry.grad_scaler_skipped_batches,
+        'grad_oversized_skipped_batches': telemetry.grad_oversized_skipped_batches,
         'grad_backbone_norm': gradient_family_norms['backbone'],
         'grad_policy_head_norm': gradient_family_norms['policy'],
         'grad_value_head_norm': gradient_family_norms['value'],

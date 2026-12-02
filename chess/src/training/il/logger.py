@@ -32,6 +32,7 @@ IL_GRADIENT_METRIC_KEYS = (
     'grad_total_norm',
     'grad_clip_fraction',
     'grad_clip_scale_mean',
+    'grad_oversized_skipped_batches',
     'grad_backbone_norm',
     'grad_policy_head_norm',
     'grad_value_head_norm',

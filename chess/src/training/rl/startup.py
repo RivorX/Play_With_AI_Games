@@ -9,6 +9,7 @@ from src.model import (
     resolve_model_spec,
     transfer_matching_weights,
 )
+from src.training.optimizers import validate_optimizer_checkpoint
 from src.models.catalog import (
     load_checkpoint_metadata,
     print_model_table,
@@ -768,6 +769,9 @@ def apply_rl_startup_plan(
             )
 
         if start_mode == "resume":
+            optimizer_state = checkpoint.get("optimizer_state_dict")
+            if optimizer is not None and isinstance(optimizer_state, dict):
+                validate_optimizer_checkpoint(optimizer, optimizer_state)
             try:
                 model_state = checkpoint.get("model_state_dict")
                 if not isinstance(model_state, dict):
@@ -787,7 +791,6 @@ def apply_rl_startup_plan(
                     best_win_rate = checkpoint_score_rate
 
                 if optimizer is not None:
-                    optimizer_state = checkpoint.get("optimizer_state_dict")
                     if not isinstance(optimizer_state, dict):
                         raise KeyError("missing optimizer_state_dict for full resume")
                     optimizer.load_state_dict(optimizer_state)

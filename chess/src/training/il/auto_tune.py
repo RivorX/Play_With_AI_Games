@@ -13,6 +13,11 @@ import torch
 import yaml
 
 from src.common.torch_cache import configure_torch_compile_cache
+from src.training.optimizers import (
+    build_chess_optimizer,
+    normalize_normuon_axis,
+    normalize_optimizer_name,
+)
 
 try:
     from src.models.data.se_cnn_v9.helpers import ACTION_SIZE as DEFAULT_ACTION_SIZE
@@ -20,6 +25,7 @@ except Exception:
     DEFAULT_ACTION_SIZE = 1858
 
 from .loss import CombinedLoss
+from .optimizer import build_il_optimizer_param_groups
 from .objectives import (
     ILTrainingObjective,
     ILEvaluationObjective,
@@ -33,6 +39,7 @@ from src.training.il.trainer import (
     _prepare_il_aux_row_metadata,
     _task_gradient_probe_enabled,
 )
+from src.training.il.startup import resolve_il_normuon_axis
 from src.training.soft_policy import (
     legal_masked_soft_policy_loss_from_prepared,
     prepare_legal_masked_soft_policy_target,
@@ -40,8 +47,12 @@ from src.training.soft_policy import (
 
 
 AUTO_TUNE_ALGO_VERSION = 11
-V10_AUTOTUNE_CACHE_TAG = "v10-silu-repvgg-joint-il-objective-soft128-v5-bf16pool"
+V10_AUTOTUNE_CACHE_TAG = "v10-silu-repvgg-joint-il-objective-soft128-v6-optimizer-groups"
+MUON_AUTOTUNE_CACHE_TAG = "muon-batched-newton-schulz-v1"
+NORMUON_AUTOTUNE_CACHE_TAG = "normuon-rowwise-rms-v1"
+NORMUON_COLUMN_AUTOTUNE_CACHE_TAG = "normuon-column-axis-v1"
 V10_IL_LR_PROBE_PROFILE = "main-policy-preclip-guard-production-clip-rng-centered-ce-v2"
+V10_WSD_IL_LR_PROBE_PROFILE = "wsd-paired-candidates-tail-mean-main-policy-v1"
 IL_TASK_GRADIENT_CACHE_PROFILE = "joint-objective-separate-donation-off-diagnostic-v2"
 IL_NO_TASK_GRADIENT_CACHE_PROFILE = "joint-objective-no-retained-gradient-v1"
 IL_STATIC_COMPILE_CACHE_PROFILE = "fixed-batch-drop-incomplete-v1"
@@ -87,16 +98,36 @@ def _fmt_gib(num_bytes):
     return f"{(float(num_bytes) / (1024.0 ** 3)):.2f} GiB"
 
 
-def build_model_hash(config):
+def build_model_hash(config, optimizer_name=None, normuon_axis=None):
     """Build model hash used to cache auto-tuned IL hyperparameters."""
     model_cfg = dict(config.get("model", {}) or {})
+    inferred_il_policy = optimizer_name is None
+    if optimizer_name is None:
+        optimizer_name = (config.get("imitation_learning", {}) or {}).get("optimizer", "adamw")
+    optimizer_name = normalize_optimizer_name(optimizer_name)
+    if normuon_axis is None and inferred_il_policy:
+        normuon_axis = resolve_il_normuon_axis(config, optimizer_name)
+    normuon_axis = normalize_normuon_axis(normuon_axis)
     architecture_id = str(model_cfg.get("architecture_id", "")).strip().lower()
     is_v10 = architecture_id == "nested_cnn_v10"
     # Optional manual override from config.
     manual_hash = str(model_cfg.get("hash", "")).strip()
+    optimizer_cache_tag = {
+        "muon": MUON_AUTOTUNE_CACHE_TAG,
+        "normuon": NORMUON_AUTOTUNE_CACHE_TAG,
+    }.get(optimizer_name)
+    normuon_axis_cache_tag = (
+        NORMUON_COLUMN_AUTOTUNE_CACHE_TAG
+        if optimizer_name == "normuon" and normuon_axis == "column"
+        else None
+    )
     if manual_hash:
         if is_v10:
-            return f"{manual_hash}:{V10_AUTOTUNE_CACHE_TAG}"
+            manual_hash = f"{manual_hash}:{V10_AUTOTUNE_CACHE_TAG}"
+        if optimizer_cache_tag:
+            manual_hash = f"{manual_hash}:{optimizer_cache_tag}"
+        if normuon_axis_cache_tag:
+            manual_hash = f"{manual_hash}:{normuon_axis_cache_tag}"
         return manual_hash
 
     # Exclude runtime-only fields from hash.
@@ -106,6 +137,10 @@ def build_model_hash(config):
     # action-conditioned reply paths. Include their profile in the cache key.
     if is_v10:
         model_cfg["_auto_tune_training_probe"] = V10_AUTOTUNE_CACHE_TAG
+    if optimizer_cache_tag:
+        model_cfg["_optimizer_probe_profile"] = optimizer_cache_tag
+    if normuon_axis_cache_tag:
+        model_cfg["_normuon_axis_probe"] = normuon_axis_cache_tag
     payload = json.dumps(model_cfg, sort_keys=True, ensure_ascii=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -665,49 +700,35 @@ def _clear_probe_state(model, device):
         torch.cuda.empty_cache()
 
 
-def _build_adamw_optimizer(model, lr, weight_decay, fused_preferred):
-    named_parameters = list(model.named_parameters())
-    beta_parameters = [
-        parameter
-        for name, parameter in named_parameters
-        if name.endswith(".beta")
-    ]
-    if beta_parameters:
-        beta_ids = {id(parameter) for parameter in beta_parameters}
-        regular_parameters = [
-            parameter
-            for _, parameter in named_parameters
-            if id(parameter) not in beta_ids
-        ]
-        parameters = []
-        if regular_parameters:
-            parameters.append(
-                {"params": regular_parameters, "weight_decay": float(weight_decay)}
+def _build_il_probe_optimizer(model, config, lr, weight_decay, fused_preferred, optimizer_name):
+    probe_model = _unwrap_probe_model(model)
+    model_cfg = dict(getattr(probe_model, "model_config", {}) or {})
+    il_cfg = config.get("imitation_learning", {}) or {}
+    param_groups = build_il_optimizer_param_groups(
+        probe_model.named_parameters(),
+        lr,
+        _safe_float(il_cfg.get("value_head_lr_factor"), 1.0),
+        no_decay_bias_norm=bool(
+            model_cfg.get(
+                "optimizer_no_decay_bias_norm",
+                (config.get("model", {}) or {}).get("optimizer_no_decay_bias_norm", False),
             )
-        parameters.append({"params": beta_parameters, "weight_decay": 0.0})
-    else:
-        # Preserve the original one-group optimizer for V9; current V10 has beta parameters.
-        parameters = [parameter for _, parameter in named_parameters]
-    try:
-        return torch.optim.AdamW(
-            parameters,
-            lr=lr,
-            weight_decay=weight_decay,
-            fused=fused_preferred,
+        ),
+    )
+    optimizer_kwargs = {}
+    if optimizer_name == "normuon":
+        optimizer_kwargs["normuon_axis"] = resolve_il_normuon_axis(
+            config, optimizer_name
         )
-    except TypeError:
-        return torch.optim.AdamW(
-            parameters,
-            lr=lr,
-            weight_decay=weight_decay,
-        )
-    except RuntimeError:
-        return torch.optim.AdamW(
-            parameters,
-            lr=lr,
-            weight_decay=weight_decay,
-            fused=False,
-        )
+    return build_chess_optimizer(
+        model,
+        param_groups,
+        optimizer_name=optimizer_name,
+        lr=lr,
+        weight_decay=weight_decay,
+        fused=fused_preferred,
+        **optimizer_kwargs,
+    )
 
 
 def _build_synthetic_batch(
@@ -1422,6 +1443,9 @@ def _probe_peak_bytes(
 
     amp_dtype = torch.bfloat16 if use_bfloat16 else torch.float16
     fused_adamw = bool(device.type == "cuda" and torch.cuda.is_available())
+    optimizer_name = normalize_optimizer_name(
+        (config.get("imitation_learning", {}) or {}).get("optimizer", "adamw")
+    )
     v10_training_aux = _supports_training_aux_probe(model)
     criterion = CombinedLoss(
         config,
@@ -1449,11 +1473,13 @@ def _probe_peak_bytes(
     try:
         model.train()
         _clear_probe_state(model, device)
-        probe_optimizer = _build_adamw_optimizer(
+        probe_optimizer = _build_il_probe_optimizer(
             model=model,
+            config=config,
             lr=0.0,
             weight_decay=0.0,
             fused_preferred=fused_adamw,
+            optimizer_name=optimizer_name,
         )
         torch.cuda.reset_peak_memory_stats(device)
         torch.cuda.synchronize(device)
@@ -1908,7 +1934,7 @@ def _count_trainable_params(model):
     return int(sum(param.numel() for param in model.parameters() if param.requires_grad))
 
 
-def _build_lr_test_candidates(config):
+def _build_lr_test_candidates(config, configured_lr=None, *, include_configured=False):
     auto_cfg = _get_auto_tune_cfg(config)
 
     manual = auto_cfg.get("lr_test_candidates")
@@ -1919,7 +1945,12 @@ def _build_lr_test_candidates(config):
             if value > 0:
                 values.append(float(value))
         if values:
-            return sorted(set(values))
+            candidates = sorted(set(values))
+            if include_configured:
+                candidates = sorted(
+                    set(_clamp_learning_rate(value, auto_cfg)[0] for value in candidates)
+                )
+            return candidates
 
     lr_min = _safe_float(auto_cfg.get("lr_test_min"), 8e-5)
     lr_max = _safe_float(auto_cfg.get("lr_test_max"), 1.2e-3)
@@ -1934,15 +1965,93 @@ def _build_lr_test_candidates(config):
     points = max(3, min(12, points))
 
     if abs(lr_max - lr_min) < 1e-12:
-        return [float(lr_min)]
+        candidates = [float(lr_min)]
+    else:
+        candidates = torch.logspace(
+            math.log10(lr_min),
+            math.log10(lr_max),
+            steps=points,
+            dtype=torch.float64,
+        ).tolist()
+        candidates = [float(v) for v in candidates]
 
-    values = torch.logspace(
-        math.log10(lr_min),
-        math.log10(lr_max),
-        steps=points,
-        dtype=torch.float64,
-    ).tolist()
-    return [float(v) for v in values]
+    if include_configured and configured_lr is not None and candidates:
+        configured_candidate = _clamp_learning_rate(configured_lr, auto_cfg)[0]
+        if len(candidates) <= 2:
+            candidates = sorted(set([*candidates, configured_candidate]))
+        else:
+            # Keep the generated grid budget and its endpoints while making
+            # the configured base an exact, measured candidate.
+            interior_index = min(
+                range(1, len(candidates) - 1),
+                key=lambda index: abs(
+                    math.log(max(candidates[index], 1e-30))
+                    - math.log(max(configured_candidate, 1e-30))
+                ),
+            )
+            candidates[interior_index] = configured_candidate
+
+    if include_configured:
+        candidates = sorted(
+            set(_clamp_learning_rate(value, auto_cfg)[0] for value in candidates)
+        )
+    return candidates
+
+
+def _is_v10_wsd_lr_probe(config):
+    model_cfg = config.get("model", {}) or {}
+    il_cfg = config.get("imitation_learning", {}) or {}
+    return (
+        str(model_cfg.get("architecture_id", "")).strip().lower() == "nested_cnn_v10"
+        and str(il_cfg.get("scheduler", "cosine")).strip().lower() == "wsd"
+    )
+
+
+def _v10_lr_probe_profile(config):
+    if not _is_v10_wsd_lr_probe(config):
+        return V10_IL_LR_PROBE_PROFILE
+    return V10_WSD_IL_LR_PROBE_PROFILE
+
+
+def _select_v10_wsd_lr_candidate(stable_entries, configured_lr, score_tolerance):
+    """Rank short paired probes conservatively; this is not a validation metric."""
+    if not stable_entries:
+        return None, [], "fallback_config_unverified"
+
+    best_entry = max(stable_entries, key=lambda entry: float(entry["score"]))
+    best_score = float(best_entry["score"])
+    near_best = [
+        entry
+        for entry in stable_entries
+        if float(entry["score"]) >= best_score - float(score_tolerance)
+    ]
+    configured_entry = next(
+        (
+            entry
+            for entry in stable_entries
+            if math.isclose(
+                float(entry["lr"]), float(configured_lr), rel_tol=1e-9, abs_tol=1e-15
+            )
+        ),
+        None,
+    )
+    if configured_entry is not None and configured_entry in near_best:
+        return configured_entry, near_best, "configured_base_near_best"
+
+    if len(near_best) == 1:
+        reason = "only_stable_candidate" if len(stable_entries) == 1 else "materially_better_candidate"
+        return near_best[0], near_best, reason
+    if len(near_best) == len(stable_entries):
+        return (
+            min(near_best, key=lambda entry: float(entry["lr"])),
+            near_best,
+            "weak_evidence_smallest_near_best",
+        )
+    return (
+        min(near_best, key=lambda entry: float(entry["lr"])),
+        near_best,
+        "smallest_near_best",
+    )
 
 
 def _snapshot_model_state_cpu(model):
@@ -1965,6 +2074,7 @@ def _restore_probe_rng_state(state, device):
 def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use_amp, use_bfloat16):
     """Find LR by short range test (multiple short train steps on synthetic batches)."""
     auto_cfg = _get_auto_tune_cfg(config)
+    v10_wsd_lr_probe = _is_v10_wsd_lr_probe(config)
     lr_test_enabled = _safe_bool(auto_cfg.get("lr_test_enabled"), True)
     if not lr_test_enabled:
         selected_lr, _, _ = _clamp_learning_rate(configured_lr, auto_cfg)
@@ -1977,7 +2087,11 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
         }
         return float(selected_lr), lr_factor, "config", lr_meta
 
-    lr_candidates = _build_lr_test_candidates(config)
+    lr_candidates = _build_lr_test_candidates(
+        config,
+        configured_lr=configured_lr,
+        include_configured=v10_wsd_lr_probe,
+    )
     test_steps = _safe_int(auto_cfg.get("lr_test_steps"), 5)
     test_steps_cap = _safe_int(auto_cfg.get("lr_test_steps_cap"), 20)
     test_steps_cap = max(3, min(50, test_steps_cap))
@@ -1994,6 +2108,7 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
     il_cfg = config.get("imitation_learning", {}) or {}
     weight_decay = _safe_float(il_cfg.get("weight_decay"), 0.0)
     fused_adamw = bool(device.type == "cuda" and torch.cuda.is_available())
+    optimizer_name = normalize_optimizer_name(il_cfg.get("optimizer", "adamw"))
     v10_training_aux = _supports_training_aux_probe(model)
     v10_main_policy_guard = (
         str((config.get("model", {}) or {}).get("architecture_id", "")).strip().lower()
@@ -2013,6 +2128,19 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
     best_entry = None
     lr_test_results = []
     consecutive_clearly_worse = 0
+    configured_base_candidate = (
+        _clamp_learning_rate(configured_lr, auto_cfg)[0]
+        if v10_wsd_lr_probe
+        else None
+    )
+    configured_base_in_grid = bool(
+        v10_wsd_lr_probe
+        and any(
+            math.isclose(float(candidate), configured_base_candidate, rel_tol=1e-9, abs_tol=1e-15)
+            for candidate in lr_candidates
+        )
+    )
+    configured_base_attempted = False
 
     try:
         model.train()
@@ -2023,6 +2151,8 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
             last_loss = None
             first_main_policy_loss = None
             last_main_policy_loss = None
+            probe_loss_values = []
+            probe_main_policy_values = []
             steps_done = 0
             mean_loss = 0.0
             predictions = None
@@ -2037,11 +2167,13 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
                     _restore_probe_rng_state(baseline_rng_state, device)
                 model.load_state_dict(baseline_state, strict=True)
                 _clear_probe_state(model, device)
-                optimizer = _build_adamw_optimizer(
+                optimizer = _build_il_probe_optimizer(
                     model=model,
+                    config=config,
                     lr=float(lr),
                     weight_decay=weight_decay,
                     fused_preferred=fused_adamw,
+                    optimizer_name=optimizer_name,
                 )
                 if device.type == "cuda":
                     device_idx = device.index
@@ -2106,12 +2238,16 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
                     if first_loss is None:
                         first_loss = loss_value
                     last_loss = loss_value
+                    if v10_wsd_lr_probe:
+                        probe_loss_values.append(loss_value)
                     if not v10_main_policy_guard:
                         mean_loss += loss_value
                     if v10_main_policy_guard:
                         if first_main_policy_loss is None:
                             first_main_policy_loss = main_policy_loss_value
                         last_main_policy_loss = main_policy_loss_value
+                        if v10_wsd_lr_probe:
+                            probe_main_policy_values.append(main_policy_loss_value)
 
                     if v10_main_policy_guard and (
                         loss_value > (first_loss * 1.8)
@@ -2162,6 +2298,24 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
                 stable = False
 
             score = float(improvement)
+            tail_mean_loss = None
+            tail_mean_main_policy_loss = None
+            main_policy_improvement = None
+            if v10_wsd_lr_probe and stable and len(probe_loss_values) >= 3:
+                tail_count = min(3, len(probe_loss_values) - 1)
+                tail_mean_loss = sum(probe_loss_values[-tail_count:]) / tail_count
+                tail_mean_main_policy_loss = (
+                    sum(probe_main_policy_values[-tail_count:]) / tail_count
+                )
+                improvement = (first_loss - tail_mean_loss) / max(abs(first_loss), 1e-6)
+                main_policy_improvement = (
+                    (first_main_policy_loss - tail_mean_main_policy_loss)
+                    / max(abs(first_main_policy_loss), 1e-6)
+                )
+                # Rank with equal weight on the full training objective and the
+                # deployment main-policy objective, both measured on the same
+                # deterministic synthetic batch sequence.
+                score = 0.5 * (float(improvement) + float(main_policy_improvement))
             if not stable:
                 score -= 1.0
 
@@ -2177,12 +2331,29 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
                 "last_main_policy_loss": (
                     None if last_main_policy_loss is None else float(last_main_policy_loss)
                 ),
+                "tail_mean_loss": (
+                    None if tail_mean_loss is None else float(tail_mean_loss)
+                ),
+                "tail_mean_main_policy_loss": (
+                    None
+                    if tail_mean_main_policy_loss is None
+                    else float(tail_mean_main_policy_loss)
+                ),
                 "mean_loss": None if not math.isfinite(mean_loss) else float(mean_loss),
                 "improvement": float(improvement),
+                "main_policy_improvement": (
+                    None
+                    if main_policy_improvement is None
+                    else float(main_policy_improvement)
+                ),
                 "score": float(score),
                 "failure_reason": failure_reason,
             }
             lr_test_results.append(entry)
+            if configured_base_in_grid and math.isclose(
+                float(lr), float(configured_base_candidate), rel_tol=1e-9, abs_tol=1e-15
+            ):
+                configured_base_attempted = True
 
             if stable and (best_entry is None or entry["score"] > best_entry["score"]):
                 best_entry = entry
@@ -2204,6 +2375,7 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
                 if (
                     len(lr_test_results) >= early_stop_min_candidates
                     and consecutive_clearly_worse >= early_stop_patience
+                    and (not configured_base_in_grid or configured_base_attempted)
                 ):
                     break
     finally:
@@ -2229,7 +2401,20 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
     selection_reason = "best_score"
     near_best_entries = []
 
-    if best_entry is not None and stable_entries:
+    if v10_wsd_lr_probe:
+        selected_entry, near_best_entries, selection_reason = (
+            _select_v10_wsd_lr_candidate(
+                stable_entries=stable_entries,
+                configured_lr=_clamp_learning_rate(configured_lr, auto_cfg)[0],
+                score_tolerance=score_tolerance,
+            )
+        )
+        best_entry = (
+            max(stable_entries, key=lambda entry: float(entry["score"]))
+            if stable_entries
+            else None
+        )
+    elif best_entry is not None and stable_entries:
         best_score = float(best_entry["score"])
         near_best_entries = [
             entry
@@ -2290,6 +2475,11 @@ def _select_learning_rate(model, config, configured_lr, tuned_batch, device, use
         "non_improving_drift_max": float(max_non_improving_drift),
         "flat_max_factor": float(flat_max_factor),
         "prefer_high_lr_within_tolerance": bool(prefer_high_lr),
+        "score_method": (
+            "paired_start_vs_tail_mean_combined_and_main_policy"
+            if v10_wsd_lr_probe
+            else "first_vs_last"
+        ),
         "model_params_millions": float(_count_trainable_params(model) / 1e6),
     }
     if v10_main_policy_guard and best_entry is None:
@@ -2363,6 +2553,9 @@ def resolve_il_hyperparameters(
     Returns dict with selected values and source metadata.
     """
     il_cfg = config.setdefault("imitation_learning", {})
+    optimizer_name = normalize_optimizer_name(il_cfg.get("optimizer", "adamw"))
+    il_cfg["optimizer"] = optimizer_name
+    normuon_axis = resolve_il_normuon_axis(config, optimizer_name)
     configured_batch = max(1, _safe_int(il_cfg.get("batch_size"), 1024))
     configured_lr = _safe_float(il_cfg.get("learning_rate"), 5e-4)
     if configured_lr <= 0:
@@ -2379,12 +2572,18 @@ def resolve_il_hyperparameters(
         == "nested_cnn_v10"
     )
 
-    model_hash = build_model_hash(config)
+    model_hash = build_model_hash(
+        config,
+        optimizer_name=optimizer_name,
+        normuon_axis=normuon_axis,
+    )
 
     result = {
         "algo_version": AUTO_TUNE_ALGO_VERSION,
         "mode": selected_mode,
         "source": "config",
+        "optimizer_policy": optimizer_name,
+        "normuon_axis": normuon_axis,
         "batch_size": configured_batch,
         "learning_rate": configured_lr,
         "model_hash": model_hash,
@@ -2406,7 +2605,8 @@ def resolve_il_hyperparameters(
         il_cfg["learning_rate"] = configured_lr
         print(
             "IL hyperparameters: using config values "
-            f"(batch_size={configured_batch}, learning_rate={configured_lr:.6g})."
+            f"(optimizer={optimizer_name}, batch_size={configured_batch}, "
+            f"learning_rate={configured_lr:.6g})."
         )
         return result
 
@@ -2484,7 +2684,7 @@ def resolve_il_hyperparameters(
             else None
         ),
         expected_lr_probe_profile=(
-            V10_IL_LR_PROBE_PROFILE if v10_il_probe else None
+            _v10_lr_probe_profile(config) if v10_il_probe else None
         ),
         expected_memory_safety_profile=IL_MEMORY_SAFETY_CACHE_PROFILE,
         require_estimated_peak=True,
@@ -2691,6 +2891,8 @@ def resolve_il_hyperparameters(
     device_entry.update(
         {
             "model_hash": model_hash,
+            "optimizer_policy": optimizer_name,
+            "normuon_axis": normuon_axis,
             "device_key": device_key,
             "device_name": torch.cuda.get_device_name(device),
             "dedicated_vram_bytes": int(dedicated_vram_bytes),
@@ -2711,6 +2913,8 @@ def resolve_il_hyperparameters(
 
     profile_payload = {
         "runtime_profile": probe_profile,
+        "optimizer_policy": optimizer_name,
+        "normuon_axis": normuon_axis,
         "batch_size": int(tuned_batch),
         "learning_rate": float(tuned_lr),
         "algo_version": AUTO_TUNE_ALGO_VERSION,
@@ -2738,7 +2942,7 @@ def resolve_il_hyperparameters(
     profile_payload["task_gradient_probe_profile"] = task_gradient_probe_profile
     profile_payload["memory_safety_profile"] = IL_MEMORY_SAFETY_CACHE_PROFILE
     if v10_il_probe:
-        profile_payload["lr_probe_profile"] = V10_IL_LR_PROBE_PROFILE
+        profile_payload["lr_probe_profile"] = _v10_lr_probe_profile(config)
     if probe_profile == "compiled":
         profile_payload["static_compile_profile"] = IL_STATIC_COMPILE_CACHE_PROFILE
 
@@ -2759,6 +2963,8 @@ def resolve_il_hyperparameters(
     result.update(
         {
             "source": "auto-new",
+            "optimizer_policy": optimizer_name,
+            "normuon_axis": normuon_axis,
             "batch_size": int(tuned_batch),
             "learning_rate": float(tuned_lr),
             "cache_hit": False,
@@ -2793,11 +2999,13 @@ def resolve_rl_hyperparameters(config, model, device, base_dir, runtime_profile=
         runtime_profile = "eager"
     requested_profile = _normalize_runtime_profile(runtime_profile)
 
-    model_hash = build_model_hash(config)
+    optimizer_name = normalize_optimizer_name(rl_cfg.get("optimizer", "adamw"))
+    model_hash = build_model_hash(config, optimizer_name=optimizer_name)
 
     result = {
         "algo_version": AUTO_TUNE_ALGO_VERSION,
         "source": "config",
+        "optimizer_policy": optimizer_name,
         "batch_size": configured_batch,
         "learning_rate": configured_lr,
         "model_hash": model_hash,

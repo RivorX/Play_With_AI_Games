@@ -83,7 +83,6 @@ if not _is_spawned_worker_process():
     # dependencies. Skip the training coordinator, replay, evaluation, and
     # plotting import graph in every spawned worker process.
     import torch
-    import torch.optim as optim
     import torch.multiprocessing as mp
     import numpy as np
     from tqdm import tqdm
@@ -104,6 +103,11 @@ if not _is_spawned_worker_process():
         save_checkpoint,
     )
     from src.models.checkpoints import restore_rng_state
+    from src.training.optimizers import (
+        build_chess_optimizer,
+        is_muon_optimizer,
+        normalize_optimizer_name,
+    )
     from src.game import backend as chess
     from src.mcts.native import get_native_mcts
 
@@ -1400,7 +1404,7 @@ def _print_rl_startup_plan(
             "learning",
             f"batch {int(rl_cfg.get('batch_size', 0)):,} | lr {float(rl_cfg.get('learning_rate', 0.0)):.2e} "
             f"| {train_schedule} | direct policy CE + final WDL CE "
-            f"| AdamW uniform LR",
+            f"| {str(rl_cfg.get('optimizer', 'adamw')).upper()} uniform LR",
         ),
         (
             "evaluation",
@@ -5689,6 +5693,10 @@ def main(argv=None):
             "model.architecture_id override or select its matching profile."
         )
     initial_rl_cfg = config.get('reinforcement_learning', {}) or {}
+    rl_optimizer_name = normalize_optimizer_name(
+        initial_rl_cfg.get('optimizer', 'adamw')
+    )
+    initial_rl_cfg['optimizer'] = rl_optimizer_name
     pause_after_iteration = _validate_pause_after_iteration(
         args.pause_after_iteration,
         initial_rl_cfg.get('iterations', 0),
@@ -5996,6 +6004,13 @@ def main(argv=None):
     config['model'] = {**config.get('model', {}), 'print_summary': False}
     model = create_model(config).to(device)
     model = model.to(memory_format=torch.channels_last)
+    if (
+        is_muon_optimizer(rl_optimizer_name)
+        and getattr(model, 'architecture_id', None) != 'nested_cnn_v10'
+    ):
+        raise ValueError(
+            "RL Muon is currently supported only for the nested_cnn_v10 architecture."
+        )
 
     resolve_rl_hyperparameters(
         config=config,
@@ -6079,11 +6094,19 @@ def main(argv=None):
         config['reinforcement_learning'],
         config['reinforcement_learning']['learning_rate'],
     )
-    optimizer = optim.AdamW(
-        rl_optimizer_groups,
-        lr=config['reinforcement_learning']['learning_rate'],
-        fused=True if torch.cuda.is_available() else False
+    rl_optimizer_name = normalize_optimizer_name(
+        config['reinforcement_learning'].get('optimizer', 'adamw')
     )
+    config['reinforcement_learning']['optimizer'] = rl_optimizer_name
+    optimizer = build_chess_optimizer(
+        model,
+        rl_optimizer_groups,
+        optimizer_name=rl_optimizer_name,
+        lr=config['reinforcement_learning']['learning_rate'],
+        weight_decay=config['reinforcement_learning'].get('weight_decay', 0.01),
+        fused=bool(torch.cuda.is_available()),
+    )
+    print(f"RL optimizer: {rl_optimizer_name.upper()}")
 
     scaler = torch.amp.GradScaler('cuda', enabled=use_amp)
 

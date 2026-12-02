@@ -1,6 +1,18 @@
 """IL checkpoint runtime-state helpers."""
 
 
+def should_update_best_monitor_checkpoint(
+    scheduler_name,
+    current_monitor_loss,
+    best_monitor_loss,
+    min_delta,
+):
+    """Use strict WSD best selection while preserving cosine's old threshold."""
+    if str(scheduler_name).strip().lower() == "wsd":
+        return float(current_monitor_loss) < float(best_monitor_loss)
+    return float(best_monitor_loss) - float(current_monitor_loss) > float(min_delta)
+
+
 def build_runtime_state(
     scheduler,
     scaler,
@@ -26,6 +38,9 @@ def build_runtime_state(
             pass
     if scheduler is not None:
         state["scheduler_state_dict"] = scheduler.state_dict()
+        state["il_scheduler_name"] = str(
+            getattr(scheduler, "scheduler_name", "cosine")
+        )
     if scaler is not None and scaler.is_enabled():
         state["scaler_state_dict"] = scaler.state_dict()
     return state

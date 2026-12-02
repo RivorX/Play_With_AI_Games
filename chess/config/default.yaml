@@ -15,6 +15,8 @@ project:
 # ------------------------------------------------------------------------------
 imitation_learning:
   # Core training
+  optimizer: "normuon"           # adamw, muon, or normuon (nested_cnn_v10 only)
+  normuon_axis: "column"          # row or column; applies only when optimizer=normuon
   epochs: 50
   batch_size: 8192              # fallback; auto-tune may override
   # IL data workers are separate from RL's shared hardware worker setting.
@@ -25,8 +27,13 @@ imitation_learning:
   drop_path_rate: 0.05
 
   # LR schedule
-  min_lr_ratio: 0.005
-  lr_plateau_decay: true
+  scheduler: "wsd"             # cosine or wsd
+  warmup_pct: 0.05             # fraction of epochs used for linear warmup
+  wsd_decay_fraction: 0.20     # length of WSD decay to zero, as a fraction of the epoch budget
+  wsd_min_stable_epochs: 15    # minimum completed stable epochs before plateau can start decay; 0 disables the gate
+  min_lr_ratio: 0.005          # cosine only
+  lr_plateau_decay: true       # cosine only
+  lr_plateau_patience: auto    # 5 validation epochs with max_patience: 8; 0 uses fixed WSD timing
 
   # Losses
   policy_loss_weight: 1.0
@@ -52,6 +59,7 @@ imitation_learning:
 # REINFORCEMENT LEARNING (RL)
 # ------------------------------------------------------------------------------
 reinforcement_learning:
+  optimizer: "adamw"            # adamw, muon, or normuon (nested_cnn_v10 only)
   # v10 whole-block DropPath maximum; its per-block schedule starts at zero.
   drop_path_rate: 0.02
   # Main run size.
@@ -120,7 +128,7 @@ reinforcement_learning:
     # measured three-pass replay contract and the existing dynamic batch.
     learning_rate: 0.00005
     weight_decay: 0.002
-    # One AdamW LR for the shared tower and every head. Task balance is defined
+    # One base LR for the shared tower and every head. Task balance is defined
     # only by the explicit losses below, so resume/new runs use the same contract.
     # The measured pre-clip norm in rl33 stayed around 0.76-0.98, so 0.5
     # attenuated every optimizer step to only 51-66% of its intended size.
