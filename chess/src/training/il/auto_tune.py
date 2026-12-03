@@ -952,12 +952,18 @@ def _v10_probe_loss(
     base_model = _unwrap_probe_model(model)
     model_cfg = dict(getattr(base_model, "model_config", {}) or {})
     soft_weight = float(model_cfg.get("soft_policy_loss_weight", 0.25))
-    required = {"main", "bn"}
+    bn_weight = float(model_cfg.get("bn_head_loss_weight", 0.8))
+    include_bn_branch = bn_weight > 0.0
+    required = {"main"}
+    if include_bn_branch:
+        required.add("bn")
     if (
         soft_weight > 0.0
         and targets.get("_il_soft_policy_targets_present", False)
     ):
-        required.update({"soft_policy", "bn_soft_policy"})
+        required.add("soft_policy")
+        if include_bn_branch:
+            required.add("bn_soft_policy")
     missing = sorted(required.difference(training_outputs))
     if missing:
         raise TypeError(f"v10 auto-tune output is missing keys: {missing}")
@@ -972,12 +978,15 @@ def _v10_probe_loss(
     main_loss, main_parts = criterion(
         predictions(training_outputs["main"]), targets, include_scalar_metrics=True
     )
-    bn_loss, bn_parts = criterion(
-        predictions(training_outputs["bn"]),
-        targets,
-        include_scalar_metrics=False,
-    )
-    bn_weight = float(model_cfg.get("bn_head_loss_weight", 0.8))
+    if include_bn_branch:
+        bn_loss, bn_parts = criterion(
+            predictions(training_outputs["bn"]),
+            targets,
+            include_scalar_metrics=False,
+        )
+    else:
+        bn_loss = main_loss.new_zeros(())
+        bn_parts = main_parts
     reply_head_enabled = (
         str(model_cfg.get("reply_policy_head_id", ""))
         == "action_conditioned_spatial_v1"
@@ -1007,7 +1016,11 @@ def _v10_probe_loss(
             )
         row_count = int(targets["_il_soft_policy_row_count"])
         soft_logits = training_outputs["soft_policy"][:row_count]
-        bn_soft_logits = training_outputs["bn_soft_policy"][:row_count]
+        bn_soft_logits = (
+            training_outputs["bn_soft_policy"][:row_count]
+            if include_bn_branch
+            else None
+        )
         if row_count > 0:
             if row_indices is None:
                 sparse_target = (
@@ -1037,13 +1050,18 @@ def _v10_probe_loss(
             main_soft_loss, _, _ = legal_masked_soft_policy_loss_from_prepared(
                 soft_logits, prepared_soft_target
             )
-            bn_soft_loss, _, _ = legal_masked_soft_policy_loss_from_prepared(
-                bn_soft_logits, prepared_soft_target,
-            )
+            if include_bn_branch:
+                bn_soft_loss, _, _ = legal_masked_soft_policy_loss_from_prepared(
+                    bn_soft_logits, prepared_soft_target,
+                )
         else:
             main_soft_loss = soft_logits.sum()
-            bn_soft_loss = bn_soft_logits.sum()
-        soft_loss = main_soft_loss * main_weight + bn_soft_loss * bn_weight
+            if include_bn_branch:
+                bn_soft_loss = bn_soft_logits.sum()
+        if include_bn_branch:
+            soft_loss = main_soft_loss * main_weight + bn_soft_loss * bn_weight
+        else:
+            soft_loss = main_soft_loss
         objective_loss = objective_loss + soft_loss * soft_weight
         policy_objective = policy_objective + soft_loss * soft_weight
 
@@ -1159,6 +1177,9 @@ def _probe_training_loss(
             return_moves_left=True,
             return_training_aux=True,
             dropout_profile="il",
+            include_bn_branch=(
+                float(model_cfg.get("bn_head_loss_weight", 0.8)) > 0.0
+            ),
             **training_kwargs,
         )
         return _v10_probe_loss(
@@ -1542,24 +1563,30 @@ def _probe_peak_bytes(
                 loss.backward()
             gradient_check = None
             if v10_training_aux and batch_size == 1:
-                required_prefixes = [
-                    "training_trunk_bn.",
-                    "bn_policy_conv.",
-                    "bn_policy_global_bias.",
-                    "bn_policy_logits_conv.",
-                    "bn_value_conv.",
-                    "bn_value_norm_flat.",
-                    "bn_value_fc1.",
-                    "bn_value_fc2.",
-                    "bn_moves_left_fc1.",
-                    "bn_moves_left_norm.",
-                    "bn_moves_left_fc2.",
-                ]
+                probe_bn_enabled = float(
+                    probe_model_cfg.get("bn_head_loss_weight", 0.8)
+                ) > 0.0
+                required_prefixes = []
+                if probe_bn_enabled:
+                    required_prefixes.extend(
+                        (
+                            "training_trunk_bn.",
+                            "bn_policy_conv.",
+                            "bn_policy_global_bias.",
+                            "bn_policy_logits_conv.",
+                            "bn_value_conv.",
+                            "bn_value_norm_flat.",
+                            "bn_value_fc1.",
+                            "bn_value_fc2.",
+                            "bn_moves_left_fc1.",
+                            "bn_moves_left_norm.",
+                            "bn_moves_left_fc2.",
+                        )
+                    )
                 if float(probe_model_cfg.get("soft_policy_loss_weight", 0.25)) > 0.0:
-                    required_prefixes.extend((
-                        "bn_soft_policy_logits_conv.",
-                        "soft_policy_logits_conv.",
-                    ))
+                    if probe_bn_enabled:
+                        required_prefixes.append("bn_soft_policy_logits_conv.")
+                    required_prefixes.append("soft_policy_logits_conv.")
                 if (
                     str(probe_model_cfg.get("reply_policy_head_id", ""))
                     == "action_conditioned_spatial_v1"

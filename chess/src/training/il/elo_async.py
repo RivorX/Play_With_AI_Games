@@ -11,7 +11,11 @@ from pathlib import Path
 import torch
 
 from src.model import create_model, normalize_state_dict_keys
-from src.evaluation.elo_runner import run_elo_check
+from src.evaluation.elo_runner import (
+    elo_inconclusive_lines,
+    elo_rating_method_line,
+    run_elo_check,
+)
 
 
 def _resolve_async_device(main_device, configured_value):
@@ -281,9 +285,12 @@ class ILEloCoordinator:
                         ci95=elo_result.get("elo_ci95"),
                     )
                     print(f"     [async] Epoch {result_epoch} Estimated Elo: {estimated_elo}")
+                    method_line = elo_rating_method_line(elo_result, indent="       ")
+                    if method_line:
+                        print(method_line)
                     if elo_result.get("elo_std_error") is not None:
                         ci = elo_result.get("elo_ci95")
-                        ci_str = f", 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
+                        ci_str = f", approx. 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
                         ladder = "adaptive" if elo_result.get("adaptive") else "fixed"
                         print(f"       uncertainty: ±{elo_result['elo_std_error']} Elo SE{ci_str} ({ladder} ladder)")
                     for lvl, res in sorted(elo_result.get("results", {}).items()):
@@ -298,6 +305,8 @@ class ILEloCoordinator:
                         f"     [async] Elo failed for epoch {result_epoch}: "
                         f"{elo_result['error']} ({self._inconclusive_detail(elo_result)})"
                     )
+                    for line in elo_inconclusive_lines(elo_result, indent="       "):
+                        print(line)
                 elif elo_result.get("cancelled"):
                     self._append_async_event(payload, "cancelled", elo_result)
                     print(f"     [async] Elo cancelled for epoch {result_epoch}.")
@@ -307,10 +316,9 @@ class ILEloCoordinator:
                     print(f"     [async] Elo skipped for epoch {result_epoch}: {reason}")
                 else:
                     self._append_async_event(payload, "inconclusive", elo_result)
-                    print(
-                        f"     [async] Epoch {result_epoch} Elo estimation: inconclusive "
-                        f"({self._inconclusive_detail(elo_result)})"
-                    )
+                    print(f"     [async] Epoch {result_epoch} Elo: no official point rating")
+                    for line in elo_inconclusive_lines(elo_result, indent="       "):
+                        print(line)
 
             if self.worker_epoch == result_epoch:
                 self._clear_finished_worker()
@@ -469,9 +477,12 @@ class ILEloCoordinator:
         if estimated_elo is not None:
             self.last_estimated_elo = float(estimated_elo)
             print(f"     Estimated Elo: {estimated_elo}")
+            method_line = elo_rating_method_line(elo_result, indent="       ")
+            if method_line:
+                print(method_line)
             if elo_result.get("elo_std_error") is not None:
                 ci = elo_result.get("elo_ci95")
-                ci_str = f", 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
+                ci_str = f", approx. 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
                 ladder = "adaptive" if elo_result.get("adaptive") else "fixed"
                 print(f"       uncertainty: ±{elo_result['elo_std_error']} Elo SE{ci_str} ({ladder} ladder)")
             for lvl, res in sorted(elo_result.get("results", {}).items()):
@@ -480,7 +491,9 @@ class ILEloCoordinator:
                 print(f"       vs SF {lvl}: {score_str} (score: {res['score']:.0%}, n={games})")
             print(f"       time {elo_result['total_time']:.1f}s ({elo_result['total_games']} games)")
         elif "error" not in elo_result and not elo_result.get("skipped"):
-            print("     Elo estimation: inconclusive")
+            print("     Elo estimation: no official point rating")
+            for line in elo_inconclusive_lines(elo_result, indent="       "):
+                print(line)
         return estimated_elo
 
     def shutdown(self, interrupted=False):

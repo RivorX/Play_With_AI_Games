@@ -70,10 +70,11 @@ def sparse_policy_cross_entropy(
     sparse_loss = log_partition * log_partition_weight - (
         target_logits * contributing_values
     ).sum(dim=1) / safe_target_mass
-    fallback_indices = target_policy_indices[:, 0].clamp(0, num_classes - 1)
-    fallback_loss = log_partition - centered_logits.gather(
-        1, fallback_indices.unsqueeze(1)
-    ).squeeze(1)
+    # ``safe_indices`` already contains the clamped first target, and
+    # ``target_logits`` has gathered all sparse targets above. Reuse its first
+    # column for rows with no valid target mass instead of issuing a second
+    # gather from the same logits.
+    fallback_loss = log_partition - target_logits[:, 0]
     sparse_loss = torch.where(has_mass, sparse_loss, fallback_loss)
     smoothing = max(0.0, min(0.5, float(label_smoothing or 0.0)))
     if smoothing > 0.0:

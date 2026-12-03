@@ -71,6 +71,92 @@ def ask_resume_additional_epochs(completed_epochs, default_additional):
         print("Invalid value. Enter an integer >= 0.")
 
 
+_WSD_RESUME_SETTING_KEYS = (
+    "total_epochs",
+    "warmup_pct",
+    "decay_fraction",
+    "plateau_patience",
+    "min_stable_epochs",
+    "min_delta",
+)
+
+
+def ask_il_wsd_resume_schedule_choice(
+    saved_settings,
+    current_settings,
+    *,
+    input_fn=None,
+    interactive=None,
+):
+    """Choose whether a resume keeps saved WSD settings or adopts current settings."""
+    saved_settings = dict(saved_settings or {})
+    current_settings = dict(current_settings or {})
+    differences = [
+        key
+        for key in _WSD_RESUME_SETTING_KEYS
+        if saved_settings.get(key) is not None
+        and current_settings.get(key) is not None
+        and not _wsd_setting_values_equal(
+            key, saved_settings.get(key), current_settings.get(key)
+        )
+    ]
+    if not differences:
+        return "saved"
+    if interactive is None:
+        interactive = bool(sys.stdin.isatty() and sys.stdout.isatty())
+    if not interactive:
+        return "saved"
+
+    def _format_settings(settings):
+        warmup = settings.get("warmup_pct")
+        decay = settings.get("decay_fraction")
+        try:
+            phase_mix = (
+                f"warmup/stable/decay="
+                f"{float(warmup) * 100:g}%/"
+                f"{max(0.0, 1.0 - float(warmup) - float(decay)) * 100:g}%/"
+                f"{float(decay) * 100:g}%"
+            )
+        except (TypeError, ValueError, OverflowError):
+            phase_mix = f"warmup={warmup}, decay={decay}"
+        return (
+            f"epochs={settings.get('total_epochs')}, "
+            f"{phase_mix}, "
+            f"plateau patience={settings.get('plateau_patience')}, "
+            f"minimum stable={settings.get('min_stable_epochs')}, "
+            f"min_delta={settings.get('min_delta')}"
+        )
+
+    print("\nSaved and current WSD resume settings differ:")
+    print(f"  Checkpoint: {_format_settings(saved_settings)}")
+    print(f"  Current:    {_format_settings(current_settings)}")
+    print("1) Keep checkpoint settings (default)")
+    print("2) Use current config for future epochs")
+    input_fn = input_fn or input
+    while True:
+        try:
+            choice = input_fn("Choose [1/2] (default 1): ").strip().lower()
+        except EOFError:
+            return "saved"
+        if choice in {"", "1", "saved", "checkpoint"}:
+            return "saved"
+        if choice in {"2", "current", "config"}:
+            return "current"
+        print("Invalid choice. Enter 1, 2, or press Enter for default.")
+
+
+def _wsd_setting_values_equal(key, saved, current):
+    if key in {"total_epochs", "plateau_patience", "min_stable_epochs"}:
+        try:
+            return int(saved) == int(current)
+        except (TypeError, ValueError, OverflowError):
+            return saved == current
+    try:
+        return float(saved) == float(current)
+    except (TypeError, ValueError, OverflowError):
+        return saved == current
+
+
 def ask_il_architecture(available_profiles, default_architecture=None, input_fn=None, interactive=None):
     """Choose a loadable IL architecture, defaulting safely outside a TTY."""
     profiles = dict(available_profiles or {})
@@ -538,13 +624,44 @@ def _build_checkpoint_catalog(candidates, model, device, base_dir):
         entry["il_scheduler_name"] = normalize_il_scheduler_name(scheduler_name)
         if entry["il_scheduler_name"] == "wsd":
             entry["scheduler_total_epochs"] = scheduler_state.get("total_epochs")
+            entry["scheduler_wsd_settings"] = {
+                key: scheduler_state.get(key)
+                for key in _WSD_RESUME_SETTING_KEYS
+            }
             entry["scheduler_remaining_cooldown"] = scheduler_state.get(
                 "remaining_cooldown_epochs"
             )
+            if entry["scheduler_remaining_cooldown"] is None:
+                try:
+                    active_decay_start = scheduler_state.get(
+                        "actual_decay_start_epoch"
+                    )
+                    if active_decay_start is None:
+                        active_decay_start = scheduler_state.get("decay_start_epoch")
+                    entry["scheduler_remaining_cooldown"] = max(
+                        0,
+                        int(active_decay_start)
+                        + int(scheduler_state.get("decay_epochs"))
+                        - int(scheduler_state.get("last_epoch", 0)),
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
             if entry["scheduler_remaining_cooldown"] is not None:
                 entry["scheduler_finished"] = (
                     int(entry["scheduler_remaining_cooldown"]) == 0
                 )
+            if not entry.get("scheduler_finished") and isinstance(optimizer_state, dict):
+                param_groups = optimizer_state.get("param_groups", [])
+                if (
+                    isinstance(param_groups, list)
+                    and param_groups
+                    and all(
+                        isinstance(group, dict)
+                        and _safe_float(group.get("lr")) == 0.0
+                        for group in param_groups
+                    )
+                ):
+                    entry["scheduler_finished"] = True
 
         compat = _compute_compatibility(target_state, model_state)
         source_architecture = str(entry.get("architecture_id") or "se_cnn_v9")
@@ -713,6 +830,7 @@ def plan_il_startup(
     base_learning_rate=None,
     fallback_best_paths=(),
     normuon_axis=None,
+    wsd_current_settings=None,
 ):
     """Interactive startup menu + checkpoint selection (no state loading yet)."""
     available_checkpoints = _collect_il_checkpoints(
@@ -741,6 +859,7 @@ def plan_il_startup(
         start_mode = "new"
 
     selected_entry = _find_checkpoint_entry(checkpoint_catalog, selected_checkpoint)
+    wsd_resume_schedule_choice = "saved"
     if start_mode == "resume" and selected_entry is not None:
         saved_policy = normalize_optimizer_name(
             selected_entry.get("optimizer_policy", "adamw")
@@ -750,6 +869,20 @@ def plan_il_startup(
             selected_entry.get("normuon_axis", "row"),
             normuon_axis,
         )
+        if (
+            normalize_il_scheduler_name(
+                selected_entry.get("il_scheduler_name", "cosine")
+            ) == "wsd"
+            and normalize_il_scheduler_name(
+                (wsd_current_settings or {}).get("scheduler_name", "cosine")
+            ) == "wsd"
+            and selected_entry.get("scheduler_finished") is not True
+            and selected_entry.get("architecture_compatible") is not False
+        ):
+            wsd_resume_schedule_choice = ask_il_wsd_resume_schedule_choice(
+                selected_entry.get("scheduler_wsd_settings"),
+                wsd_current_settings,
+            )
     selected_checkpoint_label = None
     transfer_freeze_epochs = 0
     transfer_trainable_param_names = []
@@ -807,6 +940,7 @@ def plan_il_startup(
         "selected_checkpoint": selected_checkpoint,
         "selected_checkpoint_label": selected_checkpoint_label,
         "selected_entry": selected_entry,
+        "wsd_resume_schedule_choice": wsd_resume_schedule_choice,
         "transfer_freeze_epochs": transfer_freeze_epochs,
         "transfer_trainable_param_names": transfer_trainable_param_names,
         "transfer_post_unfreeze_lr": transfer_post_unfreeze_lr,
@@ -891,6 +1025,11 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
         if "model_state_dict" not in checkpoint:
             raise KeyError(f"Checkpoint missing 'model_state_dict': {selected_checkpoint}")
         if start_mode == "resume":
+            target_wsd_plan = (
+                scheduler.phase_plan
+                if getattr(scheduler, "scheduler_name", "cosine") == "wsd"
+                else None
+            )
             scheduler_state = checkpoint.get("scheduler_state_dict")
             saved_scheduler_name = checkpoint.get("il_scheduler_name")
             if saved_scheduler_name is None and isinstance(scheduler_state, dict):
@@ -1083,6 +1222,20 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
                         best_monitor_loss=best_val_loss,
                         latest_monitor_loss=checkpoint.get("early_stop_monitor_loss"),
                     )
+                if (
+                    getattr(scheduler, "scheduler_name", "cosine") == "wsd"
+                    and startup_plan.get("wsd_resume_schedule_choice") == "current"
+                ):
+                    if scheduler.adopt_resume_plan(target_wsd_plan):
+                        print(
+                            "Resume: current WSD settings applied from the loaded "
+                            f"learning rate; decay reaches zero at epoch {scheduler.decay_end_epoch}."
+                        )
+                    else:
+                        print(
+                            "Resume: current WSD settings were not applied because "
+                            "the schedule is finished or the selected target has no future epochs."
+                        )
                 if estimated_elo is not None:
                     elo_epoch_info = (
                         f" (epoch {estimated_elo_epoch})"

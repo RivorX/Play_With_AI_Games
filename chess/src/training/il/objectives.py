@@ -60,6 +60,9 @@ class ILTrainingObjective(nn.Module):
         il_cfg = config.get("imitation_learning", {}) or {}
         self.has_training_aux = bool(getattr(model, "supports_training_aux", False))
         self.bn_weight = float(model_cfg.get("bn_head_loss_weight", 0.8)) if self.has_training_aux else 0.0
+        # A zero-weight BN branch is deploy-only for IL, including sparse soft
+        # policy supervision; RL callers retain the model's two-branch default.
+        self.include_bn_branch = self.has_training_aux and self.bn_weight > 0.0
         self.soft_weight = float(model_cfg.get("soft_policy_loss_weight", 0.25)) if self.has_training_aux else 0.0
         self.soft_temperature = float(model_cfg.get("soft_policy_temperature", 4.0))
         self.reply_enabled = (
@@ -125,51 +128,62 @@ class ILTrainingObjective(nn.Module):
             return_moves_left=True,
             return_training_aux=True,
             dropout_profile="il",
+            include_bn_branch=self.include_bn_branch,
             include_soft_policy=bool(has_soft_targets),
             soft_policy_row_indices=soft_row_indices if has_soft_targets else None,
             reply_action_indices=reply_actions,
             reply_policy_row_indices=reply_row_indices if reply_actions is not None else None,
         )
         main_predictions = _branch_predictions(outputs["main"])
-        bn_predictions = _branch_predictions(outputs["bn"])
         loss, main_parts = self.criterion(
             main_predictions,
             targets,
             include_scalar_metrics=False,
             include_detached_scalar_metrics=True,
         )
-        bn_loss, bn_parts = self.criterion(
-            bn_predictions,
-            targets,
-            include_scalar_metrics=False,
-        )
-        main_weight = 1.0 - self.bn_weight
-        supervised_loss = loss * main_weight + bn_loss * self.bn_weight
-        policy_objective = (
-            main_parts["_policy_objective"] * main_weight
-            + bn_parts["_policy_objective"] * self.bn_weight
-        )
-        value_objective = (
-            main_parts["_value_objective"] * main_weight
-            + bn_parts["_value_objective"] * self.bn_weight
-        )
+        if self.include_bn_branch:
+            bn_predictions = _branch_predictions(outputs["bn"])
+            bn_loss, bn_parts = self.criterion(
+                bn_predictions,
+                targets,
+                include_scalar_metrics=False,
+            )
+            main_weight = 1.0 - self.bn_weight
+            supervised_loss = loss * main_weight + bn_loss * self.bn_weight
+            policy_objective = (
+                main_parts["_policy_objective"] * main_weight
+                + bn_parts["_policy_objective"] * self.bn_weight
+            )
+            value_objective = (
+                main_parts["_value_objective"] * main_weight
+                + bn_parts["_value_objective"] * self.bn_weight
+            )
+        else:
+            bn_loss = loss.new_zeros(())
+            supervised_loss = loss
+            policy_objective = main_parts["_policy_objective"]
+            value_objective = main_parts["_value_objective"]
         soft_loss = loss.new_zeros(())
         if has_soft_targets:
             soft_logits = outputs["soft_policy"]
-            bn_soft_logits = outputs["bn_soft_policy"]
             if soft_logits.size(0) == 0:
                 # Preserve a zero-gradient connection while skipping the head
                 # when a batch has no eligible soft targets.
                 main_soft = soft_logits.sum()
-                bn_soft = bn_soft_logits.sum()
+                if self.include_bn_branch:
+                    bn_soft = outputs["bn_soft_policy"].sum()
             else:
                 main_soft, _, _ = legal_masked_soft_policy_loss_from_prepared(
                     soft_logits, prepared_soft_target
                 )
-                bn_soft, _, _ = legal_masked_soft_policy_loss_from_prepared(
-                    bn_soft_logits, prepared_soft_target
-                )
-            soft_loss = main_soft * main_weight + bn_soft * self.bn_weight
+                if self.include_bn_branch:
+                    bn_soft, _, _ = legal_masked_soft_policy_loss_from_prepared(
+                        outputs["bn_soft_policy"], prepared_soft_target
+                    )
+            if self.include_bn_branch:
+                soft_loss = main_soft * main_weight + bn_soft * self.bn_weight
+            else:
+                soft_loss = main_soft
             policy_objective = policy_objective + soft_loss * self.soft_weight
 
         reply_loss = loss.new_zeros(())

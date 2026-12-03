@@ -28,8 +28,8 @@ imitation_learning:
 
   # LR schedule
   scheduler: "wsd"             # cosine or wsd
-  warmup_pct: 0.05             # fraction of epochs used for linear warmup
-  wsd_decay_fraction: 0.20     # length of WSD decay to zero, as a fraction of the epoch budget
+  warmup_pct: 0.04             # fraction of epochs used for linear warmup
+  wsd_decay_fraction: 0.36     # planned WSD decay fraction; Stable uses the remaining 60%
   wsd_min_stable_epochs: 15    # minimum completed stable epochs before plateau can start decay; 0 disables the gate
   min_lr_ratio: 0.005          # cosine only
   lr_plateau_decay: true       # cosine only
@@ -289,3 +289,12 @@ debug:
     # Adds a retained task-wise autograd probe to the first IL batch and auto-tune.
     # Enable only when inspecting policy/value gradient balance; it adds extra work.
     task_gradient_probe: false
+    # Keep the five largest replayable bundles from batches rejected by the
+    # finite oversized-gradient guard. Captures include the prepared batch,
+    # model weights, RNG state and pre-forward training BN buffers. Normal V10
+    # batches retain only small RNG/BN snapshots; full bundles are written only
+    # when a rejected batch ranks in the top five. Exact legacy bundle filenames
+    # are ranked lazily; corrupt, renamed or unrelated files are preserved.
+    # Relative output paths are resolved from the chess project directory.
+    capture_finite_gradient_spike_bundle: true
+    finite_gradient_spike_bundle_dir: "logs/debug/il_gradient_spikes"

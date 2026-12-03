@@ -6,8 +6,12 @@ model:
   activation_id: "silu_v1"
   normalization_mode: "fixed_variance_one_bn"
   auxiliary_soft_policy: true
+  # Match KataGo's One-BN epsilon; legacy model specs without this field retain
+  # their historical PyTorch default of 1e-5.
+  bn_epsilon: 1.0e-4
   # The BN-normalized training branch carries 80% of the ordinary head loss;
-  # the unnormalized deployment branch carries the remaining 20%.
+  # the unnormalized deployment branch carries the remaining 20%. Setting
+  # this to 0 skips the BN branch and its heads during IL; RL keeps its path.
   bn_head_loss_weight: 0.8
   soft_policy_temperature: 4.0
   # Conservative chess starting value; KataGo's Go-specific weighting is not

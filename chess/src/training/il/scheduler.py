@@ -88,7 +88,7 @@ class WarmupStableDecayScheduler:
     """Epoch-based warmup, stable-rate and square-root decay schedule."""
 
     scheduler_name = "wsd"
-    state_version = 2
+    state_version = 3
 
     def __init__(
         self,
@@ -212,6 +212,80 @@ class WarmupStableDecayScheduler:
         ]
         self._apply_schedule()
 
+    def adopt_resume_plan(self, plan: Mapping[str, object]) -> bool:
+        """Apply a new WSD plan from the loaded LR onward without restarting warmup.
+
+        The optimizer and its moments stay untouched. A resumed schedule anchors
+        its new peak to the exact loaded LR; if decay is already active, the
+        remaining requested epochs take that LR to zero by the new target.
+        """
+        target = build_wsd_phase_plan(
+            plan.get("total_epochs"),
+            plan.get("warmup_pct"),
+            plan.get("decay_fraction"),
+            plan.get("plateau_patience", 0),
+            plan.get("min_stable_epochs", self.min_stable_epochs),
+            plan.get("min_delta", self.min_delta),
+        )
+        if self.is_finished or not self._last_lr or all(lr <= 0.0 for lr in self._last_lr):
+            return False
+        if int(target["total_epochs"]) <= self.last_epoch:
+            return False
+
+        previous_plateau_policy = (
+            self.plateau_patience,
+            self.min_stable_epochs,
+            self.min_delta,
+        )
+        target_plateau_policy = (
+            int(target["plateau_patience"]),
+            int(target["min_stable_epochs"]),
+            float(target["min_delta"]),
+        )
+        plateau_policy_changed = previous_plateau_policy != target_plateau_policy
+        was_decaying = (
+            self.actual_decay_start_epoch is not None
+            or self.last_epoch >= self.decay_start_epoch
+        )
+        current_lrs = list(self._last_lr)
+        prior_decay_trigger = self.decay_trigger
+        prior_had_plateau_decay = self.actual_decay_start_epoch is not None
+
+        # A resume has already passed the one-time warmup stage. Mark the new
+        # warmup complete at the current epoch so the loaded LR cannot jump.
+        self.total_epochs = int(target["total_epochs"])
+        self.warmup_pct = float(target["warmup_pct"])
+        self.warmup_epochs = min(int(target["warmup_epochs"]), self.last_epoch)
+        self.decay_fraction = float(target["decay_fraction"])
+        self.plateau_patience = int(target["plateau_patience"])
+        self.min_stable_epochs = int(target["min_stable_epochs"])
+        self.min_delta = float(target["min_delta"])
+        self.base_lrs = current_lrs
+
+        if was_decaying:
+            self.decay_start_epoch = self.last_epoch
+            self.decay_epochs = self.total_epochs - self.last_epoch
+            self.actual_decay_start_epoch = (
+                self.last_epoch if prior_had_plateau_decay else None
+            )
+            self.decay_trigger = (
+                prior_decay_trigger if prior_had_plateau_decay else None
+            )
+        else:
+            configured_decay_start = int(target["decay_start_epoch"])
+            self.decay_start_epoch = max(configured_decay_start, self.last_epoch)
+            self.decay_epochs = self.total_epochs - self.decay_start_epoch
+            self.actual_decay_start_epoch = None
+            self.decay_trigger = None
+
+        self.stable_epochs = max(0, self.decay_start_epoch - self.warmup_epochs)
+        if plateau_policy_changed:
+            self.plateau_bad_epochs = 0
+            self.significant_improvement_reference = None
+        self.last_validation_significant_improvement = False
+        self._apply_schedule()
+        return True
+
     def observe_validation(
         self,
         completed_epoch: int,
@@ -291,8 +365,10 @@ class WarmupStableDecayScheduler:
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
         if normalize_il_scheduler_name(state_dict.get("scheduler_name")) != "wsd":
             raise ValueError("WSD cannot load a checkpoint from another scheduler.")
-        saved_state_version = int(state_dict.get("state_version", 0))
-        if saved_state_version not in {1, self.state_version}:
+        # Versionless WSD checkpoints predate the explicit plateau baseline and
+        # use the v1 migration path.
+        saved_state_version = int(state_dict.get("state_version", 1))
+        if saved_state_version not in {1, 2, self.state_version}:
             raise ValueError("Unsupported WSD scheduler checkpoint state version.")
 
         saved_multipliers = [
@@ -319,6 +395,26 @@ class WarmupStableDecayScheduler:
             state_dict.get("min_stable_epochs", self.min_stable_epochs),
             state_dict.get("min_delta", self.min_delta),
         )
+        if saved_state_version >= 3:
+            try:
+                warmup_epochs = int(state_dict.get("warmup_epochs"))
+                stable_epochs = int(state_dict.get("stable_epochs"))
+                decay_epochs = int(state_dict.get("decay_epochs"))
+                decay_start_epoch = int(state_dict.get("decay_start_epoch"))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("WSD checkpoint has invalid effective phase lengths.") from exc
+            if not 0 <= warmup_epochs <= int(plan["warmup_epochs"]):
+                raise ValueError("WSD checkpoint has an invalid effective warmup length.")
+            if decay_epochs < 1 or decay_start_epoch < warmup_epochs:
+                raise ValueError("WSD checkpoint has invalid effective decay settings.")
+            if decay_start_epoch + decay_epochs != int(plan["total_epochs"]):
+                raise ValueError("WSD checkpoint effective decay does not reach its target.")
+            if stable_epochs != max(0, decay_start_epoch - warmup_epochs):
+                raise ValueError("WSD checkpoint has an inconsistent stable phase length.")
+            plan["warmup_epochs"] = warmup_epochs
+            plan["stable_epochs"] = stable_epochs
+            plan["decay_epochs"] = decay_epochs
+            plan["decay_start_epoch"] = decay_start_epoch
         base_lrs = [float(value) for value in state_dict.get("base_lrs", [])]
         if len(base_lrs) != len(current_multipliers):
             raise ValueError("WSD checkpoint base learning rates do not match optimizer groups.")

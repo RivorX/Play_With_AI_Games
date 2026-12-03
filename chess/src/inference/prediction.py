@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import MutableMapping
 from contextlib import nullcontext
+import inspect
 from typing import Any, Mapping
 
 import numpy as np
@@ -21,6 +22,66 @@ _PREDICTION_PROVENANCE_SCHEMA_VERSION = 1
 _PREDICTION_ROW_SOURCES = frozenset(
     {"fresh_nn", "cache_hit", "deduplicated", "unknown"}
 )
+
+
+def model_supports_policy_only(model: Any) -> bool:
+    """Whether ``model.forward`` explicitly accepts policy-only inference."""
+    forward = getattr(model, "forward", None)
+    if not callable(forward):
+        return False
+    try:
+        return "policy_only" in inspect.signature(forward).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def predict_raw_policy(
+    model: Any,
+    inputs: Any,
+    *,
+    use_amp: bool = False,
+    amp_dtype: torch.dtype | None = None,
+    policy_only: bool,
+) -> torch.Tensor:
+    """Return raw policy logits, skipping value inference when explicitly supported.
+
+    Models without a ``policy_only`` forward argument use the shared raw
+    policy/value contract and discard the value output. No input or output is
+    moved or converted here.
+    """
+    if not policy_only:
+        policy_logits, _ = predict_raw(
+            model,
+            inputs,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            model_kwargs={"apply_log_softmax": False},
+        )
+        return policy_logits
+
+    amp_context = nullcontext()
+    if use_amp and isinstance(inputs, torch.Tensor) and inputs.device.type == "cuda":
+        amp_context = torch.autocast(
+            device_type="cuda", dtype=amp_dtype or torch.float16, enabled=True
+        )
+    with torch.inference_mode(), amp_context:
+        outputs = model(inputs, apply_log_softmax=False, policy_only=True)
+    if not isinstance(outputs, (tuple, list)) or not outputs:
+        raise TypeError("policy-only model forward must return policy logits")
+    policy_logits = outputs[0]
+    input_shape = getattr(inputs, "shape", None)
+    if (
+        not isinstance(policy_logits, torch.Tensor)
+        or policy_logits.ndim != 2
+        or not policy_logits.is_floating_point()
+        or (
+            input_shape is not None
+            and len(input_shape) > 0
+            and int(policy_logits.shape[0]) != int(input_shape[0])
+        )
+    ):
+        raise TypeError("policy-only model forward must return (B, policy_width) logits")
+    return policy_logits
 
 
 def _prediction_provenance_for_sources(

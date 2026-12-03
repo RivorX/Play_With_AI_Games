@@ -3,13 +3,16 @@ Training and evaluation functions for IL with WDL and move-weighted losses
 """
 
 import queue
+import re
 import threading
 import time
 import math
+from pathlib import Path
 from contextlib import nullcontext
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
+from filelock import FileLock
 
 from src.models.data.se_cnn_v9.helpers import (
     ACTION_SIZE,
@@ -29,6 +32,7 @@ from src.common.metrics import MetricsCalculator
 
 
 _IL_HFLIP_FORWARD_INDEX_MAP = None
+_IL_HFLIP_FORWARD_INDEX_MAP_BY_DEVICE = {}
 _IL_SOFT_POLICY_ROW_BUCKET = 128
 _IL_REPLY_POLICY_ROW_BUCKET = 128
 
@@ -40,6 +44,15 @@ IL_STABILITY_MAX_LARGE_GRAD_SKIPS_PER_EPOCH = 4
 IL_STABILITY_MAX_CONSECUTIVE_LARGE_GRAD_SKIPS = 1
 IL_STABILITY_MAX_POLICY_BIAS_GRAD_SUM_RATIO = 0.05
 IL_STABILITY_MIN_POLICY_BIAS_GRAD_SUM_ABS = 1.0e-4
+IL_SPIKE_BUNDLE_RETENTION_COUNT = 5
+_IL_SPIKE_BUNDLE_FILENAME_RE = re.compile(
+    r"^il_spike_v2_norm_(?P<norm>[^_]+)_epoch_(?P<epoch>\d+)_"
+    r"batch_(?P<batch>\d+)_(?P<created>\d+)\.pt$"
+)
+_IL_LEGACY_SPIKE_BUNDLE_FILENAME_RE = re.compile(
+    r"^il_spike_epoch_(?P<epoch>\d+)_batch_(?P<batch>\d+)_"
+    r"(?P<created>\d+)\.pt$"
+)
 
 
 class ILTrainingStabilityError(RuntimeError):
@@ -84,7 +97,7 @@ def _check_il_training_batch_stability(
     if not math.isfinite(grad_norm_value) and allow_scaler_overflow:
         # A finite loss with non-finite aggregate norm can result from a norm
         # reduction overflow even when GradScaler did not flag individual grads.
-        return True
+        return True, values[:6]
     if main_policy_bias_grad_stats is not None:
         bias_grad_sum, bias_grad_l1 = values[6:8]
         bias_grad_ratio = (
@@ -111,7 +124,7 @@ def _check_il_training_batch_stability(
             )
     if math.isfinite(grad_norm_value) and grad_norm_value > IL_STABILITY_MAX_GRAD_NORM:
         if allow_large_finite_grad:
-            return 'large_finite_grad'
+            return 'large_finite_grad', values[:6]
         raise ILTrainingStabilityError(
             f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
             f"before optimizer update: lr={learning_rate:.6g}, "
@@ -127,7 +140,7 @@ def _check_il_training_batch_stability(
             f"limits are |loss| <= {IL_STABILITY_MAX_LOSS:g}, "
             f"grad_norm <= {IL_STABILITY_MAX_GRAD_NORM:g}."
         )
-    return False
+    return False, values[:6]
 
 
 def validate_il_epoch_losses(losses, phase, enabled=True):
@@ -218,6 +231,343 @@ def _task_gradient_probe_enabled(config):
     return bool(il_debug_cfg.get("task_gradient_probe", False))
 
 
+def _finite_gradient_spike_capture_config(config):
+    """Return the configured destination for V10 rejected-batch captures."""
+    debug_cfg = config.get("debug", {}) or {}
+    il_debug_cfg = debug_cfg.get("il", {}) or {}
+    if not isinstance(il_debug_cfg, dict):
+        return None
+    if not bool(il_debug_cfg.get("capture_finite_gradient_spike_bundle", False)):
+        return None
+
+    project_root = Path(__file__).resolve().parents[3]
+    configured_dir = il_debug_cfg.get("finite_gradient_spike_bundle_dir")
+    output_dir = Path(configured_dir) if configured_dir else Path(
+        "logs/debug/il_gradient_spikes"
+    )
+    if not output_dir.is_absolute():
+        output_dir = project_root / output_dir
+    return output_dir
+
+
+def _cpu_snapshot(value):
+    """Copy tensors in a replay payload to independent CPU storage."""
+    if torch.is_tensor(value):
+        return value.detach().to(device="cpu").clone()
+    if isinstance(value, dict):
+        return {key: _cpu_snapshot(item) for key, item in value.items()}
+    if isinstance(value, tuple) and hasattr(value, "_fields"):
+        return {
+            key: _cpu_snapshot(getattr(value, key))
+            for key in value._fields
+        }
+    if isinstance(value, tuple):
+        return tuple(_cpu_snapshot(item) for item in value)
+    if isinstance(value, list):
+        return [_cpu_snapshot(item) for item in value]
+    return value
+
+
+def _snapshot_spike_rng_state(device):
+    state = {"cpu": torch.get_rng_state().clone()}
+    if device.type == "cuda":
+        state["cuda"] = torch.cuda.get_rng_state(device).clone()
+    return state
+
+
+def _snapshot_training_trunk_bn_state(model):
+    batch_norm = getattr(model, "training_trunk_bn", None)
+    if batch_norm is None:
+        return None
+    return {
+        name: getattr(batch_norm, name).detach().clone()
+        for name in ("running_mean", "running_var", "num_batches_tracked")
+        if getattr(batch_norm, name, None) is not None
+    }
+
+
+def _il_objective_execution_metadata(
+    batch_objective,
+    requested_compiled_train_objective,
+    requested_compiled_diagnostic_objective,
+    compile_metadata,
+):
+    if (
+        requested_compiled_diagnostic_objective is not None
+        and batch_objective is requested_compiled_diagnostic_objective
+    ):
+        path = "compiled_diagnostic"
+        compiled = True
+    elif (
+        requested_compiled_train_objective is not None
+        and batch_objective is requested_compiled_train_objective
+    ):
+        path = "compiled_train"
+        compiled = True
+    else:
+        path = "eager"
+        compiled = False
+    return {
+        "path": path,
+        "compiled": compiled,
+        "compile": compile_metadata,
+    }
+
+
+def _il_spike_bundle_sort_key(candidate):
+    return (
+        -candidate["preclip_grad_norm"],
+        candidate["created_unix_ns"],
+        candidate["epoch"],
+        candidate["batch_index"],
+        candidate["path"].name,
+    )
+
+
+def _existing_il_spike_bundle_candidates(output_dir):
+    """Read retention metadata without loading batch/model tensor storage."""
+    candidates = []
+    for path in output_dir.iterdir():
+        if not path.is_file() or path.suffix != ".pt":
+            continue
+
+        match = _IL_SPIKE_BUNDLE_FILENAME_RE.fullmatch(path.name)
+        filename_preclip_norm = None
+        if match is not None:
+            try:
+                filename_preclip_norm = float(match.group("norm"))
+                epoch = int(match.group("epoch"))
+                batch_index = int(match.group("batch"))
+                created_unix_ns = int(match.group("created"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(filename_preclip_norm) or filename_preclip_norm < 0.0:
+                continue
+        else:
+            # Version-1 captures did not store their score in the name. Only
+            # load files with the exact generated legacy shape and matching
+            # bundle metadata. Arbitrarily renamed and unrelated files remain
+            # unmanaged and are never deleted.
+            match = _IL_LEGACY_SPIKE_BUNDLE_FILENAME_RE.fullmatch(path.name)
+            if match is None:
+                continue
+            try:
+                epoch = int(match.group("epoch"))
+                batch_index = int(match.group("batch"))
+                created_unix_ns = int(match.group("created"))
+            except (TypeError, ValueError):
+                continue
+        # mmap + weights_only reads the small pickle metadata while leaving the
+        # large board and model tensor storages untouched. This also verifies
+        # that score-bearing v2 filenames really identify our saved bundle.
+        bundle = None
+        try:
+            bundle = torch.load(
+                path,
+                map_location="cpu",
+                mmap=True,
+                weights_only=True,
+            )
+            if (
+                not isinstance(bundle, dict)
+                or bundle.get("schema") != "il_finite_gradient_spike_v1"
+                or bundle.get("epoch") != epoch
+                or bundle.get("batch_index") != batch_index
+                or bundle.get("created_unix_ns") != created_unix_ns
+            ):
+                continue
+            preclip_grad_norm = float(bundle["preclip_grad_norm"])
+            if (
+                not math.isfinite(preclip_grad_norm)
+                or preclip_grad_norm < 0.0
+                or (
+                    filename_preclip_norm is not None
+                    and preclip_grad_norm != filename_preclip_norm
+                )
+            ):
+                continue
+        except Exception:
+            # Legacy or user-provided files that cannot be safely identified
+            # are preserved and excluded from managed retention.
+            continue
+        finally:
+            bundle = None
+        candidates.append({
+            "path": path,
+            "preclip_grad_norm": preclip_grad_norm,
+            "epoch": epoch,
+            "batch_index": batch_index,
+            "created_unix_ns": created_unix_ns,
+        })
+    return candidates
+
+
+def _prune_il_spike_bundle_candidates(candidates, retained_paths):
+    for item in candidates:
+        if item["path"] in retained_paths:
+            continue
+        try:
+            item["path"].unlink(missing_ok=True)
+        except OSError as exc:
+            print(
+                "IL spike bundle retention could not remove an outdated capture "
+                f"{item['path']}: {type(exc).__name__}: {exc}"
+            )
+
+
+def _save_finite_gradient_spike_bundle(
+    output_dir,
+    model,
+    config,
+    *,
+    epoch,
+    batch_idx,
+    boards,
+    targets,
+    soft_policy_row_indices,
+    soft_policy_row_mask,
+    prepared_soft_target,
+    reply_policy_row_indices,
+    reply_policy_row_mask,
+    rng_state,
+    pre_forward_bn_state,
+    grad_scaler_state,
+    use_amp,
+    amp_dtype,
+    preclip_grad_norm,
+    objective_execution,
+    loss_components,
+):
+    """Retain the five strongest rejected V10 batches for exact replay.
+
+    The trainer calls this only after a finite oversized-gradient skip. The
+    optimizer was not stepped, so the current parameters are the parameters
+    that produced this batch's gradients. BatchNorm buffers are restored in
+    the saved state to their values immediately before the forward pass. The
+    output-directory lock covers candidate ranking, atomic save, and pruning
+    so separate training processes share the same top-five set.
+    """
+    preclip_norm_value = float(preclip_grad_norm.detach().float().cpu().item())
+    if not math.isfinite(preclip_norm_value) or preclip_norm_value < 0.0:
+        raise ValueError(
+            f"Spike capture requires a finite non-negative preclip norm, got {preclip_norm_value}."
+        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = output_dir / ".il_spike_retention.lock"
+    with FileLock(str(lock_path), timeout=30.0):
+        existing_candidates = _existing_il_spike_bundle_candidates(output_dir)
+        created_unix_ns = max(
+            time.time_ns(),
+            max(
+                (item["created_unix_ns"] + 1 for item in existing_candidates),
+                default=0,
+            ),
+        )
+        output_path = output_dir / (
+            f"il_spike_v2_norm_{preclip_norm_value:.17e}_epoch_{epoch + 1}_"
+            f"batch_{batch_idx + 1}_{created_unix_ns}.pt"
+        )
+        candidate = {
+            "path": output_path,
+            "preclip_grad_norm": preclip_norm_value,
+            "epoch": int(epoch + 1),
+            "batch_index": int(batch_idx + 1),
+            "created_unix_ns": created_unix_ns,
+        }
+        retained = sorted(
+            [*existing_candidates, candidate],
+            key=_il_spike_bundle_sort_key,
+        )[:IL_SPIKE_BUNDLE_RETENTION_COUNT]
+        if not any(item["path"] == output_path for item in retained):
+            _prune_il_spike_bundle_candidates(
+                existing_candidates,
+                {item["path"] for item in retained},
+            )
+            return None
+
+        # Rank before copying the full model/batch to CPU or serializing it.
+        model_state = _cpu_snapshot(model.state_dict())
+        if pre_forward_bn_state is not None:
+            for name, value in pre_forward_bn_state.items():
+                model_state[f"training_trunk_bn.{name}"] = _cpu_snapshot(value)
+
+        replay_config = {
+            "model": _cpu_snapshot(dict(getattr(model, "model_config", {}) or {})),
+            "imitation_learning": _cpu_snapshot(
+                dict(config.get("imitation_learning", {}) or {})
+            ),
+            "reinforcement_learning": _cpu_snapshot(
+                dict(config.get("reinforcement_learning", {}) or {})
+            ),
+        }
+        bundle = {
+            "schema": "il_finite_gradient_spike_v1",
+            "created_unix_ns": created_unix_ns,
+            "epoch": int(epoch + 1),
+            "epoch_zero_based": int(epoch),
+            "batch_index": int(batch_idx + 1),
+            "batch_index_zero_based": int(batch_idx),
+            "model_class": f"{type(model).__module__}.{type(model).__qualname__}",
+            "training_mode": bool(model.training),
+            "trainable_parameter_names": [
+                name for name, parameter in model.named_parameters()
+                if parameter.requires_grad
+            ],
+            "torch_version": str(torch.__version__),
+            "config": replay_config,
+            "debug": _cpu_snapshot(dict(config.get("debug", {}) or {})),
+            "amp": {
+                "enabled": bool(use_amp),
+                "dtype": str(amp_dtype),
+            },
+            "grad_scaler": _cpu_snapshot(grad_scaler_state),
+            "runtime_settings": {
+                "cuda_matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+                "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
+                "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
+                "cudnn_deterministic": bool(torch.backends.cudnn.deterministic),
+                "cudnn_enabled": bool(torch.backends.cudnn.enabled),
+                "deterministic_algorithms": bool(
+                    torch.are_deterministic_algorithms_enabled()
+                ),
+            },
+            "preclip_grad_norm": preclip_norm_value,
+            "objective_execution": _cpu_snapshot(objective_execution),
+            "device": str(boards.device),
+            "rng_state": _cpu_snapshot(rng_state),
+            "pre_forward_bn_state": _cpu_snapshot(pre_forward_bn_state),
+            "model_state_dict": model_state,
+            "batch": {
+                "boards": _cpu_snapshot(boards),
+                "boards_memory_format": (
+                    "channels_last"
+                    if boards.ndim == 4
+                    and boards.is_contiguous(memory_format=torch.channels_last)
+                    else "contiguous"
+                ),
+                "targets": _cpu_snapshot(targets),
+                "soft_policy_row_indices": _cpu_snapshot(soft_policy_row_indices),
+                "soft_policy_row_mask": _cpu_snapshot(soft_policy_row_mask),
+                "prepared_soft_target": _cpu_snapshot(prepared_soft_target),
+                "reply_policy_row_indices": _cpu_snapshot(reply_policy_row_indices),
+                "reply_policy_row_mask": _cpu_snapshot(reply_policy_row_mask),
+            },
+            "loss_components": _cpu_snapshot(loss_components),
+        }
+
+        temporary_path = output_path.with_name(output_path.name + ".tmp")
+        try:
+            torch.save(bundle, temporary_path)
+            temporary_path.replace(output_path)
+        except Exception:
+            temporary_path.unlink(missing_ok=True)
+            raise
+
+        retained_paths = {item["path"] for item in retained}
+        _prune_il_spike_bundle_candidates(existing_candidates, retained_paths)
+    return output_path
+
+
 class _DeferredILTelemetry:
     """Collect detached scalar telemetry and synchronize it in bounded groups."""
 
@@ -242,6 +592,23 @@ class _DeferredILTelemetry:
             )
             self.grad_scaler_skipped_batches += int(bool(grad_scaler_skipped))
         self.pending.append(row)
+
+    def append_checked_values(
+        self, checked_values, grad_scaler_skipped=False
+    ):
+        """Accumulate host values already copied by the V10 stability guard."""
+        for index, key in enumerate(self._LOSS_KEYS, start=1):
+            self.loss_totals[key] += checked_values[index]
+        if self.clip_limit is not None:
+            total_grad_norm = 0.0 if grad_scaler_skipped else checked_values[5]
+            clip_scale = min(
+                1.0,
+                self.clip_limit / max(total_grad_norm, 1.0e-12),
+            )
+            self.grad_total_norm_sum += total_grad_norm
+            self.grad_clip_scale_sum += clip_scale
+            self.grad_clipped_batches += int(clip_scale < 1.0 - 1.0e-6)
+            self.grad_scaler_skipped_batches += int(bool(grad_scaler_skipped))
 
     def flush(self):
         if not self.pending:
@@ -292,8 +659,12 @@ def _prepare_il_aux_row_metadata(
         and torch.is_tensor(policy_values)
     )
     if soft_present:
-        indices = policy_indices.detach().to(device='cpu', dtype=torch.long)
-        values = policy_values.detach().to(device='cpu', dtype=torch.float32)
+        indices = policy_indices.detach().to(device='cpu')
+        if indices.dtype not in (torch.int16, torch.int32, torch.int64):
+            indices = indices.to(dtype=torch.long)
+        values = policy_values.detach().to(device='cpu')
+        if values.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            values = values.to(dtype=torch.float32)
         if indices.ndim != 2 or tuple(indices.shape) != tuple(values.shape):
             raise ValueError(
                 "IL sparse policy indices and values must share shape (batch, support)"
@@ -479,10 +850,13 @@ def _gradient_family_norms(model):
         family = _gradient_family(name)
         squared = parameter.grad.detach().float().pow(2).sum()
         sums[family] = squared if sums[family] is None else sums[family] + squared
-    return {
-        family: (0.0 if squared is None else float(torch.sqrt(squared).item()))
-        for family, squared in sums.items()
-    }
+    present = [family for family, squared in sums.items() if squared is not None]
+    if not present:
+        return {family: 0.0 for family in sums}
+    norms = torch.stack([torch.sqrt(sums[family]) for family in present]).cpu().tolist()
+    result = {family: 0.0 for family in sums}
+    result.update(zip(present, norms))
+    return result
 
 
 def _format_finite_gradient_spike_diagnostics(
@@ -606,19 +980,38 @@ def _task_gradient_probe(policy_objective, value_objective, model):
     value_flat = value_grad.detach().float().reshape(-1) if value_grad is not None else None
     policy_norm = torch.linalg.vector_norm(policy_flat) if policy_flat is not None else None
     value_norm = torch.linalg.vector_norm(value_flat) if value_flat is not None else None
-    cosine = None
-    if (
-        policy_flat is not None
-        and value_flat is not None
-        and float(policy_norm.item()) > 0.0
-        and float(value_norm.item()) > 0.0
-    ):
-        cosine = torch.dot(policy_flat, value_flat) / (policy_norm * value_norm)
+    cosine = (
+        torch.dot(policy_flat, value_flat) / (policy_norm * value_norm)
+        if policy_flat is not None and value_flat is not None
+        else None
+    )
+    scalar_tensors = []
+    scalar_names = []
+    if policy_norm is not None:
+        scalar_names.append('policy_probe_norm')
+        scalar_tensors.append(policy_norm)
+    if value_norm is not None:
+        scalar_names.append('value_probe_norm')
+        scalar_tensors.append(value_norm)
+    if cosine is not None:
+        scalar_names.append('policy_value_cosine')
+        scalar_tensors.append(cosine)
+    scalar_values = torch.stack(scalar_tensors).cpu().tolist() if scalar_tensors else []
+    scalar_summary = dict(zip(scalar_names, scalar_values))
+    policy_norm_value = scalar_summary.get('policy_probe_norm')
+    value_norm_value = scalar_summary.get('value_probe_norm')
+    cosine_value = scalar_summary.get('policy_value_cosine')
     return {
-        'policy_probe_norm': float(policy_norm.item()) if policy_norm is not None else None,
-        'value_probe_norm': float(value_norm.item()) if value_norm is not None else None,
+        'policy_probe_norm': policy_norm_value,
+        'value_probe_norm': value_norm_value,
         'policy_value_cosine': (
-            float(torch.clamp(cosine, -1.0, 1.0).item()) if cosine is not None else None
+            max(-1.0, min(1.0, cosine_value))
+            if (
+                cosine_value is not None
+                and policy_norm_value > 0.0
+                and value_norm_value > 0.0
+            )
+            else None
         ),
     }
 
@@ -637,6 +1030,13 @@ def _move_batch_to_device(batch_data, device, non_blocking=True):
         moved = {}
         for key, value in batch_data.items():
             if torch.is_tensor(value):
+                if key in {
+                    'occurrence_count',
+                    'policy_mass_kept',
+                    'value_occurrence_count',
+                }:
+                    moved[key] = value
+                    continue
                 if key == 'board':
                     moved[key] = value.to(
                         device,
@@ -670,7 +1070,8 @@ def _move_batch_to_device(batch_data, device, non_blocking=True):
 
 def _record_batch_stream(batch_data, stream):
     if torch.is_tensor(batch_data):
-        batch_data.record_stream(stream)
+        if batch_data.is_cuda:
+            batch_data.record_stream(stream)
     elif isinstance(batch_data, dict):
         for value in batch_data.values():
             _record_batch_stream(value, stream)
@@ -696,7 +1097,16 @@ def _il_hflip_forward_index_map(device):
         forward = torch.empty_like(inverse)
         forward[inverse] = torch.arange(inverse.numel(), dtype=inverse.dtype)
         _IL_HFLIP_FORWARD_INDEX_MAP = forward
-    return _IL_HFLIP_FORWARD_INDEX_MAP.to(device=device, non_blocking=True)
+    device = torch.device(device)
+    if device.type == 'cuda' and device.index is None:
+        device = torch.device('cuda', torch.cuda.current_device())
+    forward_map = _IL_HFLIP_FORWARD_INDEX_MAP_BY_DEVICE.get(device)
+    if forward_map is None:
+        forward_map = _IL_HFLIP_FORWARD_INDEX_MAP.to(
+            device=device,
+        )
+        _IL_HFLIP_FORWARD_INDEX_MAP_BY_DEVICE[device] = forward_map
+    return forward_map
 
 
 def _maybe_augment_il_batch(
@@ -741,36 +1151,44 @@ def _maybe_augment_il_batch(
         if castling_planes is not None:
             # File mirroring is not an exact symmetry while either side retains
             # castling rights: the king starts on the e-file, not the centre.
-            has_castling_rights = castling_planes.abs().flatten(1).amax(dim=1) > 0
+            has_castling_rights = castling_planes.abs().amax(dim=(1, 2, 3)) > 0
             flip_mask &= ~has_castling_rights
-    if not bool(flip_mask.any()):
+    flip_rows = torch.nonzero(flip_mask, as_tuple=True)[0]
+    if flip_rows.numel() == 0:
         return boards, moves, policy_indices, reply_action_indices, reply_target_indices
 
-    boards[flip_mask] = torch.flip(boards[flip_mask], dims=[3])
+    flipped_boards = torch.flip(boards.index_select(0, flip_rows), dims=[3])
+    boards.index_copy_(0, flip_rows, flipped_boards)
     forward_map = _il_hflip_forward_index_map(boards.device)
     if moves is not None:
-        valid_moves = (moves >= 0) & (moves < int(ACTION_SIZE))
-        active_moves = flip_mask.reshape(-1, *([1] * (moves.dim() - 1))) & valid_moves
-        if bool(active_moves.any()):
-            moves[active_moves] = forward_map[moves[active_moves].long()].to(dtype=moves.dtype)
+        flipped_moves = moves.index_select(0, flip_rows)
+        valid_moves = (flipped_moves >= 0) & (flipped_moves < int(ACTION_SIZE))
+        mirrored_moves = forward_map[
+            flipped_moves.long().clamp(min=0, max=int(ACTION_SIZE) - 1)
+        ].to(dtype=moves.dtype)
+        moves.index_copy_(
+            0, flip_rows, torch.where(valid_moves, mirrored_moves, flipped_moves)
+        )
     if policy_indices is not None:
-        valid_policy = (policy_indices >= 0) & (policy_indices < int(ACTION_SIZE))
-        active_policy = flip_mask.unsqueeze(1) & valid_policy
-        if bool(active_policy.any()):
-            policy_indices[active_policy] = forward_map[policy_indices[active_policy].long()].to(
-                dtype=policy_indices.dtype
-            )
+        flipped_policy = policy_indices.index_select(0, flip_rows)
+        valid_policy = (flipped_policy >= 0) & (flipped_policy < int(ACTION_SIZE))
+        mirrored_policy = forward_map[
+            flipped_policy.long().clamp(min=0, max=int(ACTION_SIZE) - 1)
+        ].to(dtype=policy_indices.dtype)
+        policy_indices.index_copy_(
+            0, flip_rows, torch.where(valid_policy, mirrored_policy, flipped_policy)
+        )
     for action_indices in (reply_action_indices, reply_target_indices):
         if action_indices is None:
             continue
-        valid_actions = (action_indices >= 0) & (action_indices < int(ACTION_SIZE))
-        active_actions = flip_mask.reshape(
-            -1, *([1] * (action_indices.dim() - 1))
-        ) & valid_actions
+        flipped_actions = action_indices.index_select(0, flip_rows)
+        valid_actions = (flipped_actions >= 0) & (flipped_actions < int(ACTION_SIZE))
         mirrored_actions = forward_map[
-            action_indices.clamp(min=0, max=int(ACTION_SIZE) - 1).long()
+            flipped_actions.long().clamp(min=0, max=int(ACTION_SIZE) - 1)
         ].to(dtype=action_indices.dtype)
-        action_indices.copy_(torch.where(active_actions, mirrored_actions, action_indices))
+        action_indices.index_copy_(
+            0, flip_rows, torch.where(valid_actions, mirrored_actions, flipped_actions)
+        )
     return boards, moves, policy_indices, reply_action_indices, reply_target_indices
 
 
@@ -950,6 +1368,7 @@ def train_epoch_il(
     progress_callback=None,
     compiled_train_objective=None,
     compiled_diagnostic_objective=None,
+    compiled_objective_metadata=None,
 ):
     """
     đź†• v4.3: Train one epoch with WDL value head and move-weighted losses
@@ -976,6 +1395,8 @@ def train_epoch_il(
     Returns:
         Tuple of (losses_dict, metrics_dict, profile_stats or None)
     """
+    requested_compiled_train_objective = compiled_train_objective
+    requested_compiled_diagnostic_objective = compiled_diagnostic_objective
     model.train()
     if compiled_train_objective is None:
         compiled_train_objective = ILTrainingObjective(model, config)
@@ -1014,6 +1435,14 @@ def train_epoch_il(
     if not isinstance(il_debug_cfg, dict):
         il_debug_cfg = {}
     run_task_gradient_probe = _task_gradient_probe_enabled(config)
+    spike_bundle_dir = (
+        _finite_gradient_spike_capture_config(config)
+        if v10_aux_enabled else None
+    )
+    model_owner = _unwrap_model_for_training_capabilities(model)
+    spike_bundle_path_key = (
+        str(spike_bundle_dir.resolve()) if spike_bundle_dir is not None else None
+    )
     debug_enabled = bool(debug_cfg.get('enabled', False))
     log_gpu_memory = bool(
         debug_enabled and il_debug_cfg.get('log_gpu_memory', debug_cfg.get('log_gpu_memory', False))
@@ -1168,6 +1597,7 @@ def train_epoch_il(
             occurrence_count = batch_data.get('occurrence_count', None)
             sample_weight = batch_data.get('sample_weight', None)
             policy_sample_weight = batch_data.get('policy_sample_weight', sample_weight)
+            policy_sample_weight_is_sample_weight = policy_sample_weight is sample_weight
             value_sample_weight = batch_data.get('value_sample_weight', None)
             moves_left_log = batch_data.get('moves_left_log', None)
             policy_mass_kept = batch_data.get('policy_mass_kept', None)
@@ -1195,6 +1625,7 @@ def train_epoch_il(
             occurrence_count = None
             sample_weight = None
             policy_sample_weight = None
+            policy_sample_weight_is_sample_weight = False
             value_sample_weight = None
             moves_left_log = None
             policy_mass_kept = None
@@ -1241,19 +1672,18 @@ def train_epoch_il(
             )
         if value_wdl is not None:
             value_wdl = value_wdl.to(device, non_blocking=non_blocking)
-        if occurrence_count is not None:
-            occurrence_count = occurrence_count.to(device, non_blocking=non_blocking)
         if sample_weight is not None:
             sample_weight = sample_weight.to(device, non_blocking=non_blocking)
         if policy_sample_weight is not None:
-            policy_sample_weight = policy_sample_weight.to(device, non_blocking=non_blocking)
+            policy_sample_weight = (
+                sample_weight
+                if policy_sample_weight_is_sample_weight
+                else policy_sample_weight.to(device, non_blocking=non_blocking)
+            )
         if value_sample_weight is not None:
             value_sample_weight = value_sample_weight.to(device, non_blocking=non_blocking)
         if moves_left_log is not None:
             moves_left_log = moves_left_log.to(device, non_blocking=non_blocking)
-
-        if policy_mass_kept is not None:
-            policy_mass_kept = policy_mass_kept.to(device, non_blocking=non_blocking)
 
         (
             boards,
@@ -1282,6 +1712,13 @@ def train_epoch_il(
             first_batch_targets = False
         
         optimizer.zero_grad(set_to_none=True)
+
+        pre_forward_rng_state = None
+        pre_forward_bn_state = None
+        capture_this_batch = spike_bundle_path_key is not None
+        if capture_this_batch:
+            pre_forward_rng_state = _snapshot_spike_rng_state(device)
+            pre_forward_bn_state = _snapshot_training_trunk_bn_state(model_owner)
 
         if profile_enabled:
             _sync()
@@ -1435,6 +1872,7 @@ def train_epoch_il(
         total_grad_norm_tensor = torch.nn.utils.clip_grad_norm_(model.parameters(), clip_limit)
         scaler_overflow = False
         large_finite_grad = False
+        checked_stability_values = None
         if v10_aux_enabled:
             try:
                 if policy_bias_grad_stats is None:
@@ -1442,7 +1880,7 @@ def train_epoch_il(
                         f"IL stability guard stopped epoch {epoch + 1}, batch {batch_idx + 1} "
                         "before optimizer update: main policy-bias gradient is missing."
                     )
-                stability_result = _check_il_training_batch_stability(
+                stability_result, checked_stability_values = _check_il_training_batch_stability(
                     loss,
                     scalar_metrics,
                     total_grad_norm_tensor,
@@ -1466,7 +1904,10 @@ def train_epoch_il(
                 telemetry.grad_oversized_skipped_batches + 1
             )
             consecutive_large_grad_skips += 1
-            loss_value = float(loss.detach().float().item())
+            # The required pre-update guard already copied these values to CPU.
+            # Reuse them on the rare skip path instead of synchronizing again.
+            loss_value = checked_stability_values[0]
+            preclip_norm_value = checked_stability_values[5]
             repeated = (
                 oversized_gradient_skipped_batches > 1
                 or consecutive_large_grad_skips > 1
@@ -1492,6 +1933,67 @@ def train_epoch_il(
                     "reply_policy_aux": reply_policy_aux_loss,
                 },
             )
+            if capture_this_batch:
+                # The scaler state is unchanged during this rejected batch.
+                # Read it here instead of before every forward; get_scale can
+                # synchronize an enabled CUDA scaler.
+                grad_scaler_state = {
+                    "enabled": bool(scaler.is_enabled()),
+                    "scale": float(scaler.get_scale()),
+                }
+                try:
+                    bundle_path = _save_finite_gradient_spike_bundle(
+                        spike_bundle_dir,
+                        model_owner,
+                        config,
+                        epoch=epoch,
+                        batch_idx=batch_idx,
+                        boards=boards,
+                        targets=targets,
+                        soft_policy_row_indices=soft_policy_row_indices,
+                        soft_policy_row_mask=soft_policy_row_mask,
+                        prepared_soft_target=prepared_soft_target,
+                        reply_policy_row_indices=reply_policy_row_indices,
+                        reply_policy_row_mask=reply_policy_row_mask,
+                        rng_state=pre_forward_rng_state,
+                        pre_forward_bn_state=pre_forward_bn_state,
+                        grad_scaler_state=grad_scaler_state,
+                        use_amp=use_amp,
+                        amp_dtype=amp_dtype,
+                        preclip_grad_norm=total_grad_norm_tensor,
+                        objective_execution=_il_objective_execution_metadata(
+                            batch_objective,
+                            requested_compiled_train_objective,
+                            requested_compiled_diagnostic_objective,
+                            compiled_objective_metadata,
+                        ),
+                        loss_components={
+                            "objective": loss,
+                            "total": scalar_metrics.get("total"),
+                            "policy": scalar_metrics.get("policy"),
+                            "value": scalar_metrics.get("value"),
+                            "moves_left": scalar_metrics.get("moves_left"),
+                            "bn_branch": bn_branch_loss,
+                            "soft_policy_aux": soft_policy_aux_loss,
+                            "reply_policy_aux": reply_policy_aux_loss,
+                        },
+                    )
+                    if bundle_path is None:
+                        print(
+                            "IL finite-gradient spike replay bundle not retained: "
+                            f"preclip_norm={preclip_norm_value:.6g} "
+                            f"did not rank in the top {IL_SPIKE_BUNDLE_RETENTION_COUNT}."
+                        )
+                    else:
+                        print(
+                            "IL finite-gradient spike replay bundle saved to "
+                            f"{bundle_path}"
+                        )
+                except Exception as exc:
+                    print(
+                        "IL finite-gradient spike replay bundle could not be saved: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
             batch_evidence = (
                 _format_il_stability_batch_diagnostics(policy_pred, boards, targets)
                 if escalation
@@ -1514,7 +2016,7 @@ def train_epoch_il(
             print(
                 f"IL {label} finite-gradient spike at epoch {epoch + 1}, "
                 f"batch {batch_idx + 1}: preclip_norm="
-                f"{float(total_grad_norm_tensor.detach().item()):.3f}, "
+                f"{preclip_norm_value:.3f}, "
                 f"objective_loss={loss_value:.4f}, skipped={oversized_gradient_skipped_batches}/"
                 f"{max_large_grad_skips}, consecutive={consecutive_large_grad_skips}; "
                 f"{gradient_evidence}; optimizer step and batch metrics/loss "
@@ -1559,11 +2061,17 @@ def train_epoch_il(
 
         if not scaler_overflow:
             consecutive_large_grad_skips = 0
-        telemetry.append(
-            scalar_metrics,
-            total_grad_norm_tensor,
-            grad_scaler_skipped=scaler_overflow,
-        )
+        if checked_stability_values is not None:
+            telemetry.append_checked_values(
+                checked_stability_values,
+                grad_scaler_skipped=scaler_overflow,
+            )
+        else:
+            telemetry.append(
+                scalar_metrics,
+                total_grad_norm_tensor,
+                grad_scaler_skipped=scaler_overflow,
+            )
 
         if log_grad_diagnostics and not grad_diag_logged:
             trainable_tensors = 0
@@ -1617,7 +2125,19 @@ def train_epoch_il(
         
         # Update train metrics on a configurable sample of batches. Validation
         # still computes full metrics; this keeps the hot training loop lighter.
-        if batch_idx % metrics_interval == 0 or batch_idx == len(train_loader) - 1:
+        collect_metrics = (
+            batch_idx % metrics_interval == 0
+            or batch_idx == len(train_loader) - 1
+        )
+        if collect_metrics:
+            if occurrence_count is not None:
+                occurrence_count = occurrence_count.to(
+                    device, non_blocking=non_blocking
+                )
+            if policy_mass_kept is not None:
+                policy_mass_kept = policy_mass_kept.to(
+                    device, non_blocking=non_blocking
+                )
             metric_moves = moves
             if policy_indices is not None:
                 soft_top_move = policy_indices[:, 0].to(dtype=moves.dtype)
@@ -1718,28 +2238,33 @@ def train_epoch_il(
     # Compute final metrics
     n = accepted_batches
     
+    epoch_objective_tensors = []
+    epoch_objective_names = []
+    for name, value in (
+        ('optimization_total', total_optimization_objective),
+        ('bn_branch_total', total_bn_branch_loss if v10_aux_enabled else None),
+        ('soft_policy_aux', total_soft_policy_aux_loss if v10_aux_enabled else None),
+        ('reply_policy_aux', total_reply_policy_aux_loss if v10_aux_enabled else None),
+    ):
+        if value is not None:
+            epoch_objective_names.append(name)
+            epoch_objective_tensors.append(value)
+    epoch_objective_values = (
+        torch.stack(epoch_objective_tensors).cpu().tolist()
+        if epoch_objective_tensors else []
+    )
+    epoch_objectives = dict(zip(epoch_objective_names, epoch_objective_values))
     losses = {
         'total': telemetry.loss_totals['total'] / n,
         'policy': telemetry.loss_totals['policy'] / n,
         'value': telemetry.loss_totals['value'] / n,
         'moves_left': telemetry.loss_totals['moves_left'] / n,
-        'optimization_total': (
-            float(total_optimization_objective.item()) / n
-            if total_optimization_objective is not None else 0.0
-        ),
+        'optimization_total': epoch_objectives.get('optimization_total', 0.0) / n,
     }
     if v10_aux_enabled:
-        losses['bn_branch_total'] = (
-            float(total_bn_branch_loss.item()) / n if total_bn_branch_loss is not None else 0.0
-        )
-        losses['soft_policy_aux'] = (
-            float(total_soft_policy_aux_loss.item()) / n
-            if total_soft_policy_aux_loss is not None else 0.0
-        )
-        losses['reply_policy_aux'] = (
-            float(total_reply_policy_aux_loss.item()) / n
-            if total_reply_policy_aux_loss is not None else 0.0
-        )
+        losses['bn_branch_total'] = epoch_objectives.get('bn_branch_total', 0.0) / n
+        losses['soft_policy_aux'] = epoch_objectives.get('soft_policy_aux', 0.0) / n
+        losses['reply_policy_aux'] = epoch_objectives.get('reply_policy_aux', 0.0) / n
     
     validate_il_epoch_losses(losses, 'training', enabled=v10_aux_enabled)
     metrics = metrics_calc.compute()
@@ -1911,16 +2436,12 @@ def evaluate_il(
                 policy_values = policy_values.to(device, non_blocking=non_blocking)
             if value_wdl is not None:
                 value_wdl = value_wdl.to(device, non_blocking=non_blocking)
-            if occurrence_count is not None:
-                occurrence_count = occurrence_count.to(device, non_blocking=non_blocking)
             if sample_weight is not None:
                 sample_weight = sample_weight.to(device, non_blocking=non_blocking)
             if value_sample_weight is not None:
                 value_sample_weight = value_sample_weight.to(device, non_blocking=non_blocking)
             if moves_left_log is not None:
                 moves_left_log = moves_left_log.to(device, non_blocking=non_blocking)
-            if policy_mass_kept is not None:
-                policy_mass_kept = policy_mass_kept.to(device, non_blocking=non_blocking)
             
             with torch.amp.autocast('cuda', enabled=use_amp, dtype=amp_dtype):
                 targets = {
@@ -1962,7 +2483,19 @@ def evaluate_il(
                 )
             telemetry.append(scalar_metrics)
             
-            if batch_idx % metrics_interval == 0 or batch_idx == len(val_loader) - 1:
+            collect_metrics = (
+                batch_idx % metrics_interval == 0
+                or batch_idx == len(val_loader) - 1
+            )
+            if collect_metrics:
+                if occurrence_count is not None:
+                    occurrence_count = occurrence_count.to(
+                        device, non_blocking=non_blocking
+                    )
+                if policy_mass_kept is not None:
+                    policy_mass_kept = policy_mass_kept.to(
+                        device, non_blocking=non_blocking
+                    )
                 metrics_calc.update(
                     policy_pred,
                     value_pred,

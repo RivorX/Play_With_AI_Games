@@ -32,6 +32,10 @@ def _with_model_spec_defaults(spec: dict, config: dict | None = None) -> dict:
             config,
             model_kwargs,
         )
+        # Older V10 model specs relied on PyTorch BatchNorm's default eps=1e-5.
+        # Preserve their loaded behavior while allowing new profiles to record
+        # a deliberately selected epsilon.
+        model_kwargs.setdefault("bn_epsilon", 1e-5)
         input_spec = normalized.setdefault("input_spec", {})
         input_spec.setdefault(
             "repetition_plane_mode", V10_DEFAULT_REPETITION_PLANE_MODE

@@ -2,7 +2,7 @@
 
 import csv
 import shutil
-from math import isfinite
+from math import isfinite, log
 from pathlib import Path
 
 import matplotlib
@@ -864,24 +864,289 @@ class ILLoggerMixin:
         """Plot IL training progress"""
         context_lines = self._build_plot_context_lines(wrap_width=150)
         elo_points, elo_epoch_markers, elo_mode_markers = self._il_elo_visual_data()
-        has_elo_data = bool(
-            elo_points or elo_epoch_markers or elo_mode_markers or self.best_final_elo_info
-        )
-        outcome_panels = [(5, 0)]
-        if has_elo_data:
-            outcome_panels.append((5, 1))
-        outcome_panels.append((5, 2))
-        sections = [
-            ('Learning and Losses', [(0, 0), (0, 1), (0, 2), (0, 3)], 2),
-            ('Policy Quality', [(1, 0), (1, 1), (1, 2), (1, 3), (1, 4), (1, 5)], 3),
-            ('Value and WDL', [(2, 0), (2, 1), (2, 2), (2, 3), (3, 0), (3, 1)], 3),
-            ('Moves-Left Auxiliary Task', [(3, 2)], 1),
-            ('Optimizer Diagnostics', [(4, 0), (4, 1), (4, 2)], 3),
-            ('Data Diagnostics and Outcomes', outcome_panels, 3 if has_elo_data else 2),
-        ]
-        fig, axes = create_dashboard(sections, width=19.0, panel_height=3.5)
+
+        def _is_finite(value):
+            try:
+                return isfinite(float(value))
+            except (TypeError, ValueError, OverflowError):
+                return False
+
+        def _has_finite_values(*series):
+            return any(
+                _is_finite(value)
+                for values in series
+                for value in (values or ())
+            )
+
+        def _has_finite_line(xs, ys):
+            return any(
+                _is_finite(x_value) and _is_finite(y_value)
+                for x_value, y_value in zip(xs or (), ys or ())
+            )
+
+        def _has_matching_train_val(train_series, val_series):
+            train_by_epoch = {}
+            for epoch, value in zip(self.iterations, train_series):
+                if _is_finite(epoch) and _is_finite(value):
+                    train_by_epoch[int(epoch)] = float(value)
+            return any(
+                _is_finite(epoch)
+                and _is_finite(value)
+                and int(epoch) in train_by_epoch
+                for epoch, value in zip(self.val_iterations, val_series)
+            )
+
+        def _entropy_history(entropy_values, effective_move_values):
+            """Use stored entropy, deriving only gaps from legacy exp(H) fields."""
+            result = []
+            count = max(len(entropy_values), len(effective_move_values))
+            for index in range(count):
+                entropy = entropy_values[index] if index < len(entropy_values) else None
+                if _is_finite(entropy):
+                    result.append(float(entropy))
+                    continue
+                effective_moves = (
+                    effective_move_values[index]
+                    if index < len(effective_move_values) else None
+                )
+                if _is_finite(effective_moves) and float(effective_moves) > 0.0:
+                    result.append(log(float(effective_moves)))
+                else:
+                    result.append(None)
+            return result
+
+        def _section_columns(panel_count, max_columns):
+            if panel_count <= 0:
+                return 1
+            if panel_count <= 2:
+                return panel_count
+            if panel_count == 3:
+                return min(3, max_columns)
+            if panel_count == 4:
+                return min(2, max_columns)
+            return max_columns
 
         val_epochs = self.val_iterations if self.val_iterations else []
+        train_prediction_entropy = _entropy_history(
+            self.train_policy_entropy, self.train_policy_effective_moves
+        )
+        val_prediction_entropy = _entropy_history(
+            self.val_policy_entropy, self.val_policy_effective_moves
+        )
+        train_target_entropy = _entropy_history(
+            self.train_policy_target_entropy, self.train_policy_target_effective_moves
+        )
+        val_target_entropy = _entropy_history(
+            self.val_policy_target_entropy, self.val_policy_target_effective_moves
+        )
+
+        loss_panels = [(0, 0), (0, 1), (0, 2)]
+        has_loss_gap = any(
+            _has_matching_train_val(train_series, val_series)
+            for train_series, val_series in (
+                (self.train_losses, self.val_losses),
+                (self.train_policy_losses, self.val_policy_losses),
+                (self.train_value_losses, self.val_value_losses),
+                (self.train_moves_left_losses, self.val_moves_left_losses),
+            )
+        )
+        if has_loss_gap:
+            loss_panels.append((0, 3))
+
+        policy_panels = []
+        has_policy_topk = any((
+            _has_finite_line(self.iterations, self.train_policy_top1),
+            _has_finite_line(self.iterations, self.train_policy_top3),
+            _has_finite_line(val_epochs, self.val_policy_top1),
+            _has_finite_line(val_epochs, self.val_policy_top3),
+        ))
+        if has_policy_topk:
+            policy_panels.append((1, 0))
+        has_policy_entropy = any((
+            _has_finite_line(self.iterations, train_prediction_entropy),
+            _has_finite_line(val_epochs, val_prediction_entropy),
+            _has_finite_line(self.iterations, train_target_entropy),
+            _has_finite_line(val_epochs, val_target_entropy),
+        ))
+        if has_policy_entropy:
+            policy_panels.append((1, 1))
+        target_coverage_series = (
+            self.train_policy_target_mass_top1,
+            self.train_policy_target_mass_top3,
+            self.train_policy_target_mass_top5,
+            self.train_policy_target_support_top1_prob,
+            self.val_policy_target_mass_top1,
+            self.val_policy_target_mass_top3,
+            self.val_policy_target_mass_top5,
+            self.val_policy_target_support_top1_prob,
+        )
+        if _has_finite_values(*target_coverage_series):
+            policy_panels.append((1, 2))
+        has_policy_gap = any(
+            _has_matching_train_val(train_series, val_series)
+            for train_series, val_series in (
+                (self.train_policy_top1, self.val_policy_top1),
+                (self.train_policy_top3, self.val_policy_top3),
+            )
+        )
+        if has_policy_gap:
+            policy_panels.append((1, 3))
+        has_legal_confidence = _has_finite_values(
+            self.train_policy_legal_top1_prob,
+            self.val_policy_legal_top1_prob,
+            self.train_policy_legal_top1_margin,
+            self.val_policy_legal_top1_margin,
+        )
+        if has_legal_confidence:
+            policy_panels.append((1, 5))
+
+        value_panels = []
+        if _has_finite_line(self.iterations, self.train_value_mae) or _has_finite_line(val_epochs, self.val_value_mae):
+            value_panels.append((2, 0))
+        value_phase_mae_series = (
+            self.train_value_mae_opening, self.train_value_mae_middlegame,
+            self.train_value_mae_endgame, self.val_value_mae_opening,
+            self.val_value_mae_middlegame, self.val_value_mae_endgame,
+        )
+        if _has_finite_values(*value_phase_mae_series):
+            value_panels.append((2, 1))
+        if _has_finite_line(self.iterations, self.train_value_wdl_ce) or _has_finite_line(val_epochs, self.val_value_wdl_ce):
+            value_panels.append((2, 2))
+        if _has_finite_line(self.iterations, self.train_value_wdl_acc) or _has_finite_line(val_epochs, self.val_value_wdl_acc):
+            value_panels.append((2, 3))
+        value_std_series = (
+            self.train_value_std_ratio_opening, self.train_value_std_ratio_middlegame,
+            self.train_value_std_ratio_endgame, self.val_value_std_ratio_opening,
+            self.val_value_std_ratio_middlegame, self.val_value_std_ratio_endgame,
+        )
+        if _has_finite_values(*value_std_series):
+            value_panels.append((3, 0))
+        value_ce_phase_series = (
+            self.train_value_wdl_ce_opening, self.train_value_wdl_ce_middlegame,
+            self.train_value_wdl_ce_endgame, self.val_value_wdl_ce_opening,
+            self.val_value_wdl_ce_middlegame, self.val_value_wdl_ce_endgame,
+        )
+        if _has_finite_values(*value_ce_phase_series):
+            value_panels.append((3, 1))
+
+        moves_left_panel_specs = []
+        moves_left_phase_series = {
+            'opening': (
+                self.train_moves_left_loss_opening, self.val_moves_left_loss_opening, '--',
+            ),
+            'middlegame': (
+                self.train_moves_left_loss_middlegame, self.val_moves_left_loss_middlegame, '-.',
+            ),
+            'endgame': (
+                self.train_moves_left_loss_endgame, self.val_moves_left_loss_endgame, ':',
+            ),
+        }
+        for phase_name, panel_key in (('opening', (3, 2)), ('middlegame', (3, 3))):
+            train_series, val_series, style = moves_left_phase_series[phase_name]
+            if (
+                _has_finite_line(self.iterations, train_series)
+                or _has_finite_line(val_epochs, val_series)
+            ):
+                moves_left_panel_specs.append({
+                    'key': panel_key,
+                    'title': f"Moves-Left Loss: {phase_name.title()}",
+                    'components': [(phase_name.title(), train_series, val_series, style, 2.0)],
+                })
+
+        endgame_train, endgame_val, endgame_style = moves_left_phase_series['endgame']
+        overall_train = self.train_moves_left_losses
+        overall_val = self.val_moves_left_losses
+        has_endgame_moves = (
+            _has_finite_line(self.iterations, endgame_train)
+            or _has_finite_line(val_epochs, endgame_val)
+        )
+        has_overall_moves = (
+            _has_finite_line(self.iterations, overall_train)
+            or _has_finite_line(val_epochs, overall_val)
+        )
+        if has_endgame_moves or has_overall_moves:
+            if has_endgame_moves and has_overall_moves:
+                moves_title = 'Moves-Left Loss: Endgame + Overall'
+            elif has_endgame_moves:
+                moves_title = 'Moves-Left Loss: Endgame'
+            else:
+                moves_title = 'Moves-Left Loss: Overall'
+            components = []
+            if has_endgame_moves:
+                components.append(('Endgame', endgame_train, endgame_val, endgame_style, 2.0))
+            if has_overall_moves:
+                components.append(('Overall', overall_train, overall_val, '-', 2.2))
+            moves_left_panel_specs.append({
+                'key': (3, 4),
+                'title': moves_title,
+                'components': components,
+            })
+        moves_left_panels = [spec['key'] for spec in moves_left_panel_specs]
+
+        has_gradient_probe = any(
+            _is_finite(policy_norm) and float(policy_norm) > 0.0
+            and _is_finite(value_norm) and float(value_norm) > 0.0
+            for policy_norm, value_norm in zip(
+                self.train_grad_policy_probe_norm,
+                self.train_grad_value_probe_norm,
+            )
+        )
+        family_gradient_series = (
+            self.train_grad_backbone_norm,
+            self.train_grad_policy_head_norm,
+            self.train_grad_value_head_norm,
+        )
+        has_family_gradients = any(
+            _is_finite(value) and float(value) > 0.0
+            for series in family_gradient_series for value in series
+        )
+        has_optimizer_gradients = any(
+            _is_finite(value) and float(value) > 0.0
+            for value in self.train_grad_total_norm
+        )
+        optimizer_panels = []
+        if has_gradient_probe:
+            optimizer_panels.append((4, 0))
+        if has_family_gradients:
+            optimizer_panels.append((4, 1))
+        if has_optimizer_gradients:
+            optimizer_panels.append((4, 2))
+
+        soft_panel_series = (
+            self.train_soft_occurrence_avg, self.train_soft_occurrence_max,
+            self.train_soft_sample_weight_avg, self.train_soft_policy_mass_kept_avg,
+            self.train_soft_policy_mass_kept_min, self.val_soft_occurrence_avg,
+            self.val_soft_occurrence_max, self.val_soft_sample_weight_avg,
+            self.val_soft_policy_mass_kept_avg, self.val_soft_policy_mass_kept_min,
+        )
+        outcome_panels = [(5, 0)] if _has_finite_values(*soft_panel_series) else []
+        has_finite_elo = any(
+            _is_finite(epoch) and _is_finite(value) for epoch, value in elo_points
+        ) or any(
+            _is_finite(marker.get('epoch')) and _is_finite(marker.get('elo'))
+            for marker in elo_mode_markers
+        ) or (
+            self.best_final_elo_info is not None
+            and len(self.best_final_elo_info) >= 2
+            and _is_finite(self.best_final_elo_info[0])
+            and _is_finite(self.best_final_elo_info[1])
+        )
+        has_elo_data = has_finite_elo
+        if has_elo_data:
+            outcome_panels.append((5, 1))
+        has_validation_summary = _has_finite_line(val_epochs, self.val_losses)
+        if has_validation_summary:
+            outcome_panels.append((5, 2))
+
+        sections = [
+            ('Learning and Losses', loss_panels, _section_columns(len(loss_panels), 3)),
+            ('Policy Quality', policy_panels, _section_columns(len(policy_panels), 3)),
+            ('Value and WDL', value_panels, _section_columns(len(value_panels), 3)),
+            ('Moves-Left Auxiliary Task', moves_left_panels, _section_columns(len(moves_left_panels), 3)),
+            ('Optimizer Diagnostics', optimizer_panels, _section_columns(len(optimizer_panels), 3)),
+            ('Data Diagnostics and Outcomes', outcome_panels, _section_columns(len(outcome_panels), 3)),
+        ]
+        fig, axes = create_dashboard(sections, width=19.0, panel_height=3.5)
 
         colors = {
             'train': '#2563EB',
@@ -1050,19 +1315,6 @@ class ILLoggerMixin:
                 bbox=dict(boxstyle='round,pad=0.25', fc='white', ec='#CBD5E1', alpha=0.9),
             )
 
-        def _show_no_data(ax, message='Available in next run'):
-            ax.text(
-                0.5,
-                0.5,
-                message,
-                transform=ax.transAxes,
-                ha='center',
-                va='center',
-                fontsize=10,
-                color=colors['muted'],
-                bbox=dict(boxstyle='round,pad=0.35', fc='#F8FAFC', ec='#CBD5E1', alpha=0.95),
-            )
-
         def _draw_resume_markers(ax, annotate=False):
             if not self.resume_markers:
                 return
@@ -1168,178 +1420,111 @@ class ILLoggerMixin:
         _style_axis(ax, 'Value Loss', 'Loss')
         _apply_sorted_legend(ax, fontsize=8)
 
-        ax = axes[0, 3]
-        _style_axis(ax, 'Relative Loss Generalization Gap', 'Val − train / |train|', percent=True)
-        loss_gap_series = [
-            ('Total', self.train_losses, self.val_losses, '#111827'),
-            ('Policy', self.train_policy_losses, self.val_policy_losses, colors['policy']),
-            ('Value', self.train_value_losses, self.val_value_losses, colors['value']),
-            ('Moves-left', self.train_moves_left_losses, self.val_moves_left_losses, colors['gap']),
-        ]
-        has_loss_gap = False
-        for label, train_series, val_series, color in loss_gap_series:
-            gap_x, gap_y = _relative_val_gap(train_series, val_series)
-            if gap_x:
-                has_loss_gap = True
-                _plot_line(ax, gap_x, gap_y, label, color, marker='o', smooth=False)
-        if has_loss_gap:
+        if (0, 3) in axes:
+            ax = axes[0, 3]
+            _style_axis(ax, 'Relative Loss Generalization Gap', 'Val − train / |train|', percent=True)
+            loss_gap_series = [
+                ('Total', self.train_losses, self.val_losses, '#111827'),
+                ('Policy', self.train_policy_losses, self.val_policy_losses, colors['policy']),
+                ('Value', self.train_value_losses, self.val_value_losses, colors['value']),
+                ('Moves-left', self.train_moves_left_losses, self.val_moves_left_losses, colors['gap']),
+            ]
+            for label, train_series, val_series, color in loss_gap_series:
+                gap_x, gap_y = _relative_val_gap(train_series, val_series)
+                if gap_x:
+                    _plot_line(ax, gap_x, gap_y, label, color, marker='o', smooth=False)
             ax.axhline(0.0, color=colors['muted'], linestyle=':', linewidth=1.2)
             _apply_sorted_legend(ax, fontsize=8)
-        else:
-            _show_no_data(ax, 'Requires matching train and validation epochs')
 
         # Row 2: policy quality
-        ax = axes[1, 0]
-        _plot_line(ax, self.iterations, self.train_policy_top1, 'Train Top-1', colors['train'])
-        _plot_line(ax, self.iterations, self.train_policy_top3, 'Train Top-3', colors['train'], style='--', alpha=0.65)
-        _plot_line(ax, val_epochs, self.val_policy_top1, 'Val Top-1', colors['val'], marker='o')
-        _plot_line(ax, val_epochs, self.val_policy_top3, 'Val Top-3', colors['val'], style='--', marker='o', alpha=0.75)
-        _mark_best(ax, val_epochs, self.val_policy_top1, mode='max', label='best top1')
-        _style_axis(ax, 'Policy Top-k Accuracy', 'Accuracy', percent=True)
-        _set_percent_ylim(
-            ax,
-            list(self.train_policy_top1)
-            + list(self.train_policy_top3)
-            + list(self.val_policy_top1)
-            + list(self.val_policy_top3),
-            min_pad=0.03,
-        )
-        _apply_sorted_legend(ax, fontsize=8)
-
-        ax = axes[1, 1]
-        _style_axis(ax, 'Policy Sharpness vs Target', 'Effective legal moves')
-        policy_sharpness_values = (
-            list(self.train_policy_effective_moves)
-            + list(self.val_policy_effective_moves)
-            + list(self.train_policy_legal_effective_moves)
-            + list(self.val_policy_legal_effective_moves)
-            + list(self.train_policy_target_effective_moves)
-            + list(self.val_policy_target_effective_moves)
-        )
-        policy_sharpness_values = [float(v) for v in policy_sharpness_values if v is not None and float(v or 0.0) > 0.0]
-        if policy_sharpness_values:
-            _plot_line(ax, self.iterations, self.train_policy_effective_moves, 'Train model', colors['train'])
-            _plot_line(ax, val_epochs, self.val_policy_effective_moves, 'Val model', colors['val'], marker='o')
-            if any(float(v or 0.0) > 0.0 for v in self.train_policy_legal_effective_moves):
-                _plot_line(ax, self.iterations, self.train_policy_legal_effective_moves, 'Train legal', '#0F766E', style=':', alpha=0.8)
-            if any(float(v or 0.0) > 0.0 for v in self.val_policy_legal_effective_moves):
-                _plot_line(ax, val_epochs, self.val_policy_legal_effective_moves, 'Val legal', '#B45309', style=':', marker='o', alpha=0.8)
-            _plot_line(ax, self.iterations, self.train_policy_target_effective_moves, 'Train target', '#0891B2', style='--', alpha=0.8)
-            _plot_line(ax, val_epochs, self.val_policy_target_effective_moves, 'Val target', '#F59E0B', style='--', marker='o', alpha=0.8)
-            y_min = min(policy_sharpness_values)
-            y_max = max(policy_sharpness_values)
-            pad = max(0.5, (y_max - y_min) * 0.18)
-            ax.set_ylim(max(0.0, y_min - pad), y_max + pad)
+        if (1, 0) in axes:
+            ax = axes[1, 0]
+            _plot_line(ax, self.iterations, self.train_policy_top1, 'Train Top-1', colors['train'])
+            _plot_line(ax, self.iterations, self.train_policy_top3, 'Train Top-3', colors['train'], style='--', alpha=0.65)
+            _plot_line(ax, val_epochs, self.val_policy_top1, 'Val Top-1', colors['val'], marker='o')
+            _plot_line(ax, val_epochs, self.val_policy_top3, 'Val Top-3', colors['val'], style='--', marker='o', alpha=0.75)
+            _mark_best(ax, val_epochs, self.val_policy_top1, mode='max', label='best top1')
+            _style_axis(ax, 'Policy Top-k Accuracy', 'Accuracy', percent=True)
+            _set_percent_ylim(
+                ax,
+                list(self.train_policy_top1)
+                + list(self.train_policy_top3)
+                + list(self.val_policy_top1)
+                + list(self.val_policy_top3),
+                min_pad=0.03,
+            )
             _apply_sorted_legend(ax, fontsize=8)
-        else:
-            _show_no_data(ax, 'Available in next run')
 
-        ax = axes[1, 2]
-        _plot_line(ax, self.iterations, self.train_policy_target_mass_top1, 'Train mass@1', colors['train'], alpha=0.85)
-        _plot_line(ax, self.iterations, self.train_policy_target_mass_top3, 'Train mass@3', colors['train'], style='--', alpha=0.72)
-        _plot_line(ax, self.iterations, self.train_policy_target_mass_top5, 'Train mass@5', colors['train'], style=':', alpha=0.72)
-        _plot_line(ax, val_epochs, self.val_policy_target_mass_top1, 'Val mass@1', colors['val'], marker='o', alpha=0.85)
-        _plot_line(ax, val_epochs, self.val_policy_target_mass_top3, 'Val mass@3', colors['val'], style='--', marker='o', alpha=0.72)
-        _plot_line(ax, val_epochs, self.val_policy_target_mass_top5, 'Val mass@5', colors['val'], style=':', marker='o', alpha=0.72)
-        if any(float(v or 0.0) > 0.0 for v in self.train_policy_target_support_top1_prob):
-            _plot_line(ax, self.iterations, self.train_policy_target_support_top1_prob, 'Train support top1', '#0F766E', style='-.', alpha=0.82)
-        if any(float(v or 0.0) > 0.0 for v in self.val_policy_target_support_top1_prob):
-            _plot_line(ax, val_epochs, self.val_policy_target_support_top1_prob, 'Val support top1', '#B45309', style='-.', marker='o', alpha=0.82)
-        _style_axis(ax, 'Soft Target Coverage + Support Confidence', 'Probability / mass', percent=True)
-        _set_percent_ylim(
-            ax,
-            list(self.train_policy_target_mass_top1)
-            + list(self.train_policy_target_mass_top3)
-            + list(self.train_policy_target_mass_top5)
-            + list(self.val_policy_target_mass_top1)
-            + list(self.val_policy_target_mass_top3)
-            + list(self.val_policy_target_mass_top5)
-            + list(self.train_policy_target_support_top1_prob)
-            + list(self.val_policy_target_support_top1_prob),
-            min_pad=0.03,
-        )
-        policy_mass_values = (
-            list(self.train_policy_target_mass_top1)
-            + list(self.train_policy_target_mass_top3)
-            + list(self.train_policy_target_mass_top5)
-            + list(self.val_policy_target_mass_top1)
-            + list(self.val_policy_target_mass_top3)
-            + list(self.val_policy_target_mass_top5)
-            + list(self.train_policy_target_support_top1_prob)
-            + list(self.val_policy_target_support_top1_prob)
-        )
-        if any(float(v or 0.0) > 0.0 for v in policy_mass_values):
+        if (1, 1) in axes:
+            ax = axes[1, 1]
+            _plot_line(ax, self.iterations, train_prediction_entropy, 'Train prediction', colors['train'])
+            _plot_line(ax, val_epochs, val_prediction_entropy, 'Val prediction', colors['val'], marker='o')
+            _plot_line(ax, self.iterations, train_target_entropy, 'Train soft target', '#0891B2', style='--')
+            _plot_line(ax, val_epochs, val_target_entropy, 'Val soft target', '#F59E0B', style='--', marker='o')
+            _style_axis(ax, 'Policy Entropy', 'Entropy (nats)')
             _apply_sorted_legend(ax, fontsize=8)
-        else:
-            _show_no_data(ax, 'Needs new CSV columns')
 
-        ax = axes[1, 3]
-        _style_axis(ax, 'Policy Top-k Generalization Gap', 'Val − train (percentage points)')
-        top1_gap_x, top1_gap = _val_gap(self.train_policy_top1, self.val_policy_top1)
-        top3_gap_x, top3_gap = _val_gap(self.train_policy_top3, self.val_policy_top3)
-        if top1_gap or top3_gap:
-            _plot_line(ax, top1_gap_x, top1_gap, 'Top-1', colors['policy'], marker='o', smooth=False)
-            _plot_line(ax, top3_gap_x, top3_gap, 'Top-3', colors['elo'], marker='o', smooth=False)
-            ax.axhline(0.0, color=colors['muted'], linestyle=':', linewidth=1.2)
-            ax.yaxis.set_major_formatter(PercentFormatter(1.0))
+        if (1, 2) in axes:
+            ax = axes[1, 2]
+            _plot_line(ax, self.iterations, self.train_policy_target_mass_top1, 'Train mass@1', colors['train'], alpha=0.85)
+            _plot_line(ax, self.iterations, self.train_policy_target_mass_top3, 'Train mass@3', colors['train'], style='--', alpha=0.72)
+            _plot_line(ax, self.iterations, self.train_policy_target_mass_top5, 'Train mass@5', colors['train'], style=':', alpha=0.72)
+            _plot_line(ax, val_epochs, self.val_policy_target_mass_top1, 'Val mass@1', colors['val'], marker='o', alpha=0.85)
+            _plot_line(ax, val_epochs, self.val_policy_target_mass_top3, 'Val mass@3', colors['val'], style='--', marker='o', alpha=0.72)
+            _plot_line(ax, val_epochs, self.val_policy_target_mass_top5, 'Val mass@5', colors['val'], style=':', marker='o', alpha=0.72)
+            if _has_finite_values(self.train_policy_target_support_top1_prob):
+                _plot_line(ax, self.iterations, self.train_policy_target_support_top1_prob, 'Train support top1', '#0F766E', style='-.', alpha=0.82)
+            if _has_finite_values(self.val_policy_target_support_top1_prob):
+                _plot_line(ax, val_epochs, self.val_policy_target_support_top1_prob, 'Val support top1', '#B45309', style='-.', marker='o', alpha=0.82)
+            _style_axis(ax, 'Soft Target Coverage + Support Confidence', 'Probability / mass', percent=True)
+            _set_percent_ylim(
+                ax,
+                list(self.train_policy_target_mass_top1)
+                + list(self.train_policy_target_mass_top3)
+                + list(self.train_policy_target_mass_top5)
+                + list(self.val_policy_target_mass_top1)
+                + list(self.val_policy_target_mass_top3)
+                + list(self.val_policy_target_mass_top5)
+                + list(self.train_policy_target_support_top1_prob)
+                + list(self.val_policy_target_support_top1_prob),
+                min_pad=0.03,
+            )
             _apply_sorted_legend(ax, fontsize=8)
-        else:
-            _show_no_data(ax, 'Requires matching train and validation epochs')
 
-        ax = axes[1, 4]
-        _style_axis(ax, 'Top-3 Accuracy Headroom', 'Top-3 − top-1 (percentage points)', percent=True)
-        def _headroom(top1_values, top3_values):
-            values = []
-            for top1, top3 in zip(top1_values, top3_values):
-                try:
-                    values.append(float(top3) - float(top1))
-                except (TypeError, ValueError):
-                    values.append(float('nan'))
-            return values
+        if (1, 3) in axes:
+            ax = axes[1, 3]
+            _style_axis(ax, 'Policy Top-k Generalization Gap', 'Val − train (percentage points)')
+            top1_gap_x, top1_gap = _val_gap(self.train_policy_top1, self.val_policy_top1)
+            top3_gap_x, top3_gap = _val_gap(self.train_policy_top3, self.val_policy_top3)
+            if top1_gap or top3_gap:
+                _plot_line(ax, top1_gap_x, top1_gap, 'Top-1', colors['policy'], marker='o', smooth=False)
+                _plot_line(ax, top3_gap_x, top3_gap, 'Top-3', colors['elo'], marker='o', smooth=False)
+                ax.axhline(0.0, color=colors['muted'], linestyle=':', linewidth=1.2)
+                ax.yaxis.set_major_formatter(PercentFormatter(1.0))
+                _apply_sorted_legend(ax, fontsize=8)
 
-        train_headroom = _headroom(self.train_policy_top1, self.train_policy_top3)
-        val_headroom = _headroom(self.val_policy_top1, self.val_policy_top3)
-        if train_headroom or val_headroom:
-            _plot_line(ax, self.iterations[:len(train_headroom)], train_headroom, 'Train', colors['train'], smooth=False)
-            _plot_line(ax, val_epochs[:len(val_headroom)], val_headroom, 'Val', colors['val'], marker='o', smooth=False)
-            ax.axhline(0.0, color=colors['muted'], linestyle=':', linewidth=1.2)
-            _apply_sorted_legend(ax, fontsize=8)
-        else:
-            _show_no_data(ax, 'Requires top-1 and top-3 policy accuracy')
-
-        ax = axes[1, 5]
-        _style_axis(ax, 'Legal Policy Confidence and Margin', 'Probability gap', percent=True)
-        confidence_values = (
-            list(self.train_policy_legal_top1_prob)
-            + list(self.val_policy_legal_top1_prob)
-            + list(self.train_policy_legal_top1_margin)
-            + list(self.val_policy_legal_top1_margin)
-        )
-        if any(value is not None and float(value or 0.0) > 0.0 for value in confidence_values):
+        if (1, 5) in axes:
+            ax = axes[1, 5]
+            _style_axis(ax, 'Legal Policy Confidence and Margin', 'Probability gap', percent=True)
             _plot_line(ax, self.iterations, self.train_policy_legal_top1_prob, 'Train top-1 prob', colors['train'])
             _plot_line(ax, val_epochs, self.val_policy_legal_top1_prob, 'Val top-1 prob', colors['val'], marker='o')
             _plot_line(ax, self.iterations, self.train_policy_legal_top1_margin, 'Train top-1 margin', colors['policy'], style='--')
             _plot_line(ax, val_epochs, self.val_policy_legal_top1_margin, 'Val top-1 margin', colors['elo'], style='--', marker='o')
             ax.set_ylim(bottom=0.0, top=1.0)
             _apply_sorted_legend(ax, fontsize=8)
-        else:
-            _show_no_data(ax, 'Legal confidence telemetry unavailable')
 
         # Row 3: value
-        ax = axes[2, 0]
-        _plot_line(ax, self.iterations, self.train_value_mae, 'Train MAE', colors['train'])
-        _plot_line(ax, val_epochs, self.val_value_mae, 'Val MAE', colors['val'], marker='o')
-        _mark_best(ax, val_epochs, self.val_value_mae, mode='min', label='best mae')
-        _style_axis(ax, 'Value Scalar MAE', 'MAE')
-        _apply_sorted_legend(ax, fontsize=8)
+        if (2, 0) in axes:
+            ax = axes[2, 0]
+            _plot_line(ax, self.iterations, self.train_value_mae, 'Train MAE', colors['train'])
+            _plot_line(ax, val_epochs, self.val_value_mae, 'Val MAE', colors['val'], marker='o')
+            _mark_best(ax, val_epochs, self.val_value_mae, mode='min', label='best mae')
+            _style_axis(ax, 'Value Scalar MAE', 'MAE')
+            _apply_sorted_legend(ax, fontsize=8)
 
-        ax = axes[2, 1]
-        _style_axis(ax, 'Value MAE by Phase', 'MAE')
-        value_phase_mae_values = (
-            list(self.train_value_mae_opening) + list(self.train_value_mae_middlegame) + list(self.train_value_mae_endgame)
-            + list(self.val_value_mae_opening) + list(self.val_value_mae_middlegame) + list(self.val_value_mae_endgame)
-        )
-        if any(float(v or 0.0) > 0.0 for v in value_phase_mae_values):
+        if (2, 1) in axes:
+            ax = axes[2, 1]
+            _style_axis(ax, 'Value MAE by Phase', 'MAE')
             _plot_line(ax, self.iterations, self.train_value_mae_opening, 'Train Opening', colors['train'], style='--', alpha=0.72)
             _plot_line(ax, self.iterations, self.train_value_mae_middlegame, 'Train Middlegame', colors['train'], alpha=0.95)
             _plot_line(ax, self.iterations, self.train_value_mae_endgame, 'Train Endgame', colors['train'], style=':', alpha=0.72)
@@ -1347,88 +1532,72 @@ class ILLoggerMixin:
             _plot_line(ax, val_epochs, self.val_value_mae_middlegame, 'Val Middlegame', colors['val'], marker='o', alpha=0.95)
             _plot_line(ax, val_epochs, self.val_value_mae_endgame, 'Val Endgame', colors['val'], style=':', marker='o', alpha=0.72)
             _apply_sorted_legend(ax, fontsize=7, loc='best')
-        else:
-            _show_no_data(ax, 'Available in next run')
 
-        ax = axes[2, 2]
-        _plot_line(ax, self.iterations, self.train_value_wdl_ce, 'Train WDL CE', colors['train'], smooth=False)
-        _plot_line(ax, val_epochs, self.val_value_wdl_ce, 'Val WDL CE', colors['val'], marker='o', smooth=False)
-        _mark_best(ax, val_epochs, self.val_value_wdl_ce, mode='min', label='best')
-        _style_axis(ax, 'Value WDL Cross-Entropy', 'CE')
-        if self.train_value_wdl_ce or self.val_value_wdl_ce:
+        if (2, 2) in axes:
+            ax = axes[2, 2]
+            _plot_line(ax, self.iterations, self.train_value_wdl_ce, 'Train WDL CE', colors['train'], smooth=False)
+            _plot_line(ax, val_epochs, self.val_value_wdl_ce, 'Val WDL CE', colors['val'], marker='o', smooth=False)
+            _mark_best(ax, val_epochs, self.val_value_wdl_ce, mode='min', label='best')
+            _style_axis(ax, 'Value WDL Cross-Entropy', 'CE')
             _apply_sorted_legend(ax, fontsize=8)
 
-        ax = axes[2, 3]
-        _plot_line(ax, self.iterations, self.train_value_wdl_acc, 'Train WDL accuracy', colors['train'])
-        _plot_line(ax, val_epochs, self.val_value_wdl_acc, 'Val WDL accuracy', colors['val'], marker='o')
-        _style_axis(ax, 'Value WDL Accuracy', 'Accuracy', percent=True)
-        if any(float(value or 0.0) > 0.0 for value in self.train_value_wdl_acc + self.val_value_wdl_acc):
+        if (2, 3) in axes:
+            ax = axes[2, 3]
+            _plot_line(ax, self.iterations, self.train_value_wdl_acc, 'Train WDL accuracy', colors['train'])
+            _plot_line(ax, val_epochs, self.val_value_wdl_acc, 'Val WDL accuracy', colors['val'], marker='o')
+            _style_axis(ax, 'Value WDL Accuracy', 'Accuracy', percent=True)
             ax.set_ylim(0.0, 1.0)
             _mark_best(ax, val_epochs, self.val_value_wdl_acc, mode='max', label='best')
             _apply_sorted_legend(ax, fontsize=8)
-        else:
-            _show_no_data(ax, 'WDL accuracy telemetry unavailable')
 
         # Row 4: value diagnostics and moves-left
-        ax = axes[3, 0]
-        _plot_line(ax, self.iterations, self.train_value_std_ratio_opening, 'Train Opening', colors['train'], style='--', alpha=0.72)
-        _plot_line(ax, self.iterations, self.train_value_std_ratio_middlegame, 'Train Middlegame', colors['train'], alpha=0.95)
-        _plot_line(ax, self.iterations, self.train_value_std_ratio_endgame, 'Train Endgame', colors['train'], style=':', alpha=0.72)
-        _plot_line(ax, val_epochs, self.val_value_std_ratio_opening, 'Val Opening', colors['val'], style='--', marker='o', alpha=0.72)
-        _plot_line(ax, val_epochs, self.val_value_std_ratio_middlegame, 'Val Middlegame', colors['val'], marker='o', alpha=0.95)
-        _plot_line(ax, val_epochs, self.val_value_std_ratio_endgame, 'Val Endgame', colors['val'], style=':', marker='o', alpha=0.72)
-        ax.axhline(1.0, color=colors['muted'], linestyle=':', linewidth=1.2)
-        _style_axis(ax, 'Value Std Ratio by Phase', 'Pred std / target std')
-        if (
-            self.train_value_std_ratio_opening or self.train_value_std_ratio_middlegame
-            or self.train_value_std_ratio_endgame or self.val_value_std_ratio_opening
-            or self.val_value_std_ratio_middlegame or self.val_value_std_ratio_endgame
-        ):
-            _apply_sorted_legend(ax, fontsize=7, loc='best')
-        else:
-            _show_no_data(ax, 'Needs new CSV columns')
-
-        ax = axes[3, 1]
-        _plot_line(ax, self.iterations, self.train_value_wdl_ce_opening, 'Train Opening', colors['train'], style='--', alpha=0.75)
-        _plot_line(ax, self.iterations, self.train_value_wdl_ce_middlegame, 'Train Middlegame', colors['train'], alpha=0.95)
-        _plot_line(ax, self.iterations, self.train_value_wdl_ce_endgame, 'Train Endgame', colors['train'], style=':', alpha=0.75)
-        _plot_line(ax, val_epochs, self.val_value_wdl_ce_opening, 'Val Opening', colors['val'], style='--', marker='o', alpha=0.75)
-        _plot_line(ax, val_epochs, self.val_value_wdl_ce_middlegame, 'Val Middlegame', colors['val'], marker='o', alpha=0.95)
-        _plot_line(ax, val_epochs, self.val_value_wdl_ce_endgame, 'Val Endgame', colors['val'], style=':', marker='o', alpha=0.75)
-        _style_axis(ax, 'Value WDL CE by Phase', 'CE')
-        if (
-            self.train_value_wdl_ce_opening or self.train_value_wdl_ce_middlegame
-            or self.train_value_wdl_ce_endgame or self.val_value_wdl_ce_opening
-            or self.val_value_wdl_ce_middlegame or self.val_value_wdl_ce_endgame
-        ):
+        if (3, 0) in axes:
+            ax = axes[3, 0]
+            _plot_line(ax, self.iterations, self.train_value_std_ratio_opening, 'Train Opening', colors['train'], style='--', alpha=0.72)
+            _plot_line(ax, self.iterations, self.train_value_std_ratio_middlegame, 'Train Middlegame', colors['train'], alpha=0.95)
+            _plot_line(ax, self.iterations, self.train_value_std_ratio_endgame, 'Train Endgame', colors['train'], style=':', alpha=0.72)
+            _plot_line(ax, val_epochs, self.val_value_std_ratio_opening, 'Val Opening', colors['val'], style='--', marker='o', alpha=0.72)
+            _plot_line(ax, val_epochs, self.val_value_std_ratio_middlegame, 'Val Middlegame', colors['val'], marker='o', alpha=0.95)
+            _plot_line(ax, val_epochs, self.val_value_std_ratio_endgame, 'Val Endgame', colors['val'], style=':', marker='o', alpha=0.72)
+            ax.axhline(1.0, color=colors['muted'], linestyle=':', linewidth=1.2)
+            _style_axis(ax, 'Value Std Ratio by Phase', 'Pred std / target std')
             _apply_sorted_legend(ax, fontsize=7, loc='best')
 
-        ax = axes[3, 2]
-        _plot_line(ax, self.iterations, self.train_moves_left_losses, 'Train Global', colors['train'], linewidth=2.2)
-        _plot_line(ax, self.iterations, self.train_moves_left_loss_opening, 'Train Opening', colors['train'], style='--', alpha=0.72)
-        _plot_line(ax, self.iterations, self.train_moves_left_loss_middlegame, 'Train Middlegame', colors['train'], style='-.', alpha=0.72)
-        _plot_line(ax, self.iterations, self.train_moves_left_loss_endgame, 'Train Endgame', colors['train'], style=':', alpha=0.72)
-        _plot_line(ax, val_epochs, self.val_moves_left_losses, 'Val Global', colors['val'], marker='o', linewidth=2.2)
-        _plot_line(ax, val_epochs, self.val_moves_left_loss_opening, 'Val Opening', colors['val'], style='--', marker='o', alpha=0.72)
-        _plot_line(ax, val_epochs, self.val_moves_left_loss_middlegame, 'Val Middlegame', colors['val'], style='-.', marker='o', alpha=0.72)
-        _plot_line(ax, val_epochs, self.val_moves_left_loss_endgame, 'Val Endgame', colors['val'], style=':', marker='o', alpha=0.72)
-        _style_axis(ax, 'Moves-Left SmoothL1 Loss by Phase', 'Loss')
-        if self.train_moves_left_losses or self.val_moves_left_losses:
+        if (3, 1) in axes:
+            ax = axes[3, 1]
+            _plot_line(ax, self.iterations, self.train_value_wdl_ce_opening, 'Train Opening', colors['train'], style='--', alpha=0.75)
+            _plot_line(ax, self.iterations, self.train_value_wdl_ce_middlegame, 'Train Middlegame', colors['train'], alpha=0.95)
+            _plot_line(ax, self.iterations, self.train_value_wdl_ce_endgame, 'Train Endgame', colors['train'], style=':', alpha=0.75)
+            _plot_line(ax, val_epochs, self.val_value_wdl_ce_opening, 'Val Opening', colors['val'], style='--', marker='o', alpha=0.75)
+            _plot_line(ax, val_epochs, self.val_value_wdl_ce_middlegame, 'Val Middlegame', colors['val'], marker='o', alpha=0.95)
+            _plot_line(ax, val_epochs, self.val_value_wdl_ce_endgame, 'Val Endgame', colors['val'], style=':', marker='o', alpha=0.75)
+            _style_axis(ax, 'Value WDL CE by Phase', 'CE')
             _apply_sorted_legend(ax, fontsize=7, loc='best')
-        else:
-            _show_no_data(ax, 'Needs new CSV columns')
+
+        for panel_spec in moves_left_panel_specs:
+            ax = axes[panel_spec['key']]
+            _style_axis(ax, panel_spec['title'], 'Loss')
+            for label, train_series, val_series, style, linewidth in panel_spec['components']:
+                _plot_line(
+                    ax, self.iterations, train_series, f'Train {label}', colors['train'],
+                    style=style, linewidth=linewidth,
+                )
+                _plot_line(
+                    ax, val_epochs, val_series, f'Val {label}', colors['val'],
+                    style=style, marker='o', linewidth=linewidth,
+                )
+            _apply_sorted_legend(ax, fontsize=7, loc='best')
 
         # Row 5: optimizer diagnostics.  The shared-tower probe is sampled once
         # per epoch; clipping statistics cover every optimizer batch.
         self._ensure_il_gradient_storage()
 
-        ax = axes[4, 0]
-        _style_axis(ax, 'Policy vs Value + Moves-Left Gradient Probe', 'Probe grad norm (log)')
-        policy_probe = self.train_grad_policy_probe_norm
-        value_probe = self.train_grad_value_probe_norm
-        cosine_values = self.train_grad_policy_value_cosine
-        has_task_gradient = any(float(v or 0.0) > 0.0 for v in policy_probe + value_probe)
-        if has_task_gradient:
+        if (4, 0) in axes:
+            ax = axes[4, 0]
+            _style_axis(ax, 'Policy vs Value + Moves-Left Gradient Probe', 'Probe grad norm (log)')
+            policy_probe = self.train_grad_policy_probe_norm
+            value_probe = self.train_grad_value_probe_norm
+            cosine_values = self.train_grad_policy_value_cosine
             policy_plot = [
                 float(v) if v is not None and float(v) > 0.0 else float('nan')
                 for v in policy_probe
@@ -1444,39 +1613,33 @@ class ILLoggerMixin:
             _plot_line(ax, self.iterations, policy_plot, 'Policy objective', colors['train'], marker='o', smooth=False)
             _plot_line(ax, self.iterations, value_plot, 'Value + MLH objective', colors['value'], marker='o', smooth=False)
             ax.set_yscale('log')
-            cosine_ax = ax.twinx()
-            _plot_line(cosine_ax, self.iterations, cosine_plot, 'Policy/value cosine', colors['gap'], style='--', marker='o', smooth=False)
-            cosine_ax.axhline(0.0, color=colors['muted'], linestyle=':', linewidth=1.0)
-            cosine_ax.set_ylim(-1.05, 1.05)
-            cosine_ax.tick_params(axis='y', labelcolor=colors['gap'])
-            cosine_ax.spines['right'].set_alpha(0.18)
-            ax.text(
-                0.02, 0.96, 'cosine: + aligned, - conflicting; value objective includes moves-left loss',
-                transform=ax.transAxes, ha='left', va='top', fontsize=7.5, color='#475569',
-            )
-            _legend_below(ax, cosine_ax, ncol=3)
-        else:
-            _show_no_data(ax, 'No valid shared-norm probe samples recorded')
+            if _has_finite_values(cosine_values):
+                cosine_ax = ax.twinx()
+                _plot_line(cosine_ax, self.iterations, cosine_plot, 'Policy/value cosine', colors['gap'], style='--', marker='o', smooth=False)
+                cosine_ax.axhline(0.0, color=colors['muted'], linestyle=':', linewidth=1.0)
+                cosine_ax.set_ylim(-1.05, 1.05)
+                cosine_ax.tick_params(axis='y', labelcolor=colors['gap'])
+                cosine_ax.spines['right'].set_alpha(0.18)
+                ax.text(
+                    0.02, 0.96, 'cosine: + aligned, - conflicting; value objective includes moves-left loss',
+                    transform=ax.transAxes, ha='left', va='top', fontsize=7.5, color='#475569',
+                )
+                _legend_below(ax, cosine_ax, ncol=3)
+            else:
+                _apply_sorted_legend(ax, fontsize=8)
 
-        ax = axes[4, 1]
-        _style_axis(ax, 'Gradient Norms by Parameter Family', 'Gradient norm (log)')
-        family_values = (
-            self.train_grad_backbone_norm
-            + self.train_grad_policy_head_norm
-            + self.train_grad_value_head_norm
-        )
-        if any(float(v or 0.0) > 0.0 for v in family_values):
+        if (4, 1) in axes:
+            ax = axes[4, 1]
+            _style_axis(ax, 'Gradient Norms by Parameter Family', 'Gradient norm (log)')
             _plot_line(ax, self.iterations, self.train_grad_backbone_norm, 'Shared tower', colors['train'], smooth=False)
             _plot_line(ax, self.iterations, self.train_grad_policy_head_norm, 'Policy head', colors['policy'], smooth=False)
             _plot_line(ax, self.iterations, self.train_grad_value_head_norm, 'Value heads', colors['value'], smooth=False)
             ax.set_yscale('log')
             _legend_below(ax, ncol=3)
-        else:
-            _show_no_data(ax, 'Gradient telemetry is available in the next epoch')
 
-        ax = axes[4, 2]
-        _style_axis(ax, 'Optimizer Step and Clipping', 'Total gradient norm (log)')
-        if any(float(v or 0.0) > 0.0 for v in self.train_grad_total_norm):
+        if (4, 2) in axes:
+            ax = axes[4, 2]
+            _style_axis(ax, 'Optimizer Step and Clipping', 'Total gradient norm (log)')
             _plot_line(ax, self.iterations, self.train_grad_total_norm, 'Total before clip', '#111827', smooth=False)
             ax.set_yscale('log')
             clip_ax = ax.twinx()
@@ -1484,147 +1647,146 @@ class ILLoggerMixin:
             _plot_line(clip_ax, self.iterations, self.train_grad_clip_scale_mean, 'Mean applied scale', colors['elo'], style=':', smooth=False)
             clip_ax.set_ylim(0.0, 1.05)
             clip_ax.yaxis.set_major_formatter(PercentFormatter(1.0))
-            clip_ax.set_ylabel('Fraction / scale')
             clip_ax.spines['right'].set_alpha(0.18)
             _legend_below(ax, clip_ax, ncol=3)
-        else:
-            _show_no_data(ax, 'Gradient telemetry is available in the next epoch')
 
         # Row 6: data diagnostics, Elo, and final summary
-        ax = axes[5, 0]
-        _plot_line(ax, self.iterations, self.train_soft_occurrence_avg, 'Train occurrence', colors['train'])
-        _plot_line(ax, val_epochs, self.val_soft_occurrence_avg, 'Val occurrence', colors['val'], marker='o')
-        _plot_line(ax, self.iterations, self.train_soft_occurrence_max, 'Train max occurrence', colors['train'], style=':', alpha=0.7)
-        _plot_line(ax, val_epochs, self.val_soft_occurrence_max, 'Val max occurrence', colors['val'], style=':', marker='o', alpha=0.7)
-        if any(float(v or 0.0) > 100.0 for v in list(self.train_soft_occurrence_max) + list(self.val_soft_occurrence_max)):
-            ax.set_yscale('log')
-        _style_axis(ax, 'Soft Target Compression', 'Occurrence count')
-        ax2 = ax.twinx()
-        _plot_line(ax2, self.iterations, self.train_soft_sample_weight_avg, 'Train weight', '#0891B2', style='--', alpha=0.75)
-        _plot_line(ax2, val_epochs, self.val_soft_sample_weight_avg, 'Val weight', '#F59E0B', style='--', marker='o', alpha=0.75)
-        ax2.set_ylabel('Avg sample weight')
-        ax2.tick_params(axis='y', labelcolor='#0891B2')
-        ax2.spines['right'].set_alpha(0.18)
-        lines, labels = ax.get_legend_handles_labels()
-        lines2, labels2 = ax2.get_legend_handles_labels()
-        if lines or lines2:
-            _apply_sorted_legend(ax, lines + lines2, labels + labels2, fontsize=8, loc='best')
-        train_occ_latest = _latest_finite(self.train_soft_occurrence_avg)
-        val_occ_latest = _latest_finite(self.val_soft_occurrence_avg)
-        train_weight_latest = _latest_finite(self.train_soft_sample_weight_avg)
-        val_weight_latest = _latest_finite(self.val_soft_sample_weight_avg)
-        train_occ_max_latest = _latest_finite(self.train_soft_occurrence_max)
-        val_occ_max_latest = _latest_finite(self.val_soft_occurrence_max)
-        train_target_eff_latest = _latest_finite(self.train_policy_target_effective_moves)
-        val_target_eff_latest = _latest_finite(self.val_policy_target_effective_moves)
-        train_target_top1_latest = _latest_finite(self.train_policy_target_mass_top1)
-        val_target_top1_latest = _latest_finite(self.val_policy_target_mass_top1)
-        pool_train_occ = None
-        pool_val_occ = None
-        pool_train_target_eff = None
-        pool_val_target_eff = None
-        pool_train_soft_rate = None
-        pool_val_soft_rate = None
-        soft_stats = (self.run_summary_metadata or {}).get('soft_stats', {}) or {}
-        train_soft_stats = soft_stats.get('train') or {}
-        val_soft_stats = soft_stats.get('val') or {}
-        train_epoch_positions = (self.run_summary_metadata or {}).get('train_epoch_positions')
-        total_epoch_positions = (self.run_summary_metadata or {}).get('total_epoch_positions')
-        total_pool_positions = (self.run_summary_metadata or {}).get('total_pool_positions')
-        if train_soft_stats.get('policy_occ_avg') is not None:
-            pool_train_occ = float(train_soft_stats.get('policy_occ_avg') or 0.0)
-        if val_soft_stats.get('policy_occ_avg') is not None:
-            pool_val_occ = float(val_soft_stats.get('policy_occ_avg') or 0.0)
-        if train_soft_stats.get('policy_target_effective_moves') is not None:
-            pool_train_target_eff = float(train_soft_stats.get('policy_target_effective_moves') or 1.0)
-        if val_soft_stats.get('policy_target_effective_moves') is not None:
-            pool_val_target_eff = float(val_soft_stats.get('policy_target_effective_moves') or 1.0)
-        if train_soft_stats.get('policy_soft_rate') is not None:
-            pool_train_soft_rate = float(train_soft_stats.get('policy_soft_rate') or 0.0)
-        if val_soft_stats.get('policy_soft_rate') is not None:
-            pool_val_soft_rate = float(val_soft_stats.get('policy_soft_rate') or 0.0)
-        if train_occ_latest is not None or val_occ_latest is not None:
-            info_lines = [
-                "sampled avg_occ: "
-                f"T={train_occ_latest:.2f}" if train_occ_latest is not None else "sampled avg_occ: T=-",
-                f"V={val_occ_latest:.2f}" if val_occ_latest is not None else "V=-",
-            ]
-            weight_line = (
-                "sampled weight: "
-                f"T={train_weight_latest:.2f}" if train_weight_latest is not None else "sampled weight: T=-"
-            )
-            weight_line += f", V={val_weight_latest:.2f}" if val_weight_latest is not None else ", V=-"
-            max_line = (
-                "sampled max_occ: "
-                f"T={train_occ_max_latest:.0f}" if train_occ_max_latest is not None else "sampled max_occ: T=-"
-            )
-            max_line += f", V={val_occ_max_latest:.0f}" if val_occ_max_latest is not None else ", V=-"
-            eff_line = (
-                "target_eff_moves: "
-                f"T={train_target_eff_latest:.2f}" if train_target_eff_latest is not None else "target_eff_moves: T=-"
-            )
-            eff_line += f", V={val_target_eff_latest:.2f}" if val_target_eff_latest is not None else ", V=-"
-            top1_line = (
-                "target_top1_mass: "
-                f"T={train_target_top1_latest:.3f}" if train_target_top1_latest is not None else "target_top1_mass: T=-"
-            )
-            top1_line += f", V={val_target_top1_latest:.3f}" if val_target_top1_latest is not None else ", V=-"
-            pool_lines = []
-            if pool_train_occ is not None or pool_val_occ is not None:
-                pool_line = (
-                    "pool avg_occ: "
-                    f"T={pool_train_occ:.2f}" if pool_train_occ is not None else "pool avg_occ: T=-"
+        if (5, 0) in axes:
+            ax = axes[5, 0]
+            _plot_line(ax, self.iterations, self.train_soft_occurrence_avg, 'Train occurrence', colors['train'])
+            _plot_line(ax, val_epochs, self.val_soft_occurrence_avg, 'Val occurrence', colors['val'], marker='o')
+            _plot_line(ax, self.iterations, self.train_soft_occurrence_max, 'Train max occurrence', colors['train'], style=':', alpha=0.7)
+            _plot_line(ax, val_epochs, self.val_soft_occurrence_max, 'Val max occurrence', colors['val'], style=':', marker='o', alpha=0.7)
+            if any(float(v or 0.0) > 100.0 for v in list(self.train_soft_occurrence_max) + list(self.val_soft_occurrence_max)):
+                ax.set_yscale('log')
+            _style_axis(ax, 'Soft Target Compression', 'Occurrence count')
+            ax2 = ax.twinx()
+            _plot_line(ax2, self.iterations, self.train_soft_sample_weight_avg, 'Train weight', '#0891B2', style='--', alpha=0.75)
+            _plot_line(ax2, val_epochs, self.val_soft_sample_weight_avg, 'Val weight', '#F59E0B', style='--', marker='o', alpha=0.75)
+            ax2.set_ylabel('Avg sample weight')
+            ax2.tick_params(axis='y', labelcolor='#0891B2')
+            ax2.spines['right'].set_alpha(0.18)
+            lines, labels = ax.get_legend_handles_labels()
+            lines2, labels2 = ax2.get_legend_handles_labels()
+            if lines or lines2:
+                _apply_sorted_legend(ax, lines + lines2, labels + labels2, fontsize=8, loc='best')
+            train_occ_latest = _latest_finite(self.train_soft_occurrence_avg)
+            val_occ_latest = _latest_finite(self.val_soft_occurrence_avg)
+            train_weight_latest = _latest_finite(self.train_soft_sample_weight_avg)
+            val_weight_latest = _latest_finite(self.val_soft_sample_weight_avg)
+            train_occ_max_latest = _latest_finite(self.train_soft_occurrence_max)
+            val_occ_max_latest = _latest_finite(self.val_soft_occurrence_max)
+            train_target_eff_latest = _latest_finite(self.train_policy_target_effective_moves)
+            val_target_eff_latest = _latest_finite(self.val_policy_target_effective_moves)
+            train_target_top1_latest = _latest_finite(self.train_policy_target_mass_top1)
+            val_target_top1_latest = _latest_finite(self.val_policy_target_mass_top1)
+            pool_train_occ = None
+            pool_val_occ = None
+            pool_train_target_eff = None
+            pool_val_target_eff = None
+            pool_train_soft_rate = None
+            pool_val_soft_rate = None
+            soft_stats = (self.run_summary_metadata or {}).get('soft_stats', {}) or {}
+            train_soft_stats = soft_stats.get('train') or {}
+            val_soft_stats = soft_stats.get('val') or {}
+            train_epoch_positions = (self.run_summary_metadata or {}).get('train_epoch_positions')
+            total_epoch_positions = (self.run_summary_metadata or {}).get('total_epoch_positions')
+            total_pool_positions = (self.run_summary_metadata or {}).get('total_pool_positions')
+            if train_soft_stats.get('policy_occ_avg') is not None:
+                pool_train_occ = float(train_soft_stats.get('policy_occ_avg') or 0.0)
+            if val_soft_stats.get('policy_occ_avg') is not None:
+                pool_val_occ = float(val_soft_stats.get('policy_occ_avg') or 0.0)
+            if train_soft_stats.get('policy_target_effective_moves') is not None:
+                pool_train_target_eff = float(train_soft_stats.get('policy_target_effective_moves') or 1.0)
+            if val_soft_stats.get('policy_target_effective_moves') is not None:
+                pool_val_target_eff = float(val_soft_stats.get('policy_target_effective_moves') or 1.0)
+            if train_soft_stats.get('policy_soft_rate') is not None:
+                pool_train_soft_rate = float(train_soft_stats.get('policy_soft_rate') or 0.0)
+            if val_soft_stats.get('policy_soft_rate') is not None:
+                pool_val_soft_rate = float(val_soft_stats.get('policy_soft_rate') or 0.0)
+            if train_occ_latest is not None or val_occ_latest is not None:
+                info_lines = [
+                    "sampled avg_occ: "
+                    f"T={train_occ_latest:.2f}" if train_occ_latest is not None else "sampled avg_occ: T=-",
+                    f"V={val_occ_latest:.2f}" if val_occ_latest is not None else "V=-",
+                ]
+                weight_line = (
+                    "sampled weight: "
+                    f"T={train_weight_latest:.2f}" if train_weight_latest is not None else "sampled weight: T=-"
                 )
-                pool_line += f", V={pool_val_occ:.2f}" if pool_val_occ is not None else ", V=-"
-                pool_lines.append(pool_line)
-            if pool_train_soft_rate is not None or pool_val_soft_rate is not None:
-                pool_line = (
-                    "pool soft_rows: "
-                    f"T={100.0 * pool_train_soft_rate:.1f}%" if pool_train_soft_rate is not None else "pool soft_rows: T=-"
+                weight_line += f", V={val_weight_latest:.2f}" if val_weight_latest is not None else ", V=-"
+                max_line = (
+                    "sampled max_occ: "
+                    f"T={train_occ_max_latest:.0f}" if train_occ_max_latest is not None else "sampled max_occ: T=-"
                 )
-                pool_line += (
-                    f", V={100.0 * pool_val_soft_rate:.1f}%" if pool_val_soft_rate is not None else ", V=-"
+                max_line += f", V={val_occ_max_latest:.0f}" if val_occ_max_latest is not None else ", V=-"
+                eff_line = (
+                    "target_eff_moves: "
+                    f"T={train_target_eff_latest:.2f}" if train_target_eff_latest is not None else "target_eff_moves: T=-"
                 )
-                pool_lines.append(pool_line)
-            if pool_train_target_eff is not None or pool_val_target_eff is not None:
-                pool_line = (
-                    "pool eff_moves: "
-                    f"T={pool_train_target_eff:.2f}" if pool_train_target_eff is not None else "pool eff_moves: T=-"
+                eff_line += f", V={val_target_eff_latest:.2f}" if val_target_eff_latest is not None else ", V=-"
+                top1_line = (
+                    "target_top1_mass: "
+                    f"T={train_target_top1_latest:.3f}" if train_target_top1_latest is not None else "target_top1_mass: T=-"
                 )
-                pool_line += f", V={pool_val_target_eff:.2f}" if pool_val_target_eff is not None else ", V=-"
-                pool_lines.append(pool_line)
-            detail_lines = [
-                (
-                    "data: "
-                    f"train/epoch={_format_million_count(train_epoch_positions)}, "
-                    f"epoch_total={_format_million_count(total_epoch_positions)}, "
-                    f"pool_total={_format_million_count(total_pool_positions)}"
-                ),
-                f"{info_lines[0]}, {info_lines[1]}",
-                eff_line,
-                top1_line,
-                weight_line,
-            ]
-            detail_lines[1:1] = pool_lines[:2]
-            ax.text(
-                0.02,
-                0.04,
-                "\n".join(detail_lines),
-                transform=ax.transAxes,
-                ha='left',
-                va='bottom',
-                fontsize=8,
-                color='#334155',
-                bbox=dict(boxstyle='round,pad=0.35', fc='white', ec='#CBD5E1', alpha=0.92),
-            )
+                top1_line += f", V={val_target_top1_latest:.3f}" if val_target_top1_latest is not None else ", V=-"
+                pool_lines = []
+                if pool_train_occ is not None or pool_val_occ is not None:
+                    pool_line = (
+                        "pool avg_occ: "
+                        f"T={pool_train_occ:.2f}" if pool_train_occ is not None else "pool avg_occ: T=-"
+                    )
+                    pool_line += f", V={pool_val_occ:.2f}" if pool_val_occ is not None else ", V=-"
+                    pool_lines.append(pool_line)
+                if pool_train_soft_rate is not None or pool_val_soft_rate is not None:
+                    pool_line = (
+                        "pool soft_rows: "
+                        f"T={100.0 * pool_train_soft_rate:.1f}%" if pool_train_soft_rate is not None else "pool soft_rows: T=-"
+                    )
+                    pool_line += (
+                        f", V={100.0 * pool_val_soft_rate:.1f}%" if pool_val_soft_rate is not None else ", V=-"
+                    )
+                    pool_lines.append(pool_line)
+                if pool_train_target_eff is not None or pool_val_target_eff is not None:
+                    pool_line = (
+                        "pool eff_moves: "
+                        f"T={pool_train_target_eff:.2f}" if pool_train_target_eff is not None else "pool eff_moves: T=-"
+                    )
+                    pool_line += f", V={pool_val_target_eff:.2f}" if pool_val_target_eff is not None else ", V=-"
+                    pool_lines.append(pool_line)
+                detail_lines = [
+                    (
+                        "data: "
+                        f"train/epoch={_format_million_count(train_epoch_positions)}, "
+                        f"epoch_total={_format_million_count(total_epoch_positions)}, "
+                        f"pool_total={_format_million_count(total_pool_positions)}"
+                    ),
+                    f"{info_lines[0]}, {info_lines[1]}",
+                    eff_line,
+                    top1_line,
+                    weight_line,
+                ]
+                detail_lines[1:1] = pool_lines[:2]
+                ax.text(
+                    0.02,
+                    0.04,
+                    "\n".join(detail_lines),
+                    transform=ax.transAxes,
+                    ha='left',
+                    va='bottom',
+                    fontsize=8,
+                    color='#334155',
+                    bbox=dict(boxstyle='round,pad=0.35', fc='white', ec='#CBD5E1', alpha=0.92),
+                )
 
         if has_elo_data:
             ax = axes[5, 1]
             self._plot_il_elo_panel(ax)
             ax.set_facecolor('#FFFFFF')
 
-        ax = axes[5, 2]
-        self._plot_il_summary_panel(ax)
+        if has_validation_summary:
+            ax = axes[5, 2]
+            self._plot_il_summary_panel(ax)
 
         for panel_key, marker_ax in axes.items():
             if panel_key == (5, 2):

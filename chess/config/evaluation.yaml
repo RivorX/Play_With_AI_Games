@@ -11,6 +11,14 @@ elo_estimation:
   # The estimator reads UCI_Elo min/max directly from the installed Stockfish
   # and chooses opponents around the checkpoint's previous rating.
   stockfish_time_limit: 0.10
+  # 0 preserves the time limit. A positive fixed node count is a separate,
+  # more reproducible Stockfish protocol for controlled comparisons.
+  stockfish_nodes_per_move: 0
+  # Standalone eval_elo Raw NN games. 0 auto-selects up to 8 workers on CUDA.
+  # Training-time Elo still uses its own worker limits.
+  eval_elo_nn_workers: 0
+  # Capture batch-1 Raw NN inference once before standalone CUDA game workers start.
+  eval_elo_nn_cuda_graph: true
   mcts_eval_simulations: 192
   # Concurrent timed-MCTS game roots; each run is capped by this count.
   mcts_timed_parallel_games: 4

@@ -569,6 +569,10 @@ class NestedCNNV10(nn.Module):
             raise ValueError("nested_cnn_v10 requires auxiliary_soft_policy=true")
         self._is_fvi_inference_copy = False
         self.bn_head_loss_weight = float(model_cfg.get("bn_head_loss_weight", 0.8))
+        self.bn_epsilon = float(model_cfg.get("bn_epsilon", 1e-5))
+        if not math.isfinite(self.bn_epsilon) or self.bn_epsilon <= 0.0:
+            raise ValueError("bn_epsilon must be a finite positive number")
+        self.model_config["bn_epsilon"] = self.bn_epsilon
         self.value_hidden_init = str(
             model_cfg.get("value_hidden_init", "fan_in_he")
         ).strip().lower()
@@ -700,7 +704,10 @@ class NestedCNNV10(nn.Module):
         )
         # The single BN is training-only. The deployment heads use raw trunk
         # features through the fixed scale derived from the outer residuals.
-        self.training_trunk_bn = nn.BatchNorm2d(trunk_channels)
+        self.training_trunk_bn = nn.BatchNorm2d(
+            trunk_channels,
+            eps=self.bn_epsilon,
+        )
         self.deploy_trunk_scale = FixedVarianceScale(
             1.0 / math.sqrt(outer_blocks + 1.0),
             trunk_channels
@@ -1129,8 +1136,21 @@ class NestedCNNV10(nn.Module):
         print(f"  > Total training parameters: {total_count:,}")
 
     @staticmethod
-    def _global_mean_max(x: torch.Tensor) -> torch.Tensor:
-        return torch.cat((x.mean(dim=(-2, -1)), x.amax(dim=(-2, -1))), dim=1)
+    def _global_mean_max(
+        x: torch.Tensor,
+        *,
+        indexed_max: bool = False,
+    ) -> torch.Tensor:
+        mean = x.mean(dim=(-2, -1))
+        if indexed_max:
+            # CUDA BF16 IL training needs an index-backed max backward. With
+            # Inductor, amax's tie-count gradient fused after SiLU can produce
+            # non-finite gradients. The forward maximum is unchanged; tied
+            # maxima route their gradient to the first flattened square.
+            maximum = torch.max(x.flatten(2), dim=-1).values
+        else:
+            maximum = x.amax(dim=(-2, -1))
+        return torch.cat((mean, maximum), dim=1)
 
     def _forward_trunk(
         self,
@@ -1139,6 +1159,20 @@ class NestedCNNV10(nn.Module):
         drop_path_profile: str = "il",
     ) -> torch.Tensor:
         trunk = F.silu(self.stem_norm(self.stem_conv(x)), inplace=False)
+        # Rare V10 boards can drive residual activations far beyond the stem
+        # scale. Bound that cumulative gain during IL training while leaving
+        # healthy features untouched. The detached gate keeps this control
+        # out of the backward graph and adds no checkpoint state.
+        il_training_envelope = self.training and drop_path_profile == "il"
+        if il_training_envelope:
+            stem_rms = (
+                trunk.detach()
+                .float()
+                .square()
+                .mean(dim=(1, 2, 3))
+                .clamp_min(1.0)
+                .sqrt()
+            )
         drop_path_schedule = self.drop_path_schedules[drop_path_profile]
         for index, block in enumerate(self.residual_tower):
             trunk = block(trunk, drop_path_rate=drop_path_schedule[index])
@@ -1146,6 +1180,20 @@ class NestedCNNV10(nn.Module):
             key = str(block_index)
             if key in self.directional_context:
                 trunk = self.directional_context[key](trunk)
+            if il_training_envelope:
+                output_rms = (
+                    trunk.detach()
+                    .float()
+                    .square()
+                    .mean(dim=(1, 2, 3))
+                    .clamp_min(1e-12)
+                    .sqrt()
+                )
+                envelope_rms = 2.0 * math.sqrt(block_index + 1) * stem_rms
+                scale = torch.minimum(
+                    torch.ones_like(output_rms), envelope_rms / output_rms
+                ).detach()
+                trunk = trunk * scale.to(dtype=trunk.dtype).view(-1, 1, 1, 1)
         return trunk
 
     def _policy_branch(
@@ -1303,15 +1351,34 @@ class NestedCNNV10(nn.Module):
         include_soft_policy: bool = True,
         soft_policy_row_indices: torch.Tensor | None = None,
         reply_policy_row_indices: torch.Tensor | None = None,
+        include_bn_branch: bool = True,
     ) -> dict[str, tuple | torch.Tensor | None]:
         if not self.training:
             raise RuntimeError(
                 "return_training_aux=True is a training-only path; call model.train()"
             )
         deployed_trunk = F.silu(self.deploy_trunk_scale(trunk_raw), inplace=False)
-        bn_trunk = F.silu(self.training_trunk_bn(trunk_raw), inplace=False)
-        deployed_global = self._global_mean_max(deployed_trunk)
-        bn_global = self._global_mean_max(bn_trunk)
+        indexed_bf16_il_max = (
+            dropout_profile == "il"
+            and deployed_trunk.is_cuda
+            and deployed_trunk.dtype == torch.bfloat16
+        )
+        deployed_global = self._global_mean_max(
+            deployed_trunk,
+            indexed_max=indexed_bf16_il_max,
+        )
+        # IL passes false only when the BN branch has zero objective weight.
+        # Other callers, including RL, keep the historical two-branch default.
+        if include_bn_branch:
+            bn_trunk = F.silu(self.training_trunk_bn(trunk_raw), inplace=False)
+            bn_global = self._global_mean_max(
+                bn_trunk,
+                indexed_max=(
+                    dropout_profile == "il"
+                    and bn_trunk.is_cuda
+                    and bn_trunk.dtype == torch.bfloat16
+                ),
+            )
 
         main_policy, main_soft = self._policy_branch(
             deployed_trunk,
@@ -1327,22 +1394,27 @@ class NestedCNNV10(nn.Module):
             return_moves_left=return_moves_left,
             return_search_aux=return_search_aux,
         )
-        bn_policy, bn_soft = self._policy_branch(
-            bn_trunk,
-            pooled=bn_global,
-            bn_branch=True,
-            dropout_profile=dropout_profile,
-            include_soft_policy=include_soft_policy,
-            soft_policy_row_indices=soft_policy_row_indices,
-        )
-        bn_value, bn_moves, bn_search = self._value_branch(
-            bn_trunk,
-            pooled=bn_global,
-            bn_branch=True,
-            dropout_profile=dropout_profile,
-            return_moves_left=return_moves_left,
-            return_search_aux=return_search_aux,
-        )
+        if include_bn_branch:
+            bn_policy, bn_soft = self._policy_branch(
+                bn_trunk,
+                pooled=bn_global,
+                bn_branch=True,
+                dropout_profile=dropout_profile,
+                include_soft_policy=include_soft_policy,
+                soft_policy_row_indices=soft_policy_row_indices,
+            )
+            bn_value, bn_moves, bn_search = self._value_branch(
+                bn_trunk,
+                pooled=bn_global,
+                bn_branch=True,
+                dropout_profile=dropout_profile,
+                return_moves_left=return_moves_left,
+                return_search_aux=return_search_aux,
+            )
+            bn_outputs = (bn_policy, bn_value, bn_moves, bn_search)
+        else:
+            bn_soft = None
+            bn_outputs = None
         reply_policy = None
         if reply_action_indices is not None:
             reply_trunk = deployed_trunk
@@ -1363,7 +1435,7 @@ class NestedCNNV10(nn.Module):
             )
         return {
             "main": (main_policy, main_value, main_moves, main_search),
-            "bn": (bn_policy, bn_value, bn_moves, bn_search),
+            "bn": bn_outputs,
             "soft_policy": main_soft,
             "bn_soft_policy": bn_soft,
             "reply_policy": reply_policy,
@@ -1442,7 +1514,44 @@ class NestedCNNV10(nn.Module):
             ),
         )
 
-    def _make_fvi_inference_copy(self) -> "NestedCNNV10":
+    @staticmethod
+    def _prepack_fvi_inference_weights(
+        model: "NestedCNNV10",
+        autocast_dtype: torch.dtype,
+    ) -> None:
+        if autocast_dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError(
+                "FVI inference weight prepacking supports only torch.float16 "
+                "or torch.bfloat16 autocast"
+            )
+        try:
+            device = next(model.parameters()).device
+        except StopIteration as exc:
+            raise RuntimeError("Cannot prepack a model without parameters") from exc
+        if device.type != "cuda":
+            raise RuntimeError(
+                "FVI inference weight prepacking requires a CUDA model and "
+                "matching CUDA autocast"
+            )
+        with torch.no_grad():
+            for module in model.modules():
+                if not isinstance(module, (nn.Conv2d, nn.Linear)):
+                    continue
+                module.weight = nn.Parameter(
+                    module.weight.detach().to(dtype=autocast_dtype),
+                    requires_grad=False,
+                )
+                if module.bias is not None:
+                    module.bias = nn.Parameter(
+                        module.bias.detach().to(dtype=autocast_dtype),
+                        requires_grad=False,
+                    )
+
+    def _make_fvi_inference_copy(
+        self,
+        *,
+        autocast_dtype: torch.dtype | None = None,
+    ) -> "NestedCNNV10":
         """Fold FVI affines only across adjacent linear operations."""
         self._sync_reparameterization_mode()
         model = copy.deepcopy(self)
@@ -1557,15 +1666,53 @@ class NestedCNNV10(nn.Module):
         )
         model._fvi_runtime_affine_count = runtime_affines
         model._fvi_runtime_scale_count = runtime_scales + runtime_affines
+        model._fvi_prepacked_dtype = None
+        if autocast_dtype is not None:
+            self._prepack_fvi_inference_weights(model, autocast_dtype)
+            model._fvi_prepacked_dtype = autocast_dtype
         return model
 
-    def make_inference_copy(self) -> "NestedCNNV10":
-        """Return an eval-only copy with learned FVI terms folded where exact."""
+    def make_inference_copy(
+        self,
+        *,
+        autocast_dtype: torch.dtype | None = None,
+    ) -> "NestedCNNV10":
+        """Return an eval copy, optionally prepacking weights for CUDA autocast.
+
+        Prepacking is opt-in and accepts only the dtype used by the caller's
+        CUDA autocast context. The source model and its checkpoint weights are
+        left unchanged; normalization parameters remain FP32.
+        """
         if self.training:
             raise RuntimeError("make_inference_copy requires model.eval()")
+        if autocast_dtype is not None and autocast_dtype not in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            raise ValueError(
+                "autocast_dtype must be torch.float16, torch.bfloat16, or None"
+            )
+        if autocast_dtype is not None:
+            try:
+                source_device = next(self.parameters()).device
+            except StopIteration as exc:
+                raise RuntimeError(
+                    "Cannot prepack a model without parameters"
+                ) from exc
+            if source_device.type != "cuda":
+                raise RuntimeError(
+                    "FVI inference weight prepacking requires a CUDA model and "
+                    "matching CUDA autocast"
+                )
         if self._is_fvi_inference_copy:
+            existing_dtype = getattr(self, "_fvi_prepacked_dtype", None)
+            if autocast_dtype is not None and existing_dtype != autocast_dtype:
+                raise RuntimeError(
+                    "Cannot change precision on an existing FVI inference copy; "
+                    "create the requested copy from the checkpoint-loaded model"
+                )
             return self
-        return self._make_fvi_inference_copy()
+        return self._make_fvi_inference_copy(autocast_dtype=autocast_dtype)
 
     def train(self, mode: bool = True):
         if mode and getattr(self, "_is_fvi_inference_copy", False):
@@ -1589,6 +1736,7 @@ class NestedCNNV10(nn.Module):
         include_soft_policy: bool = True,
         soft_policy_row_indices: torch.Tensor | None = None,
         reply_policy_row_indices: torch.Tensor | None = None,
+        include_bn_branch: bool = True,
     ):
         if not isinstance(dropout_profile, str) or dropout_profile not in ("il", "rl"):
             raise ValueError(
@@ -1626,6 +1774,7 @@ class NestedCNNV10(nn.Module):
                 include_soft_policy=include_soft_policy,
                 soft_policy_row_indices=soft_policy_row_indices,
                 reply_policy_row_indices=reply_policy_row_indices,
+                include_bn_branch=include_bn_branch,
             )
 
         trunk_raw = self._forward_trunk(x, drop_path_profile=dropout_profile)

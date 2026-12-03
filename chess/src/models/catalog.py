@@ -363,6 +363,13 @@ def persist_checkpoint_elo_metadata(
     """Persist Elo metadata into a checkpoint, split by raw NN vs MCTS."""
     checkpoint_path = Path(checkpoint_path)
     elo_value = _safe_float(estimated_elo)
+    if isinstance(elo_result, dict) and "estimated_elo" in elo_result:
+        # A provisional unbracketed fit is useful diagnostics, never an
+        # official Elo value in checkpoint metadata.
+        official_value = _safe_float(elo_result.get("estimated_elo"))
+        if official_value is None:
+            return False, None
+        elo_value = official_value
     if elo_value is None or not checkpoint_path.exists():
         return False, None
 
@@ -410,6 +417,19 @@ def persist_checkpoint_elo_metadata(
         protocol_settings = elo_result.get("elo_protocol_settings")
         if isinstance(protocol_settings, dict):
             settings.update(protocol_settings)
+        # The fit method varies with the observed games; retain it as result
+        # metadata, while the protocol version remains an exact-match setting.
+        for key in (
+            "rating_protocol", "rating_method", "elo_provisional",
+            "elo_provisional_ci95", "elo_ci_kind", "precision_stop_reason",
+            "total_scheduled_games", "failed_games", "local_rating_clusters",
+            "incomplete_pair_games", "capped_games_scored_neutral",
+            "stockfish_engine_name", "stockfish_executable_sha256",
+            "stockfish_budget_mode", "stockfish_nodes_per_move", "stockfish_time_limit",
+            "stockfish_game_state_reset", "stockfish_game_workers",
+        ):
+            if elo_result.get(key) is not None:
+                settings[key] = elo_result.get(key)
         settings["adaptive"] = bool(elo_result.get("adaptive", False))
         actual_games = elo_result.get("actual_games_per_level")
         if isinstance(actual_games, dict):

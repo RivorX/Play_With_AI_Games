@@ -1290,7 +1290,12 @@ def _central_compile_batch_buckets(max_batch):
     elif max_batch <= 128:
         candidates = (1, 8, 16, 32, 64, 96, max_batch)
     else:
+        # Preserve small requests at their real shape even when this server
+        # also handles large batches. Padding B=1/8 to 32 adds unnecessary
+        # forward work for the common interactive path.
         candidates = (
+            1,
+            8,
             32,
             64,
             128,
@@ -1862,8 +1867,21 @@ def central_inference_server(
                 and str(model_spec.get("architecture_id", "")) == "nested_cnn_v10"
             ):
                 try:
-                    model = model.make_inference_copy()
+                    autocast_dtype = (
+                        central_amp_dtype
+                        if bool(config.get("hardware", {}).get("use_amp", False))
+                        and device.type == "cuda"
+                        else None
+                    )
+                    model = model.make_inference_copy(
+                        autocast_dtype=autocast_dtype
+                    )
                     load_info["fvi_inference_copy"] = True
+                    load_info["fvi_prepacked_dtype"] = (
+                        str(autocast_dtype)
+                        if autocast_dtype is not None
+                        else None
+                    )
                     load_info["fvi_scale_modules_folded"] = int(
                         getattr(model, "_fvi_folded_scale_count", 0)
                     )
@@ -3031,6 +3049,9 @@ def central_inference_server(
                             warmup_s = info.get("warmup_s")
                             if warmup_s is not None:
                                 summary += f", warmup {float(warmup_s):.2f}s"
+                            prepacked_dtype = info.get("fvi_prepacked_dtype")
+                            if prepacked_dtype:
+                                summary += f", {prepacked_dtype} weights prepacked"
                             return summary + ")"
                         warmup_s = info.get("warmup_s")
                         if warmup_s is not None:
@@ -3068,6 +3089,18 @@ def central_inference_server(
                         "compile": bool(central_use_compile),
                         "cudnn_benchmark": bool(torch.backends.cudnn.benchmark) if device.type == 'cuda' else None,
                         "model_summary": model_summary if loaded_models else "",
+                        "model_load_info": [
+                            {
+                                "label": str(info.get("label", "model")),
+                                "fvi_inference_copy": bool(
+                                    info.get("fvi_inference_copy", False)
+                                ),
+                                "fvi_prepacked_dtype": info.get(
+                                    "fvi_prepacked_dtype"
+                                ),
+                            }
+                            for info in loaded_models
+                        ],
                         "load_s": float(time.perf_counter() - load_t0),
                         "evaluation_generation": int(committed_generation),
                         "server_incarnation": server_incarnation,

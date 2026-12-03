@@ -128,6 +128,8 @@ if not _is_spawned_worker_process():
         build_final_elo_config,
         build_final_mcts_elo_configs,
         checkpoint_elo_seed,
+        elo_inconclusive_lines,
+        elo_rating_method_line,
         elo_protocol_matches_settings,
         elo_protocol_settings,
         run_elo_check,
@@ -2601,6 +2603,8 @@ class RLEloCoordinator:
             return None
         if elo_result.get("error"):
             print(f"Elo estimation failed: {elo_result['error']}")
+            for line in elo_inconclusive_lines(elo_result):
+                print(line)
             return None
 
         estimated_elo = elo_result.get("estimated_elo")
@@ -2637,6 +2641,9 @@ class RLEloCoordinator:
             except Exception as exc:
                 print(f"  Elo logger update failed (result retained): {exc}")
             print(f"Estimated Elo: {estimated_elo}")
+            method_line = elo_rating_method_line(elo_result)
+            if method_line:
+                print(method_line)
             if elo_result.get("local_rating_level") is not None:
                 print(
                     f"  local calibration: SF {elo_result['local_rating_level']} "
@@ -2654,7 +2661,7 @@ class RLEloCoordinator:
                 )
             if elo_result.get("elo_std_error") is not None:
                 ci = elo_result.get("elo_ci95")
-                ci_str = f", 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
+                ci_str = f", approx. 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
                 ladder = "adaptive" if elo_result.get("adaptive") else "fixed"
                 print(f"  uncertainty: +/-{elo_result['elo_std_error']} Elo SE{ci_str} ({ladder} ladder)")
             for lvl, res in sorted(elo_result.get("results", {}).items()):
@@ -2680,7 +2687,9 @@ class RLEloCoordinator:
                     elif error:
                         print(f"  Elo metadata save failed for {checkpoint_path.name}: {error}")
         elif not elo_result.get("skipped"):
-            print("Elo estimation: inconclusive")
+            print("Elo estimation: no official point rating")
+            for line in elo_inconclusive_lines(elo_result):
+                print(line)
 
         return estimated_elo
 

@@ -1,8 +1,4 @@
-﻿"""Interactive Elo estimation tool for chess models.
-
-This script intentionally does not accept CLI arguments.
-Run it without parameters and use the menu.
-"""
+﻿"""Interactive Elo estimation tool for chess models."""
 
 import argparse
 import contextlib
@@ -30,14 +26,15 @@ from src.model import (
     resolve_model_spec,
     transfer_matching_weights,
 )
-from src.evaluation.elo_estimator import ensure_stockfish
+from src.evaluation.elo_estimator import ensure_stockfish, stockfish_nodes_per_move
 from src.evaluation.elo_runner import (
     apply_checkpoint_elo_seed,
     build_eval_elo_runtime_config,
+    elo_inconclusive_lines,
+    elo_rating_method_line,
     elo_protocol_settings,
     mode_label,
     persist_estimated_elo,
-    resolve_eval_workers,
     run_elo_check,
     safe_float as _safe_float,
     safe_int as _safe_int,
@@ -139,6 +136,16 @@ def _prompt_menu(prompt, options, default_idx=0):
         if 1 <= value <= len(options):
             return value - 1
         print("Choice out of range.")
+
+
+def _parse_finite_elo(value):
+    try:
+        elo = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise argparse.ArgumentTypeError("Elo must be a finite number") from exc
+    if not math.isfinite(elo):
+        raise argparse.ArgumentTypeError("Elo must be a finite number")
+    return elo
 
 
 def _path_rel(path, base_dir):
@@ -493,7 +500,10 @@ def choose_eval_settings(elo_cfg, inference_cfg=None):
         else:
             simulations = _prompt_int("MCTS simulations per move", default_sims, min_value=1)
 
-    sf_time = _prompt_float("Stockfish time per move (seconds)", default_sf_time, min_value=0.0)
+    sf_time = (
+        0.0 if stockfish_nodes_per_move(elo_cfg)
+        else _prompt_float("Stockfish time per move (seconds)", default_sf_time, min_value=0.0)
+    )
     max_moves = _prompt_int("Max moves per game", default_max_moves, min_value=1)
     sf_path = default_sf_path
 
@@ -638,7 +648,13 @@ def format_results_table(all_results: list[dict]) -> str:
         elo = result.get("estimated_elo")
         elo_str = str(elo) if elo is not None else "N/A"
         lines.append(f"- {name} [{mode_label}]")
-        lines.append(f"  Estimated Elo: {elo_str}")
+        lines.append(f"  Estimated Elo: {elo_str}" if elo is not None else "  No official point rating")
+        if elo is None:
+            lines.extend(elo_inconclusive_lines(result))
+        else:
+            method_line = elo_rating_method_line(result)
+            if method_line:
+                lines.append(method_line)
         timed_summary = _timed_mcts_work_summary(result)
         if timed_summary:
             lines.append(f"  {timed_summary}")
@@ -657,7 +673,7 @@ def format_results_table(all_results: list[dict]) -> str:
             lines.append(f"  Rating is range-censored: {relation}{bound}; no 50% Stockfish bracket.")
         if result.get("elo_std_error") is not None:
             ci = result.get("elo_ci95")
-            ci_str = f", 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
+            ci_str = f", approx. 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
             lines.append(f"  Uncertainty: +/-{result['elo_std_error']} Elo SE{ci_str} (adaptive ladder)")
         local_level = result.get("local_rating_level")
         local_games = int(result.get("local_rating_games", 0) or 0)
@@ -795,6 +811,12 @@ def _adaptive_mcts_work_summary(result: dict) -> str | None:
 def main():
     parser = argparse.ArgumentParser(description="Estimate NN/MCTS Elo against Stockfish")
     parser.add_argument("--model", action="append", default=[], help="checkpoint path to preselect")
+    parser.add_argument(
+        "--initial-elo",
+        type=_parse_finite_elo,
+        default=None,
+        help="approximate Elo used to schedule the first Stockfish opponents",
+    )
     args = parser.parse_args()
 
     chess_dir = script_dir.parent
@@ -878,6 +900,9 @@ def main():
             max_moves=max_moves,
             sf_path=sf_path,
         )
+        if args.initial_elo is not None:
+            runtime_cfg["adaptive_initial_elo"] = args.initial_elo
+            runtime_cfg["adaptive_initial_elo_source"] = "--initial-elo override"
         return runtime_cfg
 
     mode_runtime_configs = {
@@ -953,7 +978,7 @@ def main():
         )
     print(f"Workers:        {workers_str}")
     if workers <= 0 and "nn" in eval_modes:
-        raw_workers = resolve_eval_workers(workers, False, elo_cfg)
+        raw_workers = int(mode_runtime_configs["nn"].get("workers", 0) or 0)
         if raw_workers > 0:
             print(f"Raw NN workers: {raw_workers}")
     if "mcts" in eval_modes and budget_mode == "time":
@@ -995,7 +1020,11 @@ def main():
                 "Timed path:     "
                 f"{mode_runtime_configs['mcts'].get('mcts_time_search_style', 'unknown')}"
             )
-    print(f"SF time/move:   {sf_time}s")
+    sf_nodes = stockfish_nodes_per_move(elo_cfg)
+    if sf_nodes:
+        print(f"SF nodes/move:  {sf_nodes}")
+    else:
+        print(f"SF time/move:   {sf_time}s")
     print(f"Max moves:      {max_moves}")
     if bool(elo_cfg.get("paired_openings_enabled", True)):
         print(
@@ -1123,7 +1152,18 @@ def main():
             all_results.append(result)
 
             elo = result.get("estimated_elo")
-            print(f"  Estimated {mode_label_text} Elo: {elo if elo is not None else 'N/A'}")
+            print(
+                f"  Estimated {mode_label_text} Elo: {elo}"
+                if elo is not None
+                else f"  {mode_label_text} Elo: no official point rating"
+            )
+            if elo is None:
+                for line in elo_inconclusive_lines(result):
+                    print(line)
+            else:
+                method_line = elo_rating_method_line(result)
+                if method_line:
+                    print(method_line)
             timed_summary = _timed_mcts_work_summary(result)
             if timed_summary:
                 print(f"  {timed_summary}")

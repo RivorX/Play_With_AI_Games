@@ -178,6 +178,7 @@ NESTED_CNN_V10_MODEL_KEYS = (
     "normalization_mode",
     "auxiliary_soft_policy",
     "bn_head_loss_weight",
+    "bn_epsilon",
     "soft_policy_temperature",
     "soft_policy_loss_weight",
     "policy_head_normalization",
@@ -425,6 +426,17 @@ def validate_model_spec(spec: dict) -> None:
 
         model_kwargs = spec.get("model_kwargs") or {}
         input_spec = spec.get("input_spec") or {}
+        bn_epsilon = model_kwargs.get("bn_epsilon", 1e-5)
+        if (
+            isinstance(bn_epsilon, bool)
+            or not isinstance(bn_epsilon, Real)
+            or not math.isfinite(float(bn_epsilon))
+            or float(bn_epsilon) <= 0.0
+        ):
+            raise ValueError(
+                "Invalid v10 model_spec: model_kwargs.bn_epsilon must be a "
+                "finite positive number."
+            )
         normalize_v10_dropout_config(model_kwargs.get("dropout", 0.08))
         normalize_v10_drop_path_rates(
             model_kwargs.get("drop_path_rates"),

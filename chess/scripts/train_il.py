@@ -108,6 +108,8 @@ from src.evaluation.elo_runner import (
     build_final_mcts_elo_configs,
     build_il_final_elo_configs,
     build_il_periodic_elo_config,
+    elo_inconclusive_lines,
+    elo_rating_method_line,
     persist_estimated_elo,
     run_elo_check,
 )
@@ -368,7 +370,7 @@ def _format_il_data_volume_plan(config, target_positions):
     )
 
 
-def _checkpoint_resume_tag(checkpoint_path, model=None):
+def _checkpoint_resume_tag(checkpoint_path, model=None, checkpoint_root=None):
     if checkpoint_path is None:
         return None
     try:
@@ -376,33 +378,95 @@ def _checkpoint_resume_tag(checkpoint_path, model=None):
         stem = checkpoint_path.stem
     except TypeError:
         return None
-    # Support versioned checkpoint folders ending in "latest.pt" and preserve
-    # the canonical architecture version when an earlier resume accidentally
-    # created a literal .../latest/latest.pt folder.
-    if stem in {"latest", "best"}:
-        parent_tag = checkpoint_path.parent.name
-        if parent_tag not in {"latest", "best"}:
-            return parent_tag or None
-        model_spec = getattr(model, "model_spec", None)
-        model_kwargs = model_spec.get("model_kwargs", {}) if isinstance(model_spec, dict) else {}
-        canonical_tag = str(model_kwargs.get("version", "")).strip()
-        if canonical_tag and canonical_tag not in {"latest", "best"}:
-            return canonical_tag
-        # An architecture-scoped folder may have the canonical tag one level
-        # above an accidental latest/latest folder (e.g. nested_cnn_v10).
-        architecture_tag = checkpoint_path.parent.parent.name
-        if architecture_tag.startswith("nested_cnn_"):
-            return architecture_tag.removeprefix("nested_cnn_")
-    if (
-        stem in {"best_model_il", "best_model", "model"}
-        or stem.startswith("best_model_il_")
-    ):
+    normalized_stem = stem.casefold()
+    if normalized_stem in {
+        "best_model_il",
+        "best_model",
+        "model",
+        "best_model_v10_il",
+        "best_model_v10_il_swa",
+    } or normalized_stem.startswith(("best_model_il_", "best_model_il_swa_")):
         return None
+
+    model_spec = getattr(model, "model_spec", None)
+    model_kwargs = model_spec.get("model_kwargs", {}) if isinstance(model_spec, dict) else {}
+    canonical_tag = str(model_kwargs.get("version", "")).strip()
+    if canonical_tag.casefold() in {"latest", "best"}:
+        canonical_tag = ""
+    architecture_id = str(
+        model_spec.get("architecture_id", "") if isinstance(model_spec, dict) else ""
+    ).strip()
+    if not canonical_tag and architecture_id.startswith("nested_cnn_"):
+        canonical_tag = architecture_id.removeprefix("nested_cnn_")
+    if not canonical_tag and checkpoint_root is not None:
+        root_name = Path(checkpoint_root).name
+        if root_name.startswith("nested_cnn_"):
+            canonical_tag = root_name.removeprefix("nested_cnn_")
+
+    # Checkpoints can be selected from a version folder, directly from the
+    # architecture folder, or from the old accidental latest/latest layout.
+    # Only the first case carries a run tag in its parent directory.
+    if normalized_stem in {"latest", "best"}:
+        if checkpoint_root is not None:
+            root = Path(checkpoint_root).resolve()
+            parent = checkpoint_path.parent.resolve()
+            if parent == root or (
+                parent.name.casefold() in {"latest", "best"}
+                and parent.parent == root
+            ):
+                return canonical_tag or None
+        parent_tag = checkpoint_path.parent.name
+        if parent_tag.casefold() in {"latest", "best"}:
+            outer_tag = checkpoint_path.parent.parent.name
+            if not canonical_tag and outer_tag.startswith("nested_cnn_"):
+                canonical_tag = outer_tag.removeprefix("nested_cnn_")
+            if (
+                outer_tag.casefold() not in {"latest", "best"}
+                and outer_tag.casefold() != architecture_id.casefold()
+                and not outer_tag.startswith("nested_cnn_")
+            ):
+                return outer_tag or (canonical_tag or None)
+            return canonical_tag or None
+        if not canonical_tag and parent_tag.startswith("nested_cnn_"):
+            canonical_tag = parent_tag.removeprefix("nested_cnn_")
+        if parent_tag == architecture_id or parent_tag.startswith("nested_cnn_"):
+            return canonical_tag or None
+        return parent_tag or (canonical_tag or None)
+
     for suffix in ("_latest_swa", "_best_swa", "_latest", "_best", "_swa"):
-        if stem.endswith(suffix):
+        if normalized_stem.endswith(suffix):
             stem = stem[: -len(suffix)]
+            normalized_stem = stem.casefold()
             break
+    if normalized_stem in {"latest", "best"}:
+        return canonical_tag or None
+    if stem.casefold() in {"best_model_v10_il", "best_model_v10_il_swa"}:
+        return None
     return stem or None
+
+
+def _normalize_reserved_il_version(config):
+    """Replace reserved checkpoint aliases used as versions with the profile version."""
+    model_config = config.setdefault("model", {})
+    current_tag = build_model_file_tag(config)
+    if current_tag.casefold() not in {"latest", "best"}:
+        return model_config.get("version", "v?.?"), current_tag
+
+    architecture_id = str(model_config.get("architecture_id", "se_cnn_v9"))
+    model_class = MODEL_REGISTRY.get(architecture_id)
+    profile_version = getattr(model_class, "REQUIRED_VERSION", None)
+    if not profile_version:
+        profile_config = load_project_config(architecture_id=architecture_id)
+        profile_version = (profile_config.get("model", {}) or {}).get("version")
+    profile_version = str(profile_version or "").strip()
+    canonical_tag = build_model_file_tag({"model": {"version": profile_version}})
+    if not profile_version or canonical_tag.casefold() in {"latest", "best"}:
+        raise ValueError(
+            f"Cannot use reserved model.version={current_tag!r}: architecture "
+            f"{architecture_id!r} has no canonical profile version."
+        )
+    model_config["version"] = profile_version
+    return profile_version, canonical_tag
 
 
 def _build_il_run_summary(config, *, model_version=None, start_mode=None, source_label=None,
@@ -779,6 +843,9 @@ def _run_il_final_elo(
         )
         mode_label = f"MCTS {simulations} sims" if use_mcts else "raw NN"
         print(f"Final IL Estimated Elo ({model_label}, {mode_label}): {int(round(float(estimated_elo)))}")
+        method_line = elo_rating_method_line(elo_result)
+        if method_line:
+            print(method_line)
         if elo_result.get("local_rating_level") is not None:
             print(
                 f"  local calibration: SF {elo_result['local_rating_level']} "
@@ -793,7 +860,7 @@ def _run_il_final_elo(
             print(f"  warning: rating is range-censored ({relation}{bound}); no 50% Stockfish bracket")
         if elo_result.get("elo_std_error") is not None:
             ci = elo_result.get("elo_ci95")
-            ci_str = f", 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
+            ci_str = f", approx. 95% CI {ci[0]}-{ci[1]}" if isinstance(ci, list) and len(ci) == 2 else ""
             ladder = "adaptive" if elo_result.get("adaptive") else "fixed"
             print(f"  uncertainty: ±{elo_result['elo_std_error']} Elo SE{ci_str} ({ladder} ladder)")
         for lvl, res in sorted(elo_result.get("results", {}).items()):
@@ -817,8 +884,12 @@ def _run_il_final_elo(
             )
     elif elo_result.get("error"):
         print(f"Final IL Elo check failed: {elo_result.get('error')}")
+        for line in elo_inconclusive_lines(elo_result):
+            print(line)
     elif not elo_result.get("skipped"):
-        print("Final IL Elo check: inconclusive")
+        print("Final IL Elo check: no official point rating")
+        for line in elo_inconclusive_lines(elo_result):
+            print(line)
 
     return elo_result
 
@@ -961,6 +1032,7 @@ def _main_impl(argv=None, runtime_context=None):
         raw_lr_plateau_patience,
         configured_max_patience,
     )
+    wsd_current_settings = None
     if il_scheduler_name == "wsd":
         wsd_phase_plan = build_wsd_phase_plan(
             il_scheduler_cfg.get("epochs", 1),
@@ -971,9 +1043,9 @@ def _main_impl(argv=None, runtime_context=None):
             il_scheduler_cfg.get("min_delta", 0.0015),
         )
         wsd_min_stable_epochs = int(wsd_phase_plan["min_stable_epochs"])
+        wsd_current_settings = dict(wsd_phase_plan)
 
-    model_version = config.get('model', {}).get('version', 'v?.?')
-    model_file_tag = build_model_file_tag(config)
+    model_version, model_file_tag = _normalize_reserved_il_version(config)
     model_architecture = build_model_architecture_metadata(config)
     debug_cfg = config.get('debug', {}) or {}
     il_debug_cfg = debug_cfg.get('il', {}) or {}
@@ -1059,7 +1131,6 @@ def _main_impl(argv=None, runtime_context=None):
     versioned_il_dir, version_best_model_path, latest_checkpoint_path = (
         versioned_checkpoint_paths(il_dir, model_file_tag)
     )
-    versioned_il_dir.mkdir(parents=True, exist_ok=True)
     
     # Get configuration
     history_positions = config['model'].get('history_positions', 0)
@@ -1126,6 +1197,7 @@ def _main_impl(argv=None, runtime_context=None):
         base_learning_rate=config['imitation_learning']['learning_rate'],
         fallback_best_paths=(legacy_best_model_path,),
         normuon_axis=il_normuon_axis,
+        wsd_current_settings=wsd_current_settings,
     )
     selected_entry = startup_plan.get("selected_entry") or {}
     if startup_plan.get("start_mode") == "resume":
@@ -1152,6 +1224,19 @@ def _main_impl(argv=None, runtime_context=None):
                 f"{configured_optimizer}. Select the checkpoint's optimizer "
                 "or start a new run."
             )
+        if saved_scheduler == "wsd":
+            wsd_resume_schedule_choice = startup_plan.get(
+                "wsd_resume_schedule_choice", "saved"
+            )
+            if wsd_resume_schedule_choice == "current":
+                print(
+                    "WSD resume schedule: current config will apply to future "
+                    "epochs, preserving the loaded optimizer, scaler and RNG."
+                )
+            elif startup_plan.get("selected_entry", {}).get(
+                "scheduler_wsd_settings"
+            ) is not None:
+                print("WSD resume schedule: keeping checkpoint settings.")
     optimizer_no_decay_bias_norm = _il_optimizer_no_decay_bias_norm(
         model, startup_plan, config
     )
@@ -1177,24 +1262,33 @@ def _main_impl(argv=None, runtime_context=None):
 
     if startup_plan.get("start_mode") == "resume":
         resume_tag = _checkpoint_resume_tag(
-            startup_plan.get("selected_checkpoint"), model=model
+            startup_plan.get("selected_checkpoint"),
+            model=model,
+            checkpoint_root=il_dir,
         )
         if resume_tag and resume_tag != model_file_tag:
             previous_tag = model_file_tag
-            model_version = resume_tag
             model_file_tag = resume_tag
-            config.setdefault('model', {})['version'] = resume_tag
-            if hasattr(model, 'model_version'):
-                model.model_version = resume_tag
-            model_architecture = build_model_architecture_metadata(config)
+            fixed_version = getattr(
+                MODEL_REGISTRY.get(architecture_id), "REQUIRED_VERSION", None
+            )
+            if not fixed_version:
+                model_version = resume_tag
+                config.setdefault('model', {})['version'] = resume_tag
+                if hasattr(model, 'model_version'):
+                    model.model_version = resume_tag
+                model_architecture = build_model_architecture_metadata(config)
             versioned_il_dir, version_best_model_path, latest_checkpoint_path = (
                 versioned_checkpoint_paths(il_dir, model_file_tag)
             )
-            versioned_il_dir.mkdir(parents=True, exist_ok=True)
             print(
-                "Resume naming: using checkpoint tag "
-                f"{model_file_tag} for logs/checkpoints (was {previous_tag} from config)."
+                "Resume naming: continuing checkpoint folder "
+                f"{model_file_tag} (was {previous_tag} from config)."
             )
+
+    # Create the version directory only after resume selection has resolved its
+    # final tag, so startup aliases never leave a stray latest/best folder.
+    versioned_il_dir.mkdir(parents=True, exist_ok=True)
 
     # For resume mode, allow extending training by additional epochs.
     il_epochs_cfg = int(config['imitation_learning']['epochs'])
@@ -1207,6 +1301,8 @@ def _main_impl(argv=None, runtime_context=None):
             if il_scheduler_name == "wsd" and saved_scheduler == "wsd":
                 if selected_entry.get("scheduler_finished") is True:
                     default_additional = 0
+                elif startup_plan.get("wsd_resume_schedule_choice") == "current":
+                    default_additional = max(0, il_epochs_cfg - completed_epochs)
                 else:
                     remaining = selected_entry.get("scheduler_remaining_cooldown")
                     if remaining is not None:
@@ -2504,6 +2600,20 @@ def _main_impl(argv=None, runtime_context=None):
                 progress_callback=elo_coordinator.poll_results,
                 compiled_train_objective=_compiled_train_objective,
                 compiled_diagnostic_objective=_compiled_diagnostic_objective,
+                compiled_objective_metadata={
+                    "compiled": _compiled_train_objective is not None,
+                    "backend": (
+                        _compile_strategy
+                        if _compiled_train_objective is not None else None
+                    ),
+                    "mode": (
+                        "default"
+                        if _compiled_train_objective is not None
+                        and _compile_strategy != "cudagraphs"
+                        else None
+                    ),
+                    "dynamic": None,
+                },
             )
             if profile_this_epoch and device.type == 'cuda':
                 torch.cuda.synchronize()
@@ -3021,7 +3131,7 @@ def _main_impl(argv=None, runtime_context=None):
                         uncertainty = f" +/-{float(result['elo_std_error']):.1f} SE"
                     ci95 = result.get("elo_ci95")
                     if isinstance(ci95, (list, tuple)) and len(ci95) == 2:
-                        uncertainty += f", 95% CI {ci95[0]}-{ci95[1]}"
+                        uncertainty += f", approx. 95% CI {ci95[0]}-{ci95[1]}"
                     print(f"  {mode_suffix:<8} {elo_value:>5}{uncertainty}")
                 nn_result = next(
                     (result for label, result in successful_final_modes if label == "Raw NN"),

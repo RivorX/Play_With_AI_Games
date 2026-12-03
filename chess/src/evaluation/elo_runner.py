@@ -6,10 +6,14 @@ from pathlib import Path
 import torch
 
 from src.evaluation.elo_estimator import (
-    _EVAL_OPENING_LINES,
     _EVAL_OPENING_SUITE_ID,
     _available_cpu_count,
+    find_stockfish_executable,
+    stockfish_executable_sha256,
+    stockfish_nodes_per_move,
+    stockfish_opening_lines,
 )
+from src.evaluation.elo_rating import LADDER_RATING_PROTOCOL
 from src.models.catalog import persist_checkpoint_elo_metadata
 
 
@@ -66,6 +70,56 @@ def mode_label(
     return "Raw NN"
 
 
+def elo_inconclusive_lines(elo_result: dict, *, indent: str = "  ") -> list[str]:
+    """Explain why no official point rating was reported, without promoting a provisional fit."""
+    result = dict(elo_result or {})
+    lines = []
+    method = result.get("rating_method")
+    if method:
+        lines.append(f"{indent}Rating method: {method}")
+    provisional = safe_float(result.get("elo_provisional"))
+    if provisional is not None:
+        line = f"{indent}Provisional rating: {provisional:.0f} Elo (not recorded as an official rating)"
+        ci = result.get("elo_provisional_ci95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2:
+            line += f"; approximate 95% interval {ci[0]}-{ci[1]}"
+        lines.append(line)
+
+    status = result.get("rating_range_status")
+    bracket = result.get("rating_bracket")
+    if isinstance(bracket, (list, tuple)) and len(bracket) == 2:
+        lines.append(f"{indent}Stockfish rating range: {bracket[0]}-{bracket[1]} Elo")
+    elif status in {"below_stockfish_range", "above_stockfish_range"}:
+        bound = result.get("elo_lower_bound", result.get("elo_upper_bound"))
+        relation = ">" if status == "above_stockfish_range" else "<"
+        lines.append(f"{indent}Stockfish range limit: rating {relation}{bound} Elo ({status})")
+    elif status:
+        lines.append(f"{indent}Stockfish bracket status: {status}")
+
+    stop_reason = result.get("precision_stop_reason")
+    if stop_reason:
+        lines.append(f"{indent}Precision status: {stop_reason}")
+    support = result.get("rating_games")
+    levels = result.get("rating_levels")
+    if support is not None:
+        level_text = f" on levels {list(levels)}" if levels else ""
+        lines.append(f"{indent}Rating support: {int(support)} games{level_text}")
+    total = result.get("total_games")
+    scheduled = result.get("total_scheduled_games")
+    failed = result.get("failed_games")
+    if total is not None:
+        detail = f"/{int(scheduled)} scheduled" if scheduled is not None else ""
+        if failed is not None and int(failed) > 0:
+            detail += f", {int(failed)} failed"
+        lines.append(f"{indent}Games: {int(total)} valid{detail}")
+    return lines
+
+
+def elo_rating_method_line(elo_result: dict, *, indent: str = "  ") -> str | None:
+    method = (elo_result or {}).get("rating_method")
+    return f"{indent}Rating method: {method}" if method else None
+
+
 def elo_protocol_settings(
     runtime_cfg: dict,
     *,
@@ -79,6 +133,7 @@ def elo_protocol_settings(
     paired_openings = bool(runtime_cfg.get("paired_openings_enabled", True))
     budget_mode = str(budget_mode or "simulations").strip().lower()
     timed = bool(use_mcts and budget_mode == "time")
+    stockfish_nodes = stockfish_nodes_per_move(runtime_cfg)
     dynamic_budget = bool(
         use_mcts
         and not timed
@@ -105,9 +160,12 @@ def elo_protocol_settings(
         "time_limit_seconds": (
             float(time_limit_seconds) if timed and time_limit_seconds is not None else None
         ),
-        "stockfish_time_limit": float(
+        "stockfish_time_limit": 0.0 if stockfish_nodes else float(
             runtime_cfg.get("stockfish_time_limit", 0.0) or 0.0
         ),
+        "stockfish_budget_mode": "nodes" if stockfish_nodes else "time",
+        "stockfish_nodes_per_move": stockfish_nodes,
+        "stockfish_game_state_reset": True,
         "stockfish_threads": max(1, int(runtime_cfg.get("stockfish_threads", 1) or 1)),
         "stockfish_hash_mb": max(1, int(runtime_cfg.get("stockfish_hash_mb", 64) or 64)),
         "max_moves": max(1, int(runtime_cfg.get("max_moves", 150) or 150)),
@@ -118,9 +176,12 @@ def elo_protocol_settings(
             else 0
         ),
         "opening_suite_id": _EVAL_OPENING_SUITE_ID if paired_openings else "disabled",
-        "opening_suite_positions": len(_EVAL_OPENING_LINES) if paired_openings else 0,
+        "opening_suite_positions": len(stockfish_opening_lines(runtime_cfg)),
         "claim_draw": True,
-        "rating_method": "nearest_50pct_stockfish_level",
+        # Version the rating fit as part of the exact-match contract. Historical
+        # nearest-level ratings remain useful as scheduling hints, but do not
+        # qualify as a result from the adaptive local ladder.
+        "rating_protocol": LADDER_RATING_PROTOCOL,
         # Strict MCTS Elo requires an exact per-root budget. Adaptive budgets
         # are kept in a separately versioned protocol below.
         "mcts_simulation_budget_strict": bool(use_mcts and not timed and not dynamic_budget),
@@ -141,6 +202,13 @@ def elo_protocol_settings(
         ),
         **(_timed_search_protocol(runtime_cfg) if timed else {}),
     }
+    fingerprint = runtime_cfg.get("stockfish_executable_sha256")
+    if not fingerprint:
+        engine_path = find_stockfish_executable(runtime_cfg.get("stockfish_path") or "stockfish")
+        if engine_path is not None:
+            fingerprint = stockfish_executable_sha256(engine_path)
+    if fingerprint:
+        settings["stockfish_executable_sha256"] = fingerprint
     if dynamic_budget:
         settings.update({
             "mcts_dynamic_budget_enabled": True,
@@ -277,66 +345,45 @@ def checkpoint_elo_seed(
             elo = safe_float(checkpoint.get(key))
             if elo is not None and math.isfinite(elo):
                 return float(elo), f"{checkpoint_path.name} previous raw NN Elo"
-        return None, None
+        return _cross_mode_elo_seed(checkpoint, checkpoint_path, use_mcts=False)
 
     budget_mode = str(budget_mode or "simulations").strip().lower()
+    seed = (None, None)
     if budget_mode == "time":
         requested_seconds = safe_float(time_limit_seconds)
         by_time = checkpoint.get("estimated_elo_mcts_by_time")
-        if requested_seconds is None or not math.isfinite(requested_seconds) or requested_seconds <= 0:
-            return _checkpoint_simulation_seed(checkpoint, checkpoint_path, simulations, approximate=True)
-        time_candidates: list[tuple[float, float, dict | None]] = []
-        if isinstance(by_time, dict):
-            for raw_seconds, raw_entry in by_time.items():
-                entry_seconds = safe_float(raw_seconds)
-                if entry_seconds is None and isinstance(raw_entry, dict):
-                    entry_seconds = safe_float(raw_entry.get("time_limit_seconds"))
-                elo = safe_float(raw_entry.get("elo")) if isinstance(raw_entry, dict) else safe_float(raw_entry)
-                if (
-                    entry_seconds is not None
-                    and math.isfinite(entry_seconds)
-                    and entry_seconds > 0
-                    and elo is not None
-                    and math.isfinite(elo)
+        time_candidates = _timed_mcts_entries(by_time)
+        if requested_seconds is not None and math.isfinite(requested_seconds) and requested_seconds > 0:
+            same_budget = [
+                item for item in time_candidates
+                if math.isclose(item[0], requested_seconds, rel_tol=0.0, abs_tol=1e-9)
+            ]
+            for entry_seconds, elo, settings in same_budget:
+                if elo_protocol_matches_settings(
+                    settings,
+                    runtime_cfg or {},
+                    use_mcts=True,
+                    simulations=simulations,
+                    budget_mode="time",
+                    time_limit_seconds=requested_seconds,
                 ):
-                    settings = raw_entry.get("settings") if isinstance(raw_entry, dict) else None
-                    time_candidates.append((float(entry_seconds), float(elo), settings if isinstance(settings, dict) else None))
-
-        same_budget = [
-            item for item in time_candidates
-            if math.isclose(item[0], requested_seconds, rel_tol=0.0, abs_tol=1e-9)
-        ]
-        for entry_seconds, elo, settings in same_budget:
-            if elo_protocol_matches_settings(
-                settings,
-                runtime_cfg or {},
-                use_mcts=True,
-                simulations=simulations,
-                budget_mode="time",
-                time_limit_seconds=requested_seconds,
-            ):
-                return elo, (
-                    f"{checkpoint_path.name} previous timed MCTS Elo "
-                    f"@{_time_budget_key(entry_seconds)}s (matching protocol)"
+                    return elo, (
+                        f"{checkpoint_path.name} previous timed MCTS Elo "
+                        f"@{_time_budget_key(entry_seconds)}s (matching protocol)"
+                    )
+            if same_budget:
+                entry_seconds, elo, _settings = same_budget[-1]
+                seed = (elo, f"{checkpoint_path.name} approximate timed MCTS scheduling prior "
+                        f"@{_time_budget_key(entry_seconds)}s (protocol differs or is legacy)")
+            elif time_candidates:
+                entry_seconds, elo, _settings = min(
+                    time_candidates,
+                    key=lambda item: abs(math.log(item[0] / requested_seconds)),
                 )
-        if same_budget:
-            entry_seconds, elo, _settings = same_budget[-1]
-            return elo, (
-                f"{checkpoint_path.name} approximate timed MCTS scheduling prior "
-                f"@{_time_budget_key(entry_seconds)}s (protocol differs or is legacy)"
-            )
-        if time_candidates:
-            entry_seconds, elo, _settings = min(
-                time_candidates,
-                key=lambda item: abs(math.log(item[0] / requested_seconds)),
-            )
-            return elo, (
-                f"{checkpoint_path.name} approximate timed MCTS scheduling prior "
-                f"@{_time_budget_key(entry_seconds)}s (nearest time budget)"
-            )
-        return _checkpoint_simulation_seed(checkpoint, checkpoint_path, simulations, approximate=True)
+                seed = (elo, f"{checkpoint_path.name} approximate timed MCTS scheduling prior "
+                        f"@{_time_budget_key(entry_seconds)}s (nearest time budget)")
 
-    if bool((runtime_cfg or {}).get("mcts_dynamic_budget_enabled", False)):
+    elif bool((runtime_cfg or {}).get("mcts_dynamic_budget_enabled", False)):
         adaptive_entries = _adaptive_simulation_entries(checkpoint)
         requested_sims = max(0, int(simulations or 0))
         same_target = [item for item in adaptive_entries if item[0] == requested_sims]
@@ -373,11 +420,142 @@ def checkpoint_elo_seed(
                 f"{checkpoint_path.name} approximate adaptive MCTS scheduling prior "
                 f"@{entry_sims} target average (same protocol)"
             )
-        # Fixed-budget results are useful only to place the initial ladder;
-        # adaptive ratings from a different strategy are not interchangeable.
-        return _checkpoint_simulation_seed(checkpoint, checkpoint_path, simulations, approximate=True)
+    else:
+        seed = _checkpoint_simulation_seed(checkpoint, checkpoint_path, simulations)
 
-    return _checkpoint_simulation_seed(checkpoint, checkpoint_path, simulations)
+    if seed[0] is not None:
+        return seed
+    seed = _other_mcts_history_seed(
+        checkpoint,
+        checkpoint_path,
+        budget_mode=budget_mode,
+        simulations=simulations,
+        time_limit_seconds=time_limit_seconds,
+        adaptive=bool((runtime_cfg or {}).get("mcts_dynamic_budget_enabled", False)),
+    )
+    return seed if seed[0] is not None else _cross_mode_elo_seed(
+        checkpoint, checkpoint_path, use_mcts=True
+    )
+
+
+def _cross_mode_elo_seed(checkpoint, checkpoint_path, *, use_mcts: bool):
+    """Use a different evaluator's rating only to place the first probe."""
+    if use_mcts:
+        keys = ("estimated_elo_nn", "last_estimated_elo_nn", "estimated_elo", "last_estimated_elo")
+        label = "raw NN Elo"
+        for key in keys:
+            elo = safe_float(checkpoint.get(key))
+            if elo is not None and math.isfinite(elo):
+                return float(elo), (
+                    f"{checkpoint_path.name} approximate {label} scheduling prior "
+                    "(different evaluation mode)"
+                )
+    else:
+        elo = safe_float(checkpoint.get("estimated_elo_mcts", checkpoint.get("last_estimated_elo_mcts")))
+        if elo is not None and math.isfinite(elo):
+            return float(elo), (
+                f"{checkpoint_path.name} approximate MCTS Elo scheduling prior "
+                "(different evaluation mode)"
+            )
+        seed = _other_mcts_history_seed(
+            checkpoint,
+            checkpoint_path,
+            budget_mode="simulations",
+            simulations=0,
+            time_limit_seconds=None,
+            adaptive=False,
+        )
+        if seed[0] is not None:
+            return seed[0], f"{seed[1]} (different evaluation mode)"
+    return None, None
+
+
+def _timed_mcts_entries(by_time):
+    entries = []
+    if not isinstance(by_time, dict):
+        return entries
+    for raw_seconds, raw_entry in by_time.items():
+        entry = raw_entry if isinstance(raw_entry, dict) else {}
+        seconds = safe_float(raw_seconds)
+        if seconds is None:
+            seconds = safe_float(entry.get("time_limit_seconds"))
+        elo = safe_float(entry.get("elo")) if entry else safe_float(raw_entry)
+        if (
+            seconds is not None
+            and math.isfinite(seconds)
+            and seconds > 0
+            and elo is not None
+            and math.isfinite(elo)
+        ):
+            settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else None
+            entries.append((float(seconds), float(elo), settings))
+    return entries
+
+
+def _other_mcts_history_seed(
+    checkpoint, checkpoint_path, *, budget_mode, simulations, time_limit_seconds, adaptive
+):
+    """Find same-mode MCTS history in a different persisted budget map."""
+    priority = (
+        ("timed", "adaptive", "fixed") if budget_mode == "time" else
+        ("adaptive", "timed", "fixed")
+        if adaptive else
+        ("fixed", "adaptive", "timed")
+    )
+    for kind in priority:
+        if kind == "timed":
+            entries = _timed_mcts_entries(checkpoint.get("estimated_elo_mcts_by_time"))
+            requested = safe_float(time_limit_seconds)
+            if entries:
+                seconds, elo, _settings = min(
+                    entries,
+                    key=lambda item: abs(math.log(item[0] / requested))
+                    if requested is not None and math.isfinite(requested) and requested > 0 else item[0],
+                )
+                return elo, (
+                    f"{checkpoint_path.name} approximate MCTS scheduling prior "
+                    f"@{_time_budget_key(seconds)}s (other budget map)"
+                )
+        elif kind == "adaptive":
+            entries = _adaptive_simulation_entries(checkpoint)
+            requested = max(0, int(simulations or 0))
+            if entries:
+                count, elo, _settings = min(
+                    entries,
+                    key=lambda item: abs(math.log2((item[0] + 1.0) / (requested + 1.0))),
+                )
+                return elo, (
+                    f"{checkpoint_path.name} approximate adaptive MCTS scheduling prior "
+                    f"@{count} target average (other budget map)"
+                )
+        else:
+            entries = _fixed_mcts_entries(checkpoint.get("estimated_elo_mcts_by_simulations"))
+            requested = max(0, int(simulations or 0))
+            if entries:
+                count, elo = min(
+                    entries,
+                    key=lambda item: abs(math.log2((item[0] + 1.0) / (requested + 1.0))),
+                )
+                return elo, (
+                    f"{checkpoint_path.name} approximate MCTS scheduling prior "
+                    f"@{count} simulations (other budget map)"
+                )
+    return None, None
+
+
+def _fixed_mcts_entries(by_simulations):
+    entries = []
+    if not isinstance(by_simulations, dict):
+        return entries
+    for raw_sims, raw_entry in by_simulations.items():
+        entry = raw_entry if isinstance(raw_entry, dict) else {}
+        sims = safe_int(raw_sims)
+        if sims is None:
+            sims = safe_int(entry.get("simulations"))
+        elo = safe_float(entry.get("elo")) if entry else safe_float(raw_entry)
+        if sims is not None and elo is not None and math.isfinite(elo):
+            entries.append((max(0, int(sims)), float(elo)))
+    return entries
 
 
 def _adaptive_simulation_entries(checkpoint):
@@ -610,6 +788,16 @@ def build_eval_elo_runtime_config(
     share the same contract instead of recreating a subtly different path.
     """
     elo_cfg = dict(elo_cfg or {})
+    resolved_workers = resolve_eval_workers(workers, use_mcts, elo_cfg)
+    if not use_mcts and (safe_int(workers) or 0) <= 0:
+        standalone_workers = safe_int(elo_cfg.get("eval_elo_nn_workers"))
+        if standalone_workers is not None and standalone_workers > 0:
+            resolved_workers = standalone_workers
+        elif standalone_workers == 0 and getattr(device, "type", None) == "cuda":
+            # Raw NN moves are cheap and Stockfish dominates wall time. Keep
+            # independent games and leave CPU capacity for GPU dispatch and OS work.
+            threads = max(1, safe_int(elo_cfg.get("stockfish_threads")) or 1)
+            resolved_workers = max(1, min(8, (_available_cpu_count() - 2) // threads))
     runtime_cfg = build_eval_elo_config(
         elo_cfg,
         levels=levels,
@@ -621,8 +809,14 @@ def build_eval_elo_runtime_config(
         sf_time=sf_time,
         max_moves=max_moves,
         sf_path=sf_path,
-        workers=resolve_eval_workers(workers, use_mcts, elo_cfg),
+        workers=resolved_workers,
         standalone=True,
+    )
+    runtime_cfg["raw_nn_cuda_graph"] = bool(
+        not use_mcts
+        and getattr(device, "type", None) == "cuda"
+        and not runtime_cfg["batch_raw_model_moves"]
+        and elo_cfg.get("eval_elo_nn_cuda_graph", True)
     )
 
     rl_config = (config or {}).get("reinforcement_learning", {}) or {}
@@ -823,7 +1017,7 @@ def run_elo_check(model, config: dict, device, elo_config: dict, *, stop_event=N
         resolved,
         stop_event=stop_event,
     )
-    return estimator.estimate(
+    result = estimator.estimate(
         levels=None,
         games_per_level=resolved.get("games_per_level"),
         stockfish_time_limit=resolved.get("stockfish_time_limit", 0.05),
@@ -832,6 +1026,25 @@ def run_elo_check(model, config: dict, device, elo_config: dict, *, stop_event=N
         simulations=resolved.get("mcts_simulations", 100),
         workers=resolved.get("workers", 0),
     )
+    if result.get("rating_protocol"):
+        protocol_config = dict(resolved)
+        for result_key, config_key in (
+            ("stockfish_executable_sha256", "stockfish_executable_sha256"),
+            ("mcts_time_search_workers", "workers"),
+            ("mcts_time_search_batch_model_moves", "mcts_time_search_batch_model_moves"),
+            ("mcts_time_search_central_inference", "mcts_time_search_central_inference"),
+            ("mcts_time_search_style", "mcts_time_search_style"),
+        ):
+            if result.get(result_key) is not None:
+                protocol_config[config_key] = result[result_key]
+        result["elo_protocol_settings"] = elo_protocol_settings(
+            protocol_config,
+            use_mcts=bool(resolved.get("use_mcts", False)),
+            simulations=resolved.get("mcts_simulations", 100),
+            budget_mode=resolved["mcts_budget_mode"],
+            time_limit_seconds=resolved.get("mcts_move_time_seconds"),
+        )
+    return result
 
 
 def persist_estimated_elo(

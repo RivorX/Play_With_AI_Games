@@ -5,11 +5,13 @@ Dataset and DataLoader implementation owned by the SE-CNN v9 data contract.
 
 from src.game import backend as chess
 from collections import defaultdict
+import ctypes
 import gc
 import hashlib
 import json
 import math
 import mmap
+import multiprocessing
 import os
 import random
 import struct
@@ -199,6 +201,23 @@ def _lookup_game_length(game_length_by_id, game_id):
             return int(game_length_by_id[game_id])
         return 0
     return int(game_length_by_id.get(int(game_id), 0))
+
+
+def _share_game_length_lookup(game_length_by_id):
+    """Place the dense uint16 lookup in shared memory for spawned workers."""
+    if (
+        not isinstance(game_length_by_id, np.ndarray)
+        or game_length_by_id.dtype != np.dtype(np.uint16)
+        or not game_length_by_id.flags.c_contiguous
+        or len(game_length_by_id) == 0
+    ):
+        return game_length_by_id, None
+
+    shared_storage = multiprocessing.RawArray(ctypes.c_uint16, len(game_length_by_id))
+    shared_lookup = np.frombuffer(shared_storage, dtype=np.uint16)
+    np.copyto(shared_lookup, game_length_by_id)
+    shared_lookup.flags.writeable = False
+    return shared_lookup, shared_storage
 
 
 def _build_game_length_lookup(game_ranges):
@@ -4554,7 +4573,10 @@ class BinaryChessDataset(Dataset):
                  soft_targets=None, soft_target_paths=None, board_dtype='float32',
                  return_numpy=False, filter_stats=None,
                  input_encoder_id='planes_history_v1',
-                 repetition_plane_mode='unknown', repetition_sidecar_file=None):
+                 repetition_plane_mode='unknown', repetition_sidecar_file=None,
+                 game_length_shared_storage=None,
+                 share_board_batches=False, include_reply_targets=True,
+                 include_value_occurrence_count=True):
         """
         Args:
             binary_file: Path to binary file
@@ -4599,6 +4621,10 @@ class BinaryChessDataset(Dataset):
                         f'expected {expected_sidecar_size} bytes.'
                     )
         self.game_length_by_id = game_length_by_id
+        self.game_length_shared_storage = game_length_shared_storage
+        self.share_board_batches = bool(share_board_batches)
+        self.include_reply_targets = bool(include_reply_targets)
+        self.include_value_occurrence_count = bool(include_value_occurrence_count)
         board_dtype = str(board_dtype or 'float32').strip().lower()
         self.board_np_dtype = np.float16 if board_dtype in {'float16', 'fp16', 'half'} else np.float32
         self.return_numpy = bool(return_numpy)
@@ -4675,6 +4701,8 @@ class BinaryChessDataset(Dataset):
         state['_file'] = None
         state['_repetition_mmap'] = None
         state['_repetition_file'] = None
+        if self.game_length_shared_storage is not None:
+            state['game_length_by_id'] = None
         if self.use_index_mmap and self.index_cache_path:
             state['indices'] = None
         if self.soft_target_paths:
@@ -4687,6 +4715,20 @@ class BinaryChessDataset(Dataset):
         self._file = None
         self._repetition_mmap = None
         self._repetition_file = None
+        if not hasattr(self, 'game_length_shared_storage'):
+            self.game_length_shared_storage = None
+        if not hasattr(self, 'share_board_batches'):
+            self.share_board_batches = False
+        if not hasattr(self, 'include_reply_targets'):
+            self.include_reply_targets = True
+        if not hasattr(self, 'include_value_occurrence_count'):
+            self.include_value_occurrence_count = True
+        if self.game_length_shared_storage is not None:
+            self.game_length_by_id = np.frombuffer(
+                self.game_length_shared_storage,
+                dtype=np.uint16,
+            )
+            self.game_length_by_id.flags.writeable = False
         if not hasattr(self, 'return_numpy'):
             self.return_numpy = False
         if self.indices is None and self.use_index_mmap and self.index_cache_path:
@@ -4722,16 +4764,81 @@ class BinaryChessDataset(Dataset):
 
         from src.models.data.nested_cnn_v10.encoder import input_planes
 
-        batch_boards = np.empty(
-            (len(indices), input_planes(self.history_positions), 8, 8),
-            dtype=self.board_np_dtype,
-        )
-        return [
-            self._get_item(idx, board_out=batch_boards[batch_idx])
-            for batch_idx, idx in enumerate(indices)
-        ]
+        batch_shape = (len(indices), input_planes(self.history_positions), 8, 8)
+        board_tensor = None
+        if self.share_board_batches:
+            board_tensor, batch_boards = _allocate_shared_board_batch(
+                batch_shape,
+                self.board_np_dtype,
+            )
+        else:
+            batch_boards = np.empty(batch_shape, dtype=self.board_np_dtype)
 
-    def _get_item(self, idx, *, board_out=None):
+        batched_soft_targets = self._gather_soft_target_batch(indices)
+        samples = (
+            _ILPreallocatedBatch(board_tensor, batched_soft_targets)
+            if board_tensor is not None or batched_soft_targets is not None
+            else []
+        )
+        samples.extend(
+            self._get_item(
+                idx,
+                board_out=batch_boards[batch_idx],
+                soft_target_batch=batched_soft_targets,
+                soft_target_batch_idx=batch_idx,
+            )
+            for batch_idx, idx in enumerate(indices)
+        )
+        return samples
+
+    def _gather_soft_target_batch(self, indices):
+        """Gather mmap targets once per batch instead of allocating per row."""
+        if self.soft_targets is None:
+            return None
+
+        rows = np.asarray(indices, dtype=np.intp)
+        if rows.ndim != 1:
+            raise ValueError("soft-target batch indices must be one-dimensional")
+        dtypes = {
+            'policy_indices': np.int16,
+            'policy_values': np.float16,
+            'value_wdl': np.float32,
+            'occurrence_count': np.float32,
+            'value_occurrence_count': np.float32,
+            'sample_weight': np.float32,
+            'value_sample_weight': np.float32,
+            'moves_left_log': np.float32,
+            'policy_mass_kept': np.float32,
+        }
+        required = {
+            'policy_indices',
+            'policy_values',
+            'value_wdl',
+            'occurrence_count',
+            'sample_weight',
+            'moves_left_log',
+            'policy_mass_kept',
+        }
+        if not self.include_value_occurrence_count:
+            dtypes.pop('value_occurrence_count')
+        gathered = {}
+        for key, dtype in dtypes.items():
+            source = self.soft_targets.get(key)
+            if source is None:
+                if key in required:
+                    raise KeyError(key)
+                continue
+            gathered[key] = np.asarray(source[rows], dtype=dtype, order='C')
+        return gathered
+
+    def _get_item(
+        self,
+        idx,
+        *,
+        board_out=None,
+        soft_target_batch=None,
+        soft_target_batch_idx=None,
+    ):
         """
         Get item with POV and dynamic sliding window history
         
@@ -4762,7 +4869,10 @@ class BinaryChessDataset(Dataset):
             move_target = az_index_to_policy_index(move_target)
         reply_action_index = -1
         reply_target_index = -1
-        if self.input_encoder_id == 'planes_history_v2':
+        if (
+            self.input_encoder_id == 'planes_history_v2'
+            and self.include_reply_targets
+        ):
             # Compact records are written in source-game ply order. Only use
             # the following record when its identity and ply prove it is the
             # immediate reply; never infer an action from a soft policy target.
@@ -4917,33 +5027,43 @@ class BinaryChessDataset(Dataset):
                 'value': np.asarray([outcome], dtype=np.float32),
                 'move_idx': np.int16(move_idx),
             }
-            if self.input_encoder_id == 'planes_history_v2':
+            if (
+                self.input_encoder_id == 'planes_history_v2'
+                and self.include_reply_targets
+            ):
                 result['reply_action_indices'] = np.int64(reply_action_index)
                 result['reply_target_indices'] = np.int64(reply_target_index)
             if total_moves is not None:
                 result['total_moves'] = np.int16(total_moves)
             if self.soft_targets is not None:
-                result['policy_indices'] = np.array(
-                    self.soft_targets['policy_indices'][idx], dtype=np.int16, copy=True
-                )
-                result['policy_values'] = np.array(
-                    self.soft_targets['policy_values'][idx], dtype=np.float16, copy=True
-                )
-                result['value_wdl'] = np.array(
-                    self.soft_targets['value_wdl'][idx], dtype=np.float32, copy=True
-                )
-                result['occurrence_count'] = np.float32(self.soft_targets['occurrence_count'][idx])
-                if 'value_occurrence_count' in self.soft_targets:
-                    result['value_occurrence_count'] = np.float32(
-                        self.soft_targets['value_occurrence_count'][idx]
+                if soft_target_batch is not None:
+                    for key, values in soft_target_batch.items():
+                        result[key] = values[soft_target_batch_idx]
+                else:
+                    result['policy_indices'] = np.array(
+                        self.soft_targets['policy_indices'][idx], dtype=np.int16, copy=True
                     )
-                result['sample_weight'] = np.float32(self.soft_targets['sample_weight'][idx])
-                if 'value_sample_weight' in self.soft_targets:
-                    result['value_sample_weight'] = np.float32(
-                        self.soft_targets['value_sample_weight'][idx]
+                    result['policy_values'] = np.array(
+                        self.soft_targets['policy_values'][idx], dtype=np.float16, copy=True
                     )
-                result['moves_left_log'] = np.float32(self.soft_targets['moves_left_log'][idx])
-                result['policy_mass_kept'] = np.float32(self.soft_targets['policy_mass_kept'][idx])
+                    result['value_wdl'] = np.array(
+                        self.soft_targets['value_wdl'][idx], dtype=np.float32, copy=True
+                    )
+                    result['occurrence_count'] = np.float32(self.soft_targets['occurrence_count'][idx])
+                    if (
+                        self.include_value_occurrence_count
+                        and 'value_occurrence_count' in self.soft_targets
+                    ):
+                        result['value_occurrence_count'] = np.float32(
+                            self.soft_targets['value_occurrence_count'][idx]
+                        )
+                    result['sample_weight'] = np.float32(self.soft_targets['sample_weight'][idx])
+                    if 'value_sample_weight' in self.soft_targets:
+                        result['value_sample_weight'] = np.float32(
+                            self.soft_targets['value_sample_weight'][idx]
+                        )
+                    result['moves_left_log'] = np.float32(self.soft_targets['moves_left_log'][idx])
+                    result['policy_mass_kept'] = np.float32(self.soft_targets['policy_mass_kept'][idx])
             return result
         
         # 🆕 v4.4 FIX: Dodano move_idx dla move-weighted BCE loss
@@ -4962,7 +5082,10 @@ class BinaryChessDataset(Dataset):
                 'value': torch.tensor([outcome], dtype=torch.float32),
                 'move_idx': torch.tensor(move_idx, dtype=torch.int16),
             }
-        if self.input_encoder_id == 'planes_history_v2':
+        if (
+            self.input_encoder_id == 'planes_history_v2'
+            and self.include_reply_targets
+        ):
             result['reply_action_indices'] = torch.tensor(
                 reply_action_index, dtype=torch.int64
             )
@@ -4983,7 +5106,10 @@ class BinaryChessDataset(Dataset):
                 float(self.soft_targets['occurrence_count'][idx]),
                 dtype=torch.float32,
             )
-            if 'value_occurrence_count' in self.soft_targets:
+            if (
+                self.include_value_occurrence_count
+                and 'value_occurrence_count' in self.soft_targets
+            ):
                 result['value_occurrence_count'] = torch.tensor(
                     float(self.soft_targets['value_occurrence_count'][idx]),
                     dtype=torch.float32,
@@ -5020,6 +5146,56 @@ class BinaryChessDataset(Dataset):
             repetition_mmap.close()
         if repetition_file is not None:
             repetition_file.close()
+
+
+class _ILPreallocatedBatch(list):
+    """List-compatible samples carrying batch arrays through collate."""
+
+    def __init__(self, board_tensor=None, batched_fields=None):
+        super().__init__()
+        self.board_tensor = board_tensor
+        self.batched_fields = batched_fields
+
+
+def _allocate_shared_board_batch(shape, dtype):
+    """Allocate board output directly in PyTorch shared storage for worker IPC."""
+    numpy_dtype = np.dtype(dtype)
+    if numpy_dtype == np.dtype(np.float16):
+        torch_dtype = torch.float16
+    elif numpy_dtype == np.dtype(np.float32):
+        torch_dtype = torch.float32
+    else:
+        raise TypeError(f"unsupported shared board batch dtype: {numpy_dtype}")
+
+    untyped_storage = getattr(torch, 'UntypedStorage', None)
+    shared_storage_factory = getattr(untyped_storage, '_new_shared', None)
+    if shared_storage_factory is None:
+        return None, np.empty(shape, dtype=numpy_dtype)
+
+    byte_count = math.prod(shape) * numpy_dtype.itemsize
+    try:
+        storage = shared_storage_factory(byte_count, device='cpu')
+        tensor = torch.empty(0, dtype=torch_dtype).set_(storage, 0, tuple(shape))
+    except (OSError, RuntimeError, TypeError):
+        return None, np.empty(shape, dtype=numpy_dtype)
+    return tensor, tensor.numpy()
+
+
+def _matches_shared_board_tensor(tensor, array):
+    if array.dtype == np.dtype(np.float16):
+        expected_dtype = torch.float16
+    elif array.dtype == np.dtype(np.float32):
+        expected_dtype = torch.float32
+    else:
+        expected_dtype = None
+    return (
+        expected_dtype is not None
+        and tensor.device.type == 'cpu'
+        and tensor.is_shared()
+        and tensor.dtype == expected_dtype
+        and tuple(tensor.shape) == array.shape
+        and tensor.data_ptr() == int(array.__array_interface__['data'][0])
+    )
 
 
 def _il_collate_value(values, key):
@@ -5105,8 +5281,30 @@ def il_collate_fn(batch):
 
     keys = batch[0].keys()
     result = {}
+    preallocated_board_tensor = getattr(batch, 'board_tensor', None)
+    preallocated_fields = getattr(batch, 'batched_fields', None)
     for key in keys:
-        result[key] = _il_collate_value([item[key] for item in batch], key)
+        if preallocated_fields is not None and key in preallocated_fields:
+            array = preallocated_fields[key]
+            if (
+                isinstance(array, np.ndarray)
+                and array.ndim >= 1
+                and array.shape[0] == len(batch)
+                and array.flags.c_contiguous
+                and array.flags.aligned
+            ):
+                result[key] = torch.from_numpy(array)
+                continue
+        values = [item[key] for item in batch]
+        if key == 'board' and preallocated_board_tensor is not None:
+            backing = _shared_preallocated_batch(values)
+            if backing is not None and _matches_shared_board_tensor(
+                preallocated_board_tensor,
+                backing,
+            ):
+                result[key] = preallocated_board_tensor
+                continue
+        result[key] = _il_collate_value(values, key)
     return result
 
 
@@ -5283,17 +5481,23 @@ class SmartEpochSampler(Sampler):
         count = min(count, len(rows))
         return rng.choice(rows, size=count, replace=False).astype(self.index_dtype, copy=False)
 
-    def _broad_rows(self, rng, count, excluded=None):
+    def _broad_rows(self, rng, count, excluded=None, output=None):
         count = int(count)
         if count <= 0:
             return np.zeros(0, dtype=self.index_dtype)
+        if output is None:
+            output = np.empty(count, dtype=self.index_dtype)
+        elif output.dtype != self.index_dtype or len(output) < count:
+            raise ValueError("broad-sample output must fit count and use the sampler index dtype")
+
         unavailable = int(np.count_nonzero(excluded)) if excluded is not None else 0
         available = max(0, self.n - unavailable)
         count = min(count, available)
         if count <= 0:
-            return np.zeros(0, dtype=self.index_dtype)
+            return output[:0]
         if self.n == 1:
-            return np.zeros(1, dtype=self.index_dtype)
+            output[0] = 0
+            return output[:1]
 
         # One coprime step gives a permutation of the pool, unlike the old small
         # random offset over a fixed grid which revisited nearly the same rows.
@@ -5302,37 +5506,43 @@ class SmartEpochSampler(Sampler):
         while math.gcd(step, self.n) != 1:
             step = 1 if step >= self.n - 1 else step + 1
 
-        proposal_count = count
-        if unavailable:
-            proposal_count = min(
-                self.n,
-                max(count, int(math.ceil(count * self.n / max(1, available) * 1.05))),
-            )
-        positions = np.arange(proposal_count, dtype=np.uint64)
-        rows = ((np.uint64(start) + np.uint64(step) * positions) % np.uint64(self.n)).astype(
-            self.index_dtype,
-            copy=False,
-        )
-        if excluded is not None:
-            rows = rows[~excluded[rows]]
-        return rows[:count]
+        collected = 0
+        proposal_chunk_size = 1_000_000
+        for proposal_start in range(0, self.n, proposal_chunk_size):
+            proposal_end = min(self.n, proposal_start + proposal_chunk_size)
+            positions = np.arange(proposal_start, proposal_end, dtype=np.uint64)
+            rows = (
+                (np.uint64(start) + np.uint64(step) * positions) % np.uint64(self.n)
+            ).astype(self.index_dtype, copy=False)
+            if excluded is not None:
+                rows = rows[~excluded[rows]]
+
+            take = min(len(rows), count - collected)
+            if take:
+                output[collected:collected + take] = rows[:take]
+                collected += take
+            if collected >= count:
+                break
+
+        return output[:collected]
 
     def _block_order(self, rng, rows):
         rows = np.asarray(rows, dtype=self.index_dtype)
         if len(rows) <= 1:
-            return rows
-        rows = np.sort(rows, kind='stable')
+            if len(rows):
+                yield int(rows[0])
+            return
+        rows.sort(kind='stable')
         block_count = int(np.ceil(len(rows) / float(self.block_size)))
         block_ids = np.arange(block_count, dtype=np.uint32)
         rng.shuffle(block_ids)
-        ordered = []
         for block_id in block_ids:
             start = int(block_id) * self.block_size
             end = min(len(rows), start + self.block_size)
-            block = rows[start:end].copy()
+            block = rows[start:end]
             rng.shuffle(block)
-            ordered.append(block)
-        return np.concatenate(ordered) if ordered else rows
+            for idx in block:
+                yield int(idx)
 
     def __iter__(self):
         rng = np.random.default_rng(self.seed + self.epoch)
@@ -5348,20 +5558,45 @@ class SmartEpochSampler(Sampler):
         excluded = np.zeros((self.n,), dtype=bool)
         if len(self.soft_rows):
             excluded[self.soft_rows] = True
+        sampled = np.empty(self.num_samples, dtype=self.index_dtype)
+        sampled_count = 0
+
         soft_rows = self._draw_rows(rng, self.soft_rows, soft_count)
-        broad_rows = self._broad_rows(rng, broad_count, excluded=excluded)
+        if len(soft_rows):
+            sampled[:len(soft_rows)] = soft_rows
+            sampled_count = len(soft_rows)
+
+        broad_rows = self._broad_rows(
+            rng,
+            broad_count,
+            excluded=excluded,
+            output=sampled[sampled_count:],
+        )
         if len(broad_rows):
             excluded[broad_rows] = True
-        draws = [soft_rows, broad_rows]
-        sampled = np.concatenate([item for item in draws if len(item)]) if any(len(item) for item in draws) else self._broad_rows(rng, self.num_samples)
-        if len(sampled) < self.num_samples:
-            fill = self._broad_rows(rng, self.num_samples - len(sampled), excluded=excluded)
-            sampled = np.concatenate([sampled, fill])
-        elif len(sampled) > self.num_samples:
-            sampled = sampled[:self.num_samples]
-        sampled = self._block_order(rng, sampled.astype(self.index_dtype, copy=False))
-        for idx in sampled:
-            yield int(idx)
+            sampled_count += len(broad_rows)
+
+        if sampled_count < self.num_samples:
+            # If the non-soft pool is too small to fill this epoch, allow
+            # additional soft rows while excluding those already selected.
+            if len(self.soft_rows):
+                excluded[self.soft_rows] = False
+                excluded[soft_rows] = True
+            fill = self._broad_rows(
+                rng,
+                self.num_samples - sampled_count,
+                excluded=excluded,
+                output=sampled[sampled_count:],
+            )
+            sampled_count += len(fill)
+
+        if sampled_count != self.num_samples:
+            raise RuntimeError(
+                "smart_epoch could not draw the requested number of unique rows "
+                f"({sampled_count:,}/{self.num_samples:,})."
+            )
+        del excluded, soft_rows, broad_rows
+        yield from self._block_order(rng, sampled)
 
     def __len__(self):
         return self.num_samples
@@ -6209,6 +6444,19 @@ def create_dataloaders(metadata, config):
     
     # Create datasets
     print("Creating dataset views...")
+    il_cfg = config.get('imitation_learning', {})
+    train_num_workers = int(
+        il_cfg.get('dataloader_num_workers', hw_cfg.get('num_workers', 0)) or 0
+    )
+    val_num_workers = int(
+        hw_cfg.get('val_num_workers', min(train_num_workers, 2)) or 0
+    )
+    game_length_shared_storage = None
+    if train_num_workers > 0 or val_num_workers > 0:
+        game_length_by_id, game_length_shared_storage = _share_game_length_lookup(
+            game_length_by_id
+        )
+
     use_index_mmap = bool(config.get('hardware', {}).get('dataloader_index_mmap', True))
     dataloader_board_dtype = str(hw_cfg.get('dataloader_board_dtype', 'float32') or 'float32')
     dataloader_return_numpy = bool(hw_cfg.get('dataloader_return_numpy', True))
@@ -6239,6 +6487,9 @@ def create_dataloaders(metadata, config):
         input_encoder_id=input_encoder_id,
         repetition_plane_mode=repetition_plane_mode,
         repetition_sidecar_file=repetition_sidecar_file,
+        game_length_shared_storage=game_length_shared_storage,
+        share_board_batches=train_num_workers > 0,
+        include_value_occurrence_count=False,
     )
     if epoch_train_count is not None:
         train_dataset.epoch_sample_count = max(1, min(len(train_dataset), int(epoch_train_count)))
@@ -6259,6 +6510,10 @@ def create_dataloaders(metadata, config):
         input_encoder_id=input_encoder_id,
         repetition_plane_mode=repetition_plane_mode,
         repetition_sidecar_file=repetition_sidecar_file,
+        game_length_shared_storage=game_length_shared_storage,
+        share_board_batches=val_num_workers > 0,
+        include_reply_targets=False,
+        include_value_occurrence_count=False,
     )
 
     # Debug: show progress histogram after per-game selection
@@ -6290,18 +6545,11 @@ def create_dataloaders(metadata, config):
     
     # Dataloaders
     print("Creating DataLoaders...")
-    il_cfg = config.get('imitation_learning', {})
     train_batch_size = int(il_cfg['batch_size'])
     eval_batch_size = int(il_cfg.get('eval_batch_size', 0) or 0)
     if eval_batch_size <= 0:
         eval_multiplier = float(il_cfg.get('eval_batch_size_multiplier', 1.0) or 1.0)
         eval_batch_size = max(1, int(round(train_batch_size * max(1.0, eval_multiplier))))
-    train_num_workers = int(
-        il_cfg.get('dataloader_num_workers', hw_cfg.get('num_workers', 0)) or 0
-    )
-    val_num_workers = int(
-        hw_cfg.get('val_num_workers', min(train_num_workers, 2)) or 0
-    )
     train_prefetch_factor = int(hw_cfg.get('train_prefetch_factor', hw_cfg.get('prefetch_factor', 1)) or 1)
     val_prefetch_factor = int(hw_cfg.get('val_prefetch_factor', hw_cfg.get('prefetch_factor', 1)) or 1)
     train_pin_memory = bool(hw_cfg.get('pin_memory', True))

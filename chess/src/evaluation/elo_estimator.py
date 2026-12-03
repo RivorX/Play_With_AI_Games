@@ -9,6 +9,7 @@ Auto-downloads Stockfish if not found on the system.
 """
 
 import contextlib
+import hashlib
 import io
 import math
 import os
@@ -21,6 +22,7 @@ import time
 import zipfile
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from pathlib import Path
 
 import chess
@@ -38,7 +40,11 @@ except ImportError:
 # Imports are resolved at runtime (script_dir-based sys.path setup in train_il.py)
 from src.models.data.registry import get_input_encoder
 from src.models.data.se_cnn_v9.helpers import move_to_index
-from src.inference.prediction import predict_raw
+from src.inference.prediction import (
+    model_supports_policy_only,
+    predict_raw,
+    predict_raw_policy,
+)
 from src.mcts.search import (
     MultiGameBatchMCTS,
     _EVAL_OPENING_LINES,
@@ -50,9 +56,9 @@ from src.mcts.session import SearchSession
 from src.game import backend as native_chess
 from src.evaluation.central_inference import CentralInferenceSession, snapshot_model_state_cpu
 from src.evaluation.elo_rating import (
+    LADDER_RATING_PROTOCOL,
     elo_fit_diagnostics as _elo_fit_diagnostics,
     local_performance_rating as _local_performance_rating,
-    nearest_level_rating as _nearest_level_rating,
     performance_rating as _performance_rating,
 )
 from src.evaluation.elo_schedule import AdaptiveEloSchedule, build_stockfish_elo_levels
@@ -569,17 +575,8 @@ def _download_stockfish(dest_dir: Path) -> Path:
     return binary_path
 
 
-def ensure_stockfish(configured_path: str = "stockfish") -> str:
-    """
-    Ensure Stockfish is available.  Resolution order:
-
-    1. If configured_path is an absolute path to an existing file -> use it.
-    2. If configured_path is on PATH (e.g. "stockfish") -> use it.
-    3. Check project-local cache  (chess/engines/stockfish*).
-    4. Auto-download from GitHub releases -> cache locally.
-
-    Returns the path (str) to the Stockfish executable.
-    """
+def find_stockfish_executable(configured_path: str = "stockfish") -> str | None:
+    """Find the game engine without starting a process or downloading it."""
     # 1. Explicit absolute/relative path
     p = Path(configured_path)
     if p.is_file():
@@ -600,10 +597,56 @@ def ensure_stockfish(configured_path: str = "stockfish") -> str:
     if engines_dir.exists():
         for candidate in engines_dir.rglob("stockfish*"):
             if candidate.is_file() and candidate.stat().st_size > 1_000_000:
-                print(f"  Using cached Stockfish: {candidate}")
                 return str(candidate)
+    return None
 
-    # 4. Download
+
+@lru_cache(maxsize=8)
+def _stockfish_executable_digest(path: str, size: int, modified_ns: int) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as engine_file:
+        for chunk in iter(lambda: engine_file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def stockfish_executable_sha256(path: str) -> str | None:
+    try:
+        executable = Path(path).resolve(strict=True)
+        info = executable.stat()
+        return _stockfish_executable_digest(str(executable), info.st_size, info.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def stockfish_nodes_per_move(config: dict) -> int:
+    nodes = config.get("stockfish_nodes_per_move", 0)
+    if nodes is None:
+        return 0
+    if isinstance(nodes, bool) or not isinstance(nodes, int) or nodes < 0:
+        raise ValueError("stockfish_nodes_per_move must be a non-negative integer")
+    return nodes
+
+
+def stockfish_opening_lines(config: dict) -> tuple[tuple[str, ...], ...]:
+    if not bool(config.get("paired_openings_enabled", True)):
+        return ()
+    try:
+        max_plies = max(0, int(config.get("paired_openings_max_plies", 8) or 0))
+    except (TypeError, ValueError):
+        max_plies = 8
+    if max_plies == 0:
+        return ()
+    return tuple(dict.fromkeys(tuple(line[:max_plies]) for line in _EVAL_OPENING_LINES))
+
+
+def ensure_stockfish(configured_path: str = "stockfish") -> str:
+    """Find Stockfish locally, downloading it only when no executable is found."""
+    found = find_stockfish_executable(configured_path)
+    if found is not None:
+        return found
+    engines_dir = Path(__file__).resolve().parents[2] / "engines"
+
     print("  Stockfish not found - downloading automatically...")
     try:
         binary = _download_stockfish(engines_dir)
@@ -620,12 +663,21 @@ def ensure_stockfish(configured_path: str = "stockfish") -> str:
 class _ModelPlayer:
     """Thin wrapper that picks moves using raw network or MCTS."""
 
-    def __init__(self, model, config, device, use_mcts: bool = False, simulations: int = 100):
+    def __init__(
+        self,
+        model,
+        config,
+        device,
+        use_mcts: bool = False,
+        simulations: int = 100,
+        graph_runner=None,
+    ):
         self.model = model
         self.config = config
         self.device = device
         self.use_mcts = use_mcts
         self.simulations = simulations
+        self.graph_runner = graph_runner
         (
             self.input_encoder,
             self.history_positions,
@@ -639,6 +691,7 @@ class _ModelPlayer:
             if config.get('hardware', {}).get('use_bfloat16', False)
             else torch.float16
         )
+        self._supports_policy_only = model_supports_policy_only(model)
         # Pre-encoded native history; python-chess remains only on the
         # Stockfish boundary and each past board is encoded exactly once.
         self.board_history: list[tuple[np.ndarray, np.ndarray]] = []
@@ -741,13 +794,23 @@ class _ModelPlayer:
             .unsqueeze(0)
             .to(self.device, memory_format=torch.channels_last)
         )
-        policy_logits, _ = predict_raw(
-            self.model,
-            t,
-            use_amp=self.use_amp,
-            amp_dtype=self.amp_dtype,
-            model_kwargs={'apply_log_softmax': False},
-        )
+        if self.graph_runner is not None:
+            policy_logits, _ = predict_raw(
+                self.model,
+                t,
+                use_amp=self.use_amp,
+                amp_dtype=self.amp_dtype,
+                graph_runner=self.graph_runner,
+                model_kwargs={"apply_log_softmax": False},
+            )
+        else:
+            policy_logits = predict_raw_policy(
+                self.model,
+                t,
+                use_amp=self.use_amp,
+                amp_dtype=self.amp_dtype,
+                policy_only=self._supports_policy_only,
+            )
 
         policy = policy_logits.squeeze(0).float().cpu().numpy()
         best_move = None
@@ -824,6 +887,7 @@ class _BatchedModelPlayer:
             if config.get('hardware', {}).get('use_bfloat16', False)
             else torch.float16
         )
+        self._supports_policy_only = model_supports_policy_only(model)
         self.multi_mcts = MultiGameBatchMCTS(model, config, device) if use_mcts else None
 
     def create_state(self) -> dict:
@@ -938,12 +1002,12 @@ class _BatchedModelPlayer:
             memory_format=torch.channels_last,
             non_blocking=True,
         )
-        policy_logits, _ = predict_raw(
+        policy_logits = predict_raw_policy(
             self.model,
             tensors,
             use_amp=self.use_amp,
             amp_dtype=self.amp_dtype,
-            model_kwargs={'apply_log_softmax': False},
+            policy_only=self._supports_policy_only,
         )
 
         policy_batch = policy_logits.float().cpu().numpy()
@@ -1104,6 +1168,7 @@ class EloEstimator:
         self.device = device
         self.stockfish_path = stockfish_path
         self.stop_event = stop_event
+        self._opening_lines = stockfish_opening_lines(self.elo_config)
         self._error_counters: dict[str, int] = {}
         self._error_samples: dict[str, str] = {}
         self._thread_local = threading.local()
@@ -1111,10 +1176,19 @@ class EloEstimator:
         self._worker_engines_lock = threading.Lock()
         self._batched_engine_pool = deque()
         self._batched_engine_pool_lock = threading.Lock()
+        self._capped_games_lock = threading.Lock()
+        self._capped_games = 0
         self._central_inference_session = None
         self._local_cancel_event = threading.Event()
         self._printed_central_mcts_clients = False
         self._last_elo_batch_stats: dict | None = None
+        self._raw_nn_cuda_graph_runner = None
+        self._raw_nn_cuda_graph_status = {
+            "requested": bool(self.elo_config.get("raw_nn_cuda_graph", False)),
+            "active": False,
+            "reason": "not_started",
+            "stats": {},
+        }
 
     def _is_cancelled(self) -> bool:
         return self._local_cancel_event.is_set() or (self.stop_event is not None and self.stop_event.is_set())
@@ -1269,6 +1343,133 @@ class EloEstimator:
         self._central_inference_session = None
         if session is not None:
             session.close()
+
+    def _prepare_raw_nn_cuda_graph(
+        self,
+        *,
+        use_mcts: bool,
+        central_inference_enabled: bool,
+        batch_model_moves: bool,
+        workers: int,
+    ):
+        """Capture the opt-in batch-one raw-NN graph before game workers start."""
+        requested = bool(self.elo_config.get("raw_nn_cuda_graph", False))
+        if self._raw_nn_cuda_graph_runner is not None:
+            status = self._raw_nn_cuda_graph_status
+            stats = self._raw_nn_cuda_graph_runner.stats
+            status["stats"] = stats
+            status["active"] = int(stats.get("replays", 0) or 0) > 0
+            status["reason"] = "active" if status["active"] else str(
+                stats.get("last_fallback_reason") or status.get("reason", "capture_not_active")
+            )
+            return
+        if requested and self._raw_nn_cuda_graph_status.get("reason") != "not_started":
+            return
+        status = {
+            "requested": requested,
+            "active": False,
+            "reason": "disabled",
+            "stats": {},
+        }
+        self._raw_nn_cuda_graph_status = status
+        self._raw_nn_cuda_graph_runner = None
+        if not requested:
+            return
+        if use_mcts or central_inference_enabled or (batch_model_moves and workers > 1):
+            status["reason"] = "not_independent_raw_nn"
+            return
+        architecture_id = str(
+            getattr(
+                self.model,
+                "architecture_id",
+                (self.config.get("model", {}) or {}).get("architecture_id", ""),
+            )
+        )
+        if architecture_id not in {"se_cnn_v9", "nested_cnn_v10"}:
+            status["reason"] = "unsupported_architecture"
+            return
+        if self.device.type != "cuda" or not torch.cuda.is_available():
+            status["reason"] = "cuda_unavailable"
+            return
+        if bool(getattr(self.model, "training", False)):
+            status["reason"] = "model_not_in_eval_mode"
+            return
+        try:
+            if next(self.model.parameters()).device != self.device:
+                status["reason"] = "model_device_mismatch"
+                return
+        except (AttributeError, StopIteration, TypeError):
+            status["reason"] = "model_has_no_parameters"
+            return
+
+        try:
+            from src.inference.cuda_graph_forward import CUDAGraphForwardRunner
+
+            use_amp = bool(
+                self.config.get("hardware", {}).get("use_amp", True)
+                and self.device.type == "cuda"
+            )
+            amp_dtype = (
+                torch.bfloat16
+                if self.config.get("hardware", {}).get("use_bfloat16", False)
+                else torch.float16
+            )
+            runner = CUDAGraphForwardRunner(
+                self.model,
+                self.device,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype,
+                exact_batch_sizes=(1,),
+                min_capture_observations=1,
+                max_entries=1,
+            )
+            self._raw_nn_cuda_graph_runner = runner
+            # Use the normal encoder and tensor layout so capture sees the
+            # exact input contract the independent game players will replay.
+            warm_player = _ModelPlayer(
+                self.model,
+                self.config,
+                self.device,
+                use_mcts=False,
+                graph_runner=runner,
+            )
+            try:
+                if not self._is_cancelled():
+                    warm_player.best_move(chess.Board())
+            finally:
+                warm_player.close()
+            stats = runner.stats
+            status["stats"] = stats
+            status["active"] = int(stats.get("replays", 0) or 0) > 0
+            status["reason"] = "active" if status["active"] else str(
+                stats.get("last_fallback_reason") or "capture_not_active"
+            )
+            if not status["active"]:
+                runner.clear()
+                self._raw_nn_cuda_graph_runner = None
+        except Exception as exc:
+            runner = self._raw_nn_cuda_graph_runner
+            if runner is not None:
+                with contextlib.suppress(Exception):
+                    runner.clear()
+            self._raw_nn_cuda_graph_runner = None
+            status["reason"] = f"prewarm_failed:{type(exc).__name__}"
+
+    def _close_raw_nn_cuda_graph(self):
+        runner = self._raw_nn_cuda_graph_runner
+        if runner is None:
+            return
+        try:
+            stats = runner.stats
+            self._raw_nn_cuda_graph_status["stats"] = stats
+            self._raw_nn_cuda_graph_status["active"] = (
+                int(stats.get("replays", 0) or 0) > 0
+            )
+            if self._raw_nn_cuda_graph_status["active"]:
+                self._raw_nn_cuda_graph_status["reason"] = "active"
+            runner.clear()
+        finally:
+            self._raw_nn_cuda_graph_runner = None
 
     def _build_central_remote_model_for_thread(self):
         session = self._central_inference_session
@@ -1633,12 +1834,16 @@ class EloEstimator:
 
     def _get_thread_worker_resources(self, use_mcts: bool, simulations: int, stockfish_path: str):
         """Get or create persistent worker-local Stockfish engine and model player."""
+        graph_runner = (
+            self._raw_nn_cuda_graph_runner if not use_mcts else None
+        )
         worker = getattr(self._thread_local, "worker_resources", None)
         if worker is not None:
             same_cfg = (
                 bool(worker.get("use_mcts", False)) == bool(use_mcts)
                 and int(worker.get("simulations", 0)) == int(simulations)
                 and str(worker.get("stockfish_path", "")) == str(stockfish_path)
+                and worker.get("graph_runner") is graph_runner
             )
             if same_cfg:
                 return worker["engine"], worker["player"]
@@ -1654,7 +1859,14 @@ class EloEstimator:
         if central_model is not None:
             player = _ModelPlayer(central_model, self.config, torch.device("cpu"), use_mcts, simulations)
         else:
-            player = _ModelPlayer(self.model, self.config, self.device, use_mcts, simulations)
+            player = _ModelPlayer(
+                self.model,
+                self.config,
+                self.device,
+                use_mcts,
+                simulations,
+                graph_runner=graph_runner,
+            )
 
         worker = {
             "engine": engine,
@@ -1662,33 +1874,27 @@ class EloEstimator:
             "use_mcts": bool(use_mcts),
             "simulations": int(simulations),
             "stockfish_path": str(stockfish_path),
+            "graph_runner": graph_runner,
         }
         self._thread_local.worker_resources = worker
         return engine, player
 
-    @staticmethod
-    def _score_game_result(board: chess.Board, model_is_white: bool) -> float:
+    def _score_game_result(self, board: chess.Board, model_is_white: bool) -> float:
         result = board.result(claim_draw=True)
         if result == "1-0":
             return 1.0 if model_is_white else 0.0
         if result == "0-1":
             return 0.0 if model_is_white else 1.0
+        if result == "*":
+            with self._capped_games_lock:
+                self._capped_games += 1
         return 0.5
 
     def _opening_prefix(self, game_idx: int) -> tuple[str, ...]:
-        if not bool(self.elo_config.get("paired_openings_enabled", True)):
-            return ()
-        if not _EVAL_OPENING_LINES:
-            return ()
-        try:
-            max_plies = max(0, int(self.elo_config.get("paired_openings_max_plies", 8) or 0))
-        except (TypeError, ValueError):
-            max_plies = 8
-        if max_plies <= 0:
+        if not self._opening_lines:
             return ()
         pair_idx = max(0, int(game_idx)) // 2
-        line = _EVAL_OPENING_LINES[pair_idx % len(_EVAL_OPENING_LINES)]
-        return tuple(line[: min(max_plies, len(line))])
+        return self._opening_lines[pair_idx % len(self._opening_lines)]
 
     def _initial_board(self, game_idx: int, record_state=None, on_move_played=None) -> chess.Board:
         board = chess.Board()
@@ -1755,6 +1961,13 @@ class EloEstimator:
 
         if not tasks:
             return all_opponent_elos, all_scores, all_game_indices, interrupted_by_user
+
+        self._prepare_raw_nn_cuda_graph(
+            use_mcts=use_mcts,
+            central_inference_enabled=central_inference_enabled,
+            batch_model_moves=batch_model_moves,
+            workers=workers,
+        )
 
         if central_inference_enabled:
             try:
@@ -1871,7 +2084,10 @@ class EloEstimator:
                     for future in futures:
                         future.cancel()
                     if owns_executor:
-                        executor.shutdown(wait=False, cancel_futures=True)
+                        executor.shutdown(
+                            wait=self._raw_nn_cuda_graph_runner is not None,
+                            cancel_futures=True,
+                        )
                 elif owns_executor:
                     executor.shutdown(wait=True, cancel_futures=False)
                 if owns_executor:
@@ -1880,7 +2096,16 @@ class EloEstimator:
                 if sum(parallel_game_counts) > 0 and bool(self.elo_config.get("elo_verbose_worker_stats", False)):
                     print(f"  Info: Elo games/worker: {_format_worker_game_counts(parallel_game_counts)}")
         else:
-            player = _ModelPlayer(self.model, self.config, self.device, use_mcts, simulations)
+            player = _ModelPlayer(
+                self.model,
+                self.config,
+                self.device,
+                use_mcts,
+                simulations,
+                graph_runner=(
+                    self._raw_nn_cuda_graph_runner if not use_mcts else None
+                ),
+            )
             engine = chess.engine.SimpleEngine.popen_uci(
                 resolved_path,
                 **self._stockfish_popen_kwargs(),
@@ -1931,10 +2156,16 @@ class EloEstimator:
         worker_counts = list(stats.get("worker_game_counts", []) or [])
         if worker_counts and bool(self.elo_config.get("elo_print_worker_summary", False)):
             print(f"  Elo workers: {_format_worker_game_counts(worker_counts)}")
+        capped = int(result.get("capped_games_scored_neutral", 0) or 0)
+        if capped:
+            print(f"  Ply cap: {capped}/{total_games} unfinished games scored 0.5 by the evaluation rules.")
+        incomplete = int(result.get("incomplete_pair_games", 0) or 0)
+        if incomplete:
+            print(f"  Pairing: {incomplete} valid games excluded from the fit because their paired game was missing.")
         if result.get("calibration_warning"):
             print(
                 "  Note: Stockfish levels have a flatter/steeper score curve than textbook Elo "
-                "at this time control; the reported rating uses the local 50% level."
+                "at this time control; the reported rating uses the local score curve."
             )
 
     # -----------------------------------------------------------------------
@@ -1956,12 +2187,25 @@ class EloEstimator:
         a performance-rating-based estimate of the model's Elo.
         """
         self._local_cancel_event.clear()
+        self._capped_games = 0
+        self._error_counters.clear()
+        self._error_samples.clear()
         self._printed_central_mcts_clients = False
         self.model.eval()
         self._last_elo_batch_stats = None
+        self._raw_nn_cuda_graph_runner = None
+        self._raw_nn_cuda_graph_status = {
+            "requested": bool(self.elo_config.get("raw_nn_cuda_graph", False)),
+            "active": False,
+            "reason": "not_started",
+            "stats": {},
+        }
         budget_mode = str(
             self.elo_config.get("mcts_budget_mode", "simulations")
         ).strip().lower()
+        sf_nodes = stockfish_nodes_per_move(self.elo_config)
+        if sf_nodes and len(self._opening_lines) < 2:
+            raise ValueError("Fixed-node Stockfish evaluation requires distinct paired openings")
         if self._is_cancelled():
             return {
                 "estimated_elo": None,
@@ -1978,15 +2222,15 @@ class EloEstimator:
                 resolved_path,
                 **self._stockfish_popen_kwargs(),
             )
-            sf_min_elo = 1320
-            sf_max_elo = 3190
-            if "UCI_Elo" in test_engine.options:
-                opt = test_engine.options["UCI_Elo"]
-                if hasattr(opt, "min") and opt.min is not None:
-                    sf_min_elo = int(opt.min)
-                if hasattr(opt, "max") and opt.max is not None:
-                    sf_max_elo = int(opt.max)
-            self._force_close_engine(test_engine)
+            try:
+                option = test_engine.options.get("UCI_Elo")
+                if option is None or "UCI_LimitStrength" not in test_engine.options:
+                    raise ValueError("Engine must support UCI_Elo and UCI_LimitStrength")
+                sf_min_elo = int(option.min if option.min is not None else 1320)
+                sf_max_elo = int(option.max if option.max is not None else 3190)
+                engine_name = str(test_engine.id.get("name") or "unknown")
+            finally:
+                self._force_close_engine(test_engine)
         except FileNotFoundError:
             print(f"  Warning: Stockfish not found at '{resolved_path}' - Elo estimation skipped.")
             return {
@@ -2006,6 +2250,14 @@ class EloEstimator:
                 "error": str(exc),
             }
 
+        stockfish_settings = {
+            "stockfish_engine_name": engine_name,
+            "stockfish_executable_sha256": stockfish_executable_sha256(resolved_path),
+            "stockfish_budget_mode": "nodes" if sf_nodes else "time",
+            "stockfish_nodes_per_move": sf_nodes,
+            "stockfish_time_limit": 0.0 if sf_nodes else float(stockfish_time_limit),
+            "stockfish_game_state_reset": True,
+        }
         configured_initial_elo = self.elo_config.get("adaptive_initial_elo")
         if levels is None:
             levels = build_stockfish_elo_levels(
@@ -2087,8 +2339,11 @@ class EloEstimator:
         budget_extension_games = max(2, budget_extension_games)
 
         workers = self._resolve_workers(workers, total_games=max_total_games)
+        stockfish_settings["stockfish_game_workers"] = workers
         schedule_config = dict(self.elo_config)
-        schedule_config["opening_suite_positions"] = len(_EVAL_OPENING_LINES)
+        schedule_config["opening_suite_positions"] = len(self._opening_lines)
+        schedule_config["stockfish_elo_min"] = sf_min_elo
+        schedule_config["stockfish_elo_max"] = sf_max_elo
         schedule = AdaptiveEloSchedule(
             levels,
             schedule_config,
@@ -2129,11 +2384,12 @@ class EloEstimator:
             # the single-process batched MCTS path would serialize search again.
             batch_model_moves = False
         print(f"  Info: Elo workers resolved to {workers} (available_cpu={_available_cpu_count()}).")
+        stockfish_budget_text = f"nodes={sf_nodes}/move" if sf_nodes else f"time_limit={float(stockfish_time_limit):.3f}s"
         print(
             "  Info: Stockfish config: "
             f"threads={self._resolve_stockfish_threads()}, "
             f"hash={self._resolve_stockfish_hash_mb()} MB, "
-            f"time_limit={float(stockfish_time_limit):.3f}s, "
+            f"{stockfish_budget_text}, "
             f"games=adaptive {max_total_games} initial / {hard_max_total_games} hard cap"
         )
         print(
@@ -2287,8 +2543,9 @@ class EloEstimator:
                 if next_levels:
                     direction = schedule.probe_direction()
                     direction_text = "upward" if direction > 0 else "downward" if direction < 0 else "around estimate"
+                    reason = "50% rating bracket not found" if not schedule.has_rating_bracket() else "checking nearby opponents"
                     print(
-                        "  Adaptive Elo: 50% rating bracket not found; "
+                        f"  Adaptive Elo: {reason}; "
                         f"expanding {direction_text} to levels {next_levels}."
                     )
 
@@ -2318,12 +2575,15 @@ class EloEstimator:
             ):
                 if not schedule.precision_levels():
                     print(
-                        "  Adaptive Elo: local opening evidence exhausted; "
-                        "stopping without replaying openings or extending the budget."
+                        "  Adaptive Elo: no further informative opponent/opening pairs available."
                     )
                     break
                 if schedule.total_scheduled >= schedule.max_total_games:
                     if schedule.max_total_games >= hard_max_total_games:
+                        break
+                    if schedule.report_rating_summary().bracket is not None:
+                        # The initial budget is the ordinary cost ceiling. Reserve
+                        # the hard-cap extension for a missing 50% crossing.
                         break
                     old_limit = schedule.max_total_games
                     new_limit = min(
@@ -2342,11 +2602,8 @@ class EloEstimator:
                     break
                 current_se = schedule.current_standard_error()
                 if current_se is not None and not refinement_started:
-                    print(
-                        "  Adaptive Elo: uncertainty still high "
-                        f"(SE={float(current_se):.1f} > target {schedule.target_se:.1f}); "
-                        f"adding games on levels {refine_levels}."
-                    )
+                    se_text = f"SE={float(current_se):.1f}, target={schedule.target_se:.1f}"
+                    print(f"  Adaptive Elo: adding evidence at levels {refine_levels} ({se_text}).")
                     refinement_started = True
                 if _run_selected_tasks(tasks, phase="precision"):
                     break
@@ -2355,13 +2612,13 @@ class EloEstimator:
                 refine_until_target
                 and schedule.target_se > 0.0
                 and not schedule.precise_enough()
-                and schedule.total_scheduled >= hard_max_total_games
+                and schedule.total_scheduled >= schedule.max_total_games
             ):
                 current_se = schedule.current_standard_error()
                 if current_se is not None and float(current_se) > schedule.target_se:
                     print(
-                        "  Adaptive Elo: reached hard game cap "
-                        f"({hard_max_total_games}) with SE={float(current_se):.1f} "
+                        "  Adaptive Elo: reached game cap "
+                        f"({schedule.max_total_games}) with SE={float(current_se):.1f} "
                         f"> target {schedule.target_se:.1f}."
                     )
             if bool(self.elo_config.get("elo_verbose_adaptive", False)):
@@ -2375,12 +2632,16 @@ class EloEstimator:
         finally:
             if shared_parallel_executor is not None:
                 if self._is_cancelled() or interrupted_by_user:
-                    shared_parallel_executor.shutdown(wait=False, cancel_futures=True)
+                    shared_parallel_executor.shutdown(
+                        wait=self._raw_nn_cuda_graph_runner is not None,
+                        cancel_futures=True,
+                    )
                 else:
                     shared_parallel_executor.shutdown(wait=True, cancel_futures=False)
                 self._close_worker_engines()
             self._stop_central_inference_for_elo()
             self._close_worker_engines()
+            self._close_raw_nn_cuda_graph()
             if progress_bar is not None:
                 progress_bar.total = progress_bar.n
                 progress_bar.refresh()
@@ -2428,10 +2689,12 @@ class EloEstimator:
                 ),
                 "game_failure_counts": failure_counts,
                 "game_failure_examples": dict(self._error_samples),
+                "rating_protocol": LADDER_RATING_PROTOCOL,
+                **stockfish_settings,
                 "rating_range_status": schedule.bracket_status(),
                 "precision_stop_reason": "no_valid_games",
                 "opening_suite_id": _EVAL_OPENING_SUITE_ID,
-                "opening_suite_positions": len(_EVAL_OPENING_LINES),
+                "opening_suite_positions": len(self._opening_lines),
             }
             self._print_elo_completion_summary(result)
             return result
@@ -2460,16 +2723,42 @@ class EloEstimator:
         rating_opponent_elos, rating_scores, rating_cluster_ids = schedule.rating_observations()
         curve_elo = _performance_rating(rating_opponent_elos, rating_scores)
         fit_diagnostics = _elo_fit_diagnostics(rating_opponent_elos, rating_scores, curve_elo)
-        estimated_elo, elo_se, local_level, local_games = _nearest_level_rating(
-            rating_opponent_elos,
-            rating_scores,
-            rating_cluster_ids,
-        )
-        bracket_status = schedule.bracket_status()
-        bracket_lower, bracket_upper = schedule.rating_bracket()
-        elo_ci95 = None
-        if estimated_elo is not None and elo_se is not None:
-            elo_ci95 = [round(estimated_elo - 1.96 * elo_se), round(estimated_elo + 1.96 * elo_se)]
+        # Opponent selection keeps the unregularized schedule fit. The final
+        # rating and its precision target share the same regularized estimate.
+        rating = schedule.report_rating_summary()
+        rating_levels = set(rating.levels)
+        rating_games = sum(int(round(level)) in rating_levels for level in rating_opponent_elos)
+        schedule_bracket_status = schedule.bracket_status()
+        if not rating_scores:
+            bracket_status = "insufficient_complete_pairs"
+        elif rating.bracket is not None:
+            bracket_status = "bracketed"
+        elif schedule_bracket_status in {"above_stockfish_range", "below_stockfish_range"}:
+            bracket_status = schedule_bracket_status
+        else:
+            bracket_status = "unbracketed"
+        has_rating_support = rating.independent_clusters >= schedule.min_independent_clusters
+        estimated_elo = rating.rating if bracket_status == "bracketed" and has_rating_support else None
+        elo_ci95 = [round(bound) for bound in rating.ci95] if rating.ci95 else None
+        if bracket_status in {"above_stockfish_range", "below_stockfish_range"}:
+            precision_stop_reason = "stockfish_range_bound"
+        elif bracket_status == "bracketed" and not has_rating_support:
+            precision_stop_reason = "insufficient_independent_openings"
+        elif schedule.precise_enough():
+            precision_stop_reason = "target_reached"
+        elif schedule.target_se <= 0.0 or not refine_until_target:
+            precision_stop_reason = "refinement_disabled"
+        elif schedule.total_scheduled >= hard_max_total_games:
+            precision_stop_reason = "game_budget_exhausted"
+        elif (
+            schedule.total_scheduled >= schedule.max_total_games
+            and bracket_status == "bracketed"
+        ):
+            precision_stop_reason = "initial_budget_exhausted"
+        elif not schedule.precision_levels():
+            precision_stop_reason = "opponent_or_opening_evidence_exhausted"
+        else:
+            precision_stop_reason = "insufficient_evidence"
 
         mcts_stats = self._last_elo_batch_stats or {}
         mcts_stats_available = "mcts_search_calls" in mcts_stats
@@ -2501,7 +2790,22 @@ class EloEstimator:
         )
 
         result = {
+            **stockfish_settings,
             "estimated_elo": round(estimated_elo) if estimated_elo is not None else None,
+            "raw_nn_cuda_graph_enabled": bool(
+                self._raw_nn_cuda_graph_status.get("requested", False)
+            ),
+            "raw_nn_cuda_graph_active": bool(
+                self._raw_nn_cuda_graph_status.get("active", False)
+            ),
+            "raw_nn_cuda_graph_status": dict(self._raw_nn_cuda_graph_status),
+            "elo_provisional": (
+                round(rating.rating)
+                if estimated_elo is None
+                and bracket_status in {"bracketed", "unbracketed"}
+                and rating.rating is not None
+                else None
+            ),
             "mcts_budget_mode": str(self.elo_config.get("mcts_budget_mode", "simulations")) if use_mcts else "raw_nn",
             "mcts_move_time_seconds": (
                 float(self.elo_config.get("mcts_move_time_seconds", 0.2))
@@ -2548,16 +2852,21 @@ class EloEstimator:
                 for level, games in schedule.played_by_level.items()
                 if int(games) > 0
             },
-            "rating_levels": sorted({int(round(level)) for level in rating_opponent_elos}),
-            "rating_games": len(rating_scores),
-            "probe_only_games": max(0, len(all_scores) - len(rating_scores)),
+            "rating_levels": sorted(rating_levels),
+            "rating_games": rating_games,
+            "probe_only_games": max(0, len(rating_scores) - rating_games),
+            "incomplete_pair_games": max(0, len(all_scores) - len(rating_scores)),
+            "capped_games_scored_neutral": self._capped_games,
+            "total_scheduled_games": int(schedule.total_scheduled),
+            "failed_games": max(0, int(schedule.total_scheduled) - len(all_scores)),
             "initial_elo": round(schedule.initial_elo) if schedule.initial_elo is not None else None,
             "initial_game_budget": int(max_total_games),
             "hard_max_total_games": int(hard_max_total_games),
             "elo_overdispersion": round(float(fit_diagnostics.get("overdispersion", 1.0)), 3),
             "fit_warning": bool(fit_diagnostics.get("fit_warning", False)),
             "calibration_warning": bool(fit_diagnostics.get("calibration_warning", False)),
-            "rating_method": "nearest_50pct_stockfish_level",
+            "rating_protocol": LADDER_RATING_PROTOCOL,
+            "rating_method": rating.method,
             "pair_aware_standard_error": bool(self.elo_config.get("paired_openings_enabled", True)),
             "mcts_simulation_budget_strict": bool(
                 use_mcts
@@ -2607,41 +2916,36 @@ class EloEstimator:
                 if dynamic_budget_enabled
                 else None
             ),
-            "local_rating_level": local_level,
-            "local_rating_games": local_games,
-            "local_rating_clusters": schedule.independent_cluster_count(),
-            "precision_stop_reason": (
-                "target_reached" if schedule.precise_enough()
-                else "opening_suite_exhausted" if not schedule.precision_levels()
-                else "game_budget_or_interruption"
-            ),
-            "standard_error_method": "opening_cluster_sandwich_with_variance_guard_v1",
+            "local_rating_level": rating.levels[0] if len(rating.levels) == 1 else None,
+            "local_rating_games": rating_games,
+            "local_rating_clusters": rating.independent_clusters,
+            "precision_stop_reason": precision_stop_reason,
+            "standard_error_method": "opening_cluster_local_curve_v2",
+            "elo_ci_kind": "approximate_cluster_t_not_time_uniform",
             "elo_curve_estimate": round(curve_elo) if curve_elo is not None else None,
             "rating_bracketed": bracket_status == "bracketed",
-            "rating_bracket": (
-                [int(bracket_lower), int(bracket_upper)]
-                if bracket_lower is not None and bracket_upper is not None
-                else None
-            ),
+            "rating_bracket": list(rating.bracket) if rating.bracket is not None else None,
             "rating_range_status": bracket_status,
             "rating_censored": bracket_status in {
                 "above_stockfish_range",
                 "below_stockfish_range",
             },
             "opening_suite_id": _EVAL_OPENING_SUITE_ID,
-            "opening_suite_positions": len(_EVAL_OPENING_LINES),
+            "opening_suite_positions": len(self._opening_lines),
         }
         if bracket_status == "above_stockfish_range":
-            result["elo_lower_bound"] = int(max(levels))
+            result["elo_lower_bound"] = sf_max_elo
         elif bracket_status == "below_stockfish_range":
-            result["elo_upper_bound"] = int(min(levels))
+            result["elo_upper_bound"] = sf_min_elo
         model_se = fit_diagnostics.get("model_standard_error")
         if model_se is not None:
             result["elo_model_std_error"] = round(float(model_se), 1)
-        if elo_se is not None:
-            result["elo_std_error"] = round(float(elo_se), 1)
-        if elo_ci95 is not None:
-            result["elo_ci95"] = elo_ci95
+        if estimated_elo is not None and rating.standard_error is not None:
+            result["elo_std_error"] = round(rating.standard_error, 1)
+            if elo_ci95 is not None:
+                result["elo_ci95"] = elo_ci95
+        elif result["elo_provisional"] is not None and elo_ci95 is not None:
+            result["elo_provisional_ci95"] = elo_ci95
         self._print_elo_completion_summary(result)
         return result
     # -----------------------------------------------------------------------
@@ -2824,6 +3128,9 @@ class EloEstimator:
                         "level": level,
                         "game_idx": int(game_idx),
                         "model_is_white": bool(model_is_white),
+                        # python-chess sends `ucinewgame` when this token changes.
+                        # Keep it stable for this game and unique across reused engines.
+                        "engine_game": object(),
                         "board": board,
                         "state": state,
                         "engine": engine,
@@ -2874,8 +3181,9 @@ class EloEstimator:
                     stockfish_futures = {
                         executor.submit(
                             game["engine"].play,
-                            game["board"].copy(stack=False),
-                            chess.engine.Limit(time=stockfish_time_limit),
+                            game["board"].copy(stack=True),
+                            self._stockfish_limit(stockfish_time_limit),
+                            game=game["engine_game"],
                         ): game
                         for game in stockfish_turn_games
                     }
@@ -2891,8 +3199,11 @@ class EloEstimator:
                     model_move_positions += len(model_turn_games)
                     for game, move in zip(model_turn_games, moves):
                         if move is None or move not in game["board"].legal_moves:
-                            move = next(iter(game["board"].legal_moves), None)
-                        if move is None:
+                            self._log_limited(
+                                "elo_model_batch_move_fail",
+                                f"  Warning: model returned no legal move at level {game['level']}; dropping game.",
+                            )
+                            game["invalid"] = True
                             game["ply_count"] = max_half_moves
                             continue
                         batched_player.record_state(game["state"], game["board"])
@@ -2914,6 +3225,16 @@ class EloEstimator:
                             game["invalid"] = True
                             move = None
                         if move is None or move not in game["board"].legal_moves:
+                            if move is not None:
+                                self._log_limited(
+                                    "stockfish_batch_illegal_move",
+                                    f"  Warning: Stockfish returned an illegal move at level {game['level']}; dropping game.",
+                                )
+                            elif not game.get("invalid", False):
+                                self._log_limited(
+                                    "stockfish_batch_no_move",
+                                    f"  Warning: Stockfish returned no move at level {game['level']}; dropping game.",
+                                )
                             game["invalid"] = True
                             game["ply_count"] = max_half_moves
                             continue
@@ -3083,6 +3404,7 @@ class EloEstimator:
             return None
 
         player.reset()
+        engine_game = object()
         board = self._initial_board(
             game_idx,
             record_state=player.record_state,
@@ -3101,16 +3423,25 @@ class EloEstimator:
                 # Model plays
                 move = player.best_move(board)
                 if move is None or move not in board.legal_moves:
-                    # Fallback: first legal move
-                    move = next(iter(board.legal_moves), None)
-                    if move is None:
-                        break
+                    self._log_limited(
+                        "elo_model_move_fail",
+                        "  Warning: model returned no legal move; dropping game.",
+                    )
+                    return None
             else:
                 # Stockfish plays
-                result = engine.play(board, chess.engine.Limit(time=sf_time_limit))
+                result = engine.play(
+                    board,
+                    self._stockfish_limit(sf_time_limit),
+                    game=engine_game,
+                )
                 move = result.move
-                if move is None:
-                    break
+                if move is None or move not in board.legal_moves:
+                    self._log_limited(
+                        "elo_stockfish_move_fail",
+                        "  Warning: Stockfish returned no legal move; dropping game.",
+                    )
+                    return None
 
             # Store the position only after move selection, so the history
             # contains prior positions rather than duplicating the current one.
@@ -3120,6 +3451,13 @@ class EloEstimator:
 
         # Determine result
         return self._score_game_result(board, model_is_white)
+
+    def _stockfish_limit(self, time_limit: float) -> chess.engine.Limit:
+        """Use a fixed node budget when configured, otherwise the time limit."""
+        nodes = stockfish_nodes_per_move(self.elo_config)
+        if nodes:
+            return chess.engine.Limit(nodes=nodes)
+        return chess.engine.Limit(time=time_limit)
 
 
 # ---------------------------------------------------------------------------

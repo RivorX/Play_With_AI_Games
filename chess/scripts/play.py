@@ -12,6 +12,7 @@ import re
 import time
 import wave
 import threading
+from functools import wraps
 import numpy as np
 from collections import OrderedDict
 from array import array
@@ -40,6 +41,7 @@ from src.game import backend as native_chess
 from src.config import default_config_path, load_project_config
 from src.models.registry import MODEL_REGISTRY
 from src.models.data.registry import get_input_encoder
+from src.inference.prediction import model_supports_policy_only, predict_raw_policy
 from src.mcts.search import _board_position_key
 from src.ui.play_match_session import PlayMatchSession
 from src.ui.play_ai_turn import PlayAITurn
@@ -167,6 +169,14 @@ def _install_shared_model_forward_lock(model):
 
     lock = threading.RLock()
 
+    # Keep forward's signature visible to policy-only capability inspection.
+    # Evaluate once per model while installing its shared lock.
+    try:
+        model._play_supports_policy_only = model_supports_policy_only(model)
+    except (AttributeError, TypeError):
+        pass
+
+    @wraps(forward)
     def _locked_forward(*args, **kwargs):
         with lock:
             return forward(*args, **kwargs)
@@ -177,6 +187,17 @@ def _install_shared_model_forward_lock(model):
     except (AttributeError, TypeError):
         return None
     return lock
+
+
+def _model_supports_policy_only(model):
+    cached = getattr(model, "_play_supports_policy_only", None)
+    if cached is None:
+        cached = bool(model_supports_policy_only(model))
+        try:
+            model._play_supports_policy_only = cached
+        except (AttributeError, TypeError):
+            pass
+    return bool(cached)
 
 # Import application modules
 from src.evaluation.model_match import (
@@ -454,6 +475,8 @@ class ChessGUI:
             for model in (model1, model2)
             if model is not None
         }
+        self.play_policy_graph_runners = {}
+        self.play_policy_graph_disabled_models = set()
         self.ai_generation = 0
         self.ai_turn = None
         self.draining_ai_turn = None
@@ -2728,11 +2751,10 @@ class ChessGUI:
             ).unsqueeze(0).to(self.device)
             with torch.no_grad():
                 with self.inference_lock:
-                    policy_logits, _ = model(
-                        board_tensor,
-                        apply_log_softmax=False,
+                    logits = self._predict_play_policy(
+                        model, board_tensor, allow_graph_capture=False
                     )
-                logits = policy_logits.float().cpu().numpy()[0]
+                logits = logits.float().cpu().numpy()[0]
 
             native_board = _native_board(self.board)
             legal_moves = native_chess.legal_moves(native_board)
@@ -4815,6 +4837,7 @@ class ChessGUI:
         board_snapshot=None,
         history_snapshot=None,
         history_positions=None,
+        allow_graph_capture=False,
     ):
         """
          v4.2: Get move directly from network (no MCTS)
@@ -4838,9 +4861,10 @@ class ChessGUI:
         # Get policy from model
         with torch.no_grad():
             with self.inference_lock:
-                policy_logits, _ = model(
+                policy_logits = self._predict_play_policy(
+                    model,
                     board_tensor,
-                    apply_log_softmax=False,
+                    allow_graph_capture=allow_graph_capture,
                 )
             policy = policy_logits.float().cpu().numpy()[0]
         
@@ -4880,6 +4904,94 @@ class ChessGUI:
                     break
 
         return {"move": best_move, "analysis_rows": rows}
+
+    def _play_policy_graph_eligible(self, model):
+        """Whether this GUI owns an idle, stable local CUDA model for raw policy."""
+        if (
+            not isinstance(model, torch.nn.Module)
+            or torch.device(self.device).type != "cuda"
+            or not torch.cuda.is_available()
+            or bool(getattr(model, "training", True))
+            or not _model_supports_policy_only(model)
+            or self._match_enabled()
+        ):
+            return False
+        try:
+            device = torch.device(self.device)
+            if device.index is None:
+                device = torch.device("cuda", torch.cuda.current_device())
+            if next(model.parameters()).device != device:
+                return False
+        except (AttributeError, StopIteration, TypeError):
+            return False
+
+        # Detached matches can still be draining their background workers.
+        for session in (self.match_session, self.draining_match_session):
+            if session is not None and not session.is_done:
+                return False
+        for turn in (
+            self.draining_ai_turn,
+            self.draining_preview_analysis_turn,
+        ):
+            if turn is not None and not turn.is_done:
+                return False
+        return True
+
+    def _predict_play_policy(self, model, board_tensor, *, allow_graph_capture):
+        """Use a per-model batch-1 graph when this GUI can safely own it."""
+        model_id = id(model)
+        runner = self.play_policy_graph_runners.get(model_id)
+        preview_turn = self.preview_analysis_turn
+        capture_safe = allow_graph_capture and (
+            preview_turn is None or preview_turn.is_done
+        )
+        if (
+            model_id not in self.play_policy_graph_disabled_models
+            and self._play_policy_graph_eligible(model)
+        ):
+            if runner is None and capture_safe:
+                from src.inference.cuda_graph_forward import CUDAGraphForwardRunner
+
+                runner = CUDAGraphForwardRunner(
+                    model,
+                    board_tensor.device,
+                    use_amp=False,
+                    exact_batch_sizes=(1,),
+                    min_capture_observations=1,
+                    max_entries=1,
+                )
+                self.play_policy_graph_runners[model_id] = runner
+            if runner is not None and (
+                capture_safe or runner.stats.get("entries", 0) > 0
+            ):
+                policy_logits, _ = runner.run_forward(board_tensor)
+                stats = runner.stats
+                if capture_safe and not stats.get("entries", 0):
+                    # Preserve the policy-only eager fallback after one
+                    # unsupported or memory-ineligible capture attempt.
+                    self.play_policy_graph_disabled_models.add(model_id)
+                    runner.clear()
+                    self.play_policy_graph_runners.pop(model_id, None)
+                elif stats.get("replay_failures", 0):
+                    self.play_policy_graph_disabled_models.add(model_id)
+                    runner.clear()
+                    self.play_policy_graph_runners.pop(model_id, None)
+                return policy_logits
+
+        return predict_raw_policy(
+            model,
+            board_tensor,
+            use_amp=False,
+            amp_dtype=None,
+            policy_only=_model_supports_policy_only(model),
+        )
+
+    def _clear_play_policy_graphs(self):
+        with self.inference_lock:
+            for runner in self.play_policy_graph_runners.values():
+                runner.clear()
+            self.play_policy_graph_runners.clear()
+            self.play_policy_graph_disabled_models.clear()
 
     def _ai_should_move(self):
         if self.game_over:
@@ -5041,6 +5153,7 @@ class ChessGUI:
                     board_snapshot=board_snapshot,
                     history_snapshot=history_snapshot,
                     history_positions=history_positions,
+                    allow_graph_capture=True,
                 )
 
         self.ai_generation += 1
@@ -5333,6 +5446,7 @@ def main():
         if previous_gui is not None:
             # Drop the old GUI's search trees and model references only after
             # its evaluator has drained, before the next checkpoint is loaded.
+            previous_gui._clear_play_policy_graphs()
             for mcts in (previous_gui.mcts1, previous_gui.mcts2):
                 if mcts is not None:
                     mcts.close()
