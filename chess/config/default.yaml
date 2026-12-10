@@ -4,7 +4,7 @@
 
 project:
   # Used for new IL/RL models. Existing checkpoints use their own model_spec.
-  # se_cnn_v9, ...
+  # se_cnn_v9 or nested_cnn_v10. CLI selection is also available via --architecture.
   active_architecture: "se_cnn_v9"
   # Reproducible sampling, opening selection and learner updates. Change this
   # only when intentionally starting an independent comparison run.
@@ -15,20 +15,33 @@ project:
 # ------------------------------------------------------------------------------
 imitation_learning:
   # Core training
+  optimizer: "normuon"           # adamw, muon, or normuon (nested_cnn_v10 only)
+  normuon_axis: "column"          # row or column; applies only when optimizer=normuon
   epochs: 50
   batch_size: 8192              # fallback; auto-tune may override
+  # IL data workers are separate from RL's shared hardware worker setting.
+  dataloader_num_workers: 2
   learning_rate: 0.001          # fallback/base LR
   weight_decay: 0.002
+  # v10 whole-block DropPath maximum; its per-block schedule starts at zero.
+  drop_path_rate: 0.05
 
   # LR schedule
-  min_lr_ratio: 0.005
-  lr_plateau_decay: true
+  scheduler: "wsd"             # cosine or wsd
+  warmup_pct: 0.04             # fraction of epochs used for linear warmup
+  wsd_decay_fraction: 0.30     # planned WSD decay fraction; Stable uses the remaining 60%
+  wsd_min_stable_epochs: 15    # minimum completed stable epochs before plateau can start decay; 0 disables the gate
+  min_lr_ratio: 0.005          # cosine only
+  lr_plateau_decay: true       # cosine only
+  lr_plateau_patience: auto    # 5 validation epochs with max_patience: 8; 0 uses fixed WSD timing
 
   # Losses
   policy_loss_weight: 1.0
   value_loss_weight: 1.0
   value_scalar_aux_loss_weight: 0.20
   moves_left_loss_weight: 0.05
+  # Train a one-ply responder-policy auxiliary head at a conservative weight.
+  reply_head_loss_weight: 0.1
   wdl_label_smoothing: 0.01
 
   # Horizontal file symmetry without rebuilding data. Positions whose visible
@@ -39,24 +52,23 @@ imitation_learning:
 
   # Checkpoint selection
   early_stop_monitor: value_aware # total | value_aware
-  max_patience: 5
+  max_patience: 8
   min_delta: 0.0015
-
-  # SWA
-  use_swa: true
 
 # ------------------------------------------------------------------------------
 # REINFORCEMENT LEARNING (RL)
 # ------------------------------------------------------------------------------
 reinforcement_learning:
+  optimizer: "adamw"            # adamw, muon, or normuon (nested_cnn_v10 only)
+  # v10 whole-block DropPath maximum; its per-block schedule starts at zero.
+  drop_path_rate: 0.02
   # Main run size.
   run:
-    version: "rl81"
+    version: "rl83"
     iterations: 100
     games_per_iteration: 1000
-    # New quality experiments start from the canonical IL best with
-    # empty replay. The normal startup menu remains available so resume/transfer
-    # can be selected explicitly when this is not the controlled comparison.
+    # Start each RL comparison from the canonical IL best with empty replay.
+    # Select RESUME explicitly in the startup menu to continue an existing run.
     fresh_il_start: true
 
   # Game generation. Runtime mechanics use tested internal defaults.
@@ -82,37 +94,16 @@ reinforcement_learning:
 
     syzygy_paths:
       - "data/syzygy"
-
-  # Full Gumbel AlphaZero search with Sequential Halving at the root and
-  # completed-Q policy improvement below it.
-  search:
-    simulations: 192
-    # Assign the complete budget before Sequential Halving. `simulations` is
-    # the exact group average. Difficulty combines prior ambiguity/entropy,
-    # branching and value uncertainty on a smooth 16-sim grid in the strict
-    # 64-320 range. Every root produces a complete policy target.
-    dynamic_budget_enabled: true
-    dynamic_budget_min: 64
-    dynamic_budget_max_multiplier: 1.6666667
-    # Root-width cap. The search keeps 16 when the fresh action budget can fund
-    # two initial visits per candidate, and narrows to 8 in the low-budget band.
-    gumbel_max_considered_actions: 16
-    gumbel_scale: 1.0              # self-play exploration
-    gumbel_eval_scale: 0.0         # deterministic perfect-information eval
-    # Earlier Q influence is valuable with the compensated dynamic budget:
-    # paired ablations beat c_visit=50 at 64/192 sims and tied it at 320 sims.
-    gumbel_c_visit: 100.0
-    gumbel_c_scale: 0.10
-    # Do not stretch tiny, noisy sibling-Q differences to the full [0, 1]
-    # interval. The current value head is strongly under-dispersed in openings.
-    gumbel_q_range_floor: 0.25
-    gumbel_use_mixed_value: true
-    # The completed-Q policy is already soft. Do not flatten it a second time:
-    # the last run's target top-1 fell from 65.7% to 53.7%, while useful
-    # correction top-1 stayed near 10%.
-    # A small sharpening step makes the completed-Q teacher more separable while
-    # preserving its full distribution. It never changes MCTS action selection.
-    gumbel_target_temperature: 0.95
+    # Startup and training must use existing local tables only. Downloads are
+    # available through the explicit Syzygy download tool.
+    syzygy_auto_download_enabled: false
+    # Policy confidence uses completed effective simulations against the
+    # nominal 192-simulation teacher budget.
+    teacher_policy_budget_weighting_enabled: true
+    teacher_policy_min_budget_ratio: 0.60
+    # Keep one half of each game's replay cap for rows with high teacher KL.
+    # Policy loss remains uniform so the same KL signal is not weighted twice.
+    cap_kl_weighted_fraction: 0.50
 
   # Optimizer and the few regularizers worth tuning between runs.
   training:
@@ -125,6 +116,9 @@ reinforcement_learning:
     # lowering supervised loss but raw NN fell back to 50%, so three is the
     # measured quality/overfit boundary rather than simply using the maximum.
     train_epochs_per_iteration: 3
+    # Auxiliary one-ply responder-policy objective; it is skipped when no
+    # adjacent reply target is available in replay.
+    reply_head_loss_weight: 0.1
     # Optional BN-only regularization: use running stats without freezing affine
     # parameters; dropout and other train-mode behavior remain enabled.
     freeze_batchnorm_stats: false
@@ -134,7 +128,7 @@ reinforcement_learning:
     # measured three-pass replay contract and the existing dynamic batch.
     learning_rate: 0.00005
     weight_decay: 0.002
-    # One AdamW LR for the shared tower and every head. Task balance is defined
+    # One base LR for the shared tower and every head. Task balance is defined
     # only by the explicit losses below, so resume/new runs use the same contract.
     # The measured pre-clip norm in rl33 stayed around 0.76-0.98, so 0.5
     # attenuated every optimizer step to only 51-66% of its intended size.
@@ -148,9 +142,21 @@ reinforcement_learning:
     augment_prob: 0.50            # Applied only where horizontal symmetry is exact
 
   # Uniform FIFO training replay. A bounded regret archive controls 20% of game
-  # starts, while a small periodic current-model search refreshes stale targets.
+  # starts, while a bounded current-model search refreshes stale targets with
+  # at least their recorded prior search effort.
   replay:
     buffer_multiplier: 3.2
+    reanalyse_enabled: true
+    reanalyse_interval: 1
+    reanalyse_fraction: 0.005
+    reanalyse_max_positions: 512
+    reanalyse_min_age: 2
+    reanalyse_min_staleness: 2
+    reanalyse_max_refreshes: 2
+    # Minimum refresh budget; each row is raised to at least its recorded prior
+    # assigned/effective/fresh search effort when that metadata is available.
+    reanalyse_simulations: 192
+    reanalyse_batch_positions: 16
 
   # Model comparison and promotion. Technical worker/opening settings are fixed.
   evaluation:
@@ -158,18 +164,18 @@ reinforcement_learning:
     # Promotion evaluation is exact: both models receive 192 fresh root
     # simulations on 96 unique colour-paired opening positions, without
     # self-play redistribution or easy-root cuts.
-    # Raw-policy matches are periodic diagnostics; every MCTS promotion
-    # candidate still gets a fresh same-iteration raw match on demand.
+    # Raw-policy matches are periodic diagnostics and never gate promotion.
     # This gate does not choose the self-play actor: a safe learner-MCTS actor
     # may still generate data.
     eval_no_mcts_every: 4
     eval_no_mcts_games: 96
-    promotion_no_mcts_gate_enabled: true
-    # The one-sided raw-NN lower bound must reach 48% against best.
-    # Uncertain candidates may use the existing single 96->192 game retest.
+    # Deprecated compatibility flag. Raw NN is diagnostic and cannot gate promotion.
+    promotion_no_mcts_gate_enabled: false
     promotion_no_mcts_score_rate_min: 0.48
 
-    # Early rejection uses the paired-score upper bound (z=1.28), not point score.
+    # Early rejection uses paired-score upper bounds with the nominal one-sided
+    # z=1.28 error budget divided across the rejecting looks actually planned.
+    # A two-look funnel uses z≈1.64 at each look; one look keeps z=1.28.
     # A plausible selector candidate reaches 192 games on 96 unique opening pairs.
     # It must then pass a second, independent 96-opening confirmation arena.
     eval_funnel_preliminary_games: 48
@@ -180,11 +186,11 @@ reinforcement_learning:
 
     # MCTS-first promotion: the candidate must score at least 53%, and the
     # one-sided 95% paired-opening confidence bound must remain above parity.
-    # NN-only safety also gates promotion; the legacy IL-anchor path is disabled.
+    # Candidate promotion is based on MCTS and independent MCTS confirmation.
     score_rate_threshold: 0.53
     promotion_stat_gate_z: 1.645
     promotion_score_lower_bound_min: 0.50
-    # After the selector and raw-NN gates pass, promotion requires an
+    # After the MCTS selector passes, promotion requires an
     # independent 96-opening confirmation arena at the same MCTS budget.
     promotion_confirmation_games: 192
     promotion_confirmation_openings: 96
@@ -213,6 +219,9 @@ reinforcement_learning:
   # the paired benchmark showed that pure Q and WDL/Q blending weakened play.
   losses:
     policy: 1.0
+    # Optional loss-side KL attention. Default zero because cap retention uses
+    # the same teacher KL for replay selection; enable only as an alternative.
+    policy_surprise_weight: 0.0
     value: 1.00
     # Match the canonical IL value contract: WDL CE preserves draw calibration,
     # while a small robust loss directly trains the W-L scalar used by MCTS.
@@ -242,6 +251,33 @@ hardware:
 central_inference:
   max_batch_size: 384            # Production 192-sim throughput optimum.
   flush_ms: 0.5                  # Coalesce concurrent MCTS requests.
+  # Optional one-example eager forward during model loading. It adds startup
+  # time but primes kernels before the first request; it does not capture graphs.
+  eager_warmup_on_load: false
+  # Batch sizes vary; autotuning adds multi-second latency on each new shape.
+  # Set true explicitly to trade first-use latency for tuned steady-state speed.
+  cudnn_benchmark: false
+
+
+# ------------------------------------------------------------------------------
+# PLAY UI
+# ------------------------------------------------------------------------------
+play:
+  # Preserve the canonical shrinking-batch schedule. Positive overrides change
+  # search feedback timing; caps 16/32 reduced revisiting quality in testing.
+  # This UI-only override does not affect RL, UCI/Elo, or background matches.
+  single_game_mcts_batch_cap: 0
+  # Minimum on-screen time before a fast AI move is applied; background games
+  # and evaluation workers are unaffected. Set 0 to disable presentation pacing.
+  min_visible_move_seconds: 1.0
+  # Auto keeps a single-worker match in-process and only uses the central
+  # server when multiple workers can batch inference. Central compilation is
+  # opt-in because cold compile warmup delayed the first move by over a minute.
+  match_central_inference: auto
+  match_central_inference_compile: false
+  # Model matches end by chess rules. Set a positive ply count only for short
+  # diagnostic runs; capped games are unresolved and excluded from match score.
+  match_max_moves: null
 
 
 # ------------------------------------------------------------------------------
@@ -249,3 +285,16 @@ central_inference:
 # ------------------------------------------------------------------------------
 debug:
   enabled: false
+  il:
+    # Adds a retained task-wise autograd probe to the first IL batch and auto-tune.
+    # Enable only when inspecting policy/value gradient balance; it adds extra work.
+    task_gradient_probe: false
+    # Keep the five largest replayable bundles from batches rejected by the
+    # finite oversized-gradient guard. Captures include the prepared batch,
+    # model weights, RNG state and pre-forward training BN buffers. Normal V10
+    # batches retain only small RNG/BN snapshots; full bundles are written only
+    # when a rejected batch ranks in the top five. Exact legacy bundle filenames
+    # are ranked lazily; corrupt, renamed or unrelated files are preserved.
+    # Relative output paths are resolved from the chess project directory.
+    capture_finite_gradient_spike_bundle: true
+    finite_gradient_spike_bundle_dir: "logs/debug/il_gradient_spikes"

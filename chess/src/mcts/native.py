@@ -1,4 +1,4 @@
-"""Optional native CPU kernels for the Python MCTS tree.
+"""Required native CPU kernels for MCTS and inference hashing.
 
 The extension deliberately uses a small C ABI instead of the PyTorch C++ ABI:
 the hot data already lives in NumPy arrays, and a standalone DLL avoids a
@@ -21,16 +21,9 @@ from pathlib import Path
 import numpy as np
 from filelock import FileLock
 
-
-_API_VERSION = 7
+_API_VERSION = 26
 _INSTANCE = None
-_LOAD_ATTEMPTED = False
 _INSTANCE_LOCK = threading.Lock()
-
-
-def _enabled_by_environment() -> bool:
-    value = str(os.environ.get("CHESS_NATIVE_MCTS", "1")).strip().lower()
-    return value not in {"0", "false", "no", "off"}
 
 
 def _source_path() -> Path:
@@ -43,6 +36,7 @@ def _find_compiler() -> str | None:
         resolved = shutil.which(override)
         if resolved:
             return resolved
+        raise RuntimeError(f"CHESS_CXX compiler was not found: {override}")
     for candidate in ("g++", "clang++"):
         resolved = shutil.which(candidate)
         if resolved:
@@ -157,6 +151,90 @@ class NativeMCTSKernels:
         lib.mcts_encode_board_planes_f32.restype = ctypes.c_int32
         lib.mcts_encode_board_planes_f16.argtypes = board_plane_args
         lib.mcts_encode_board_planes_f16.restype = ctypes.c_int32
+        history_pair_args = [ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p]
+        lib.mcts_v10_history_pair_f32.argtypes = history_pair_args
+        lib.mcts_v10_history_pair_f32.restype = ctypes.c_int32
+        lib.mcts_v10_history_pair_f16.argtypes = history_pair_args
+        lib.mcts_v10_history_pair_f16.restype = ctypes.c_int32
+        history_frame_args = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_history_frame_f32.argtypes = history_frame_args
+        lib.mcts_v10_history_frame_f32.restype = ctypes.c_int32
+        lib.mcts_v10_history_frame_f16.argtypes = history_frame_args
+        lib.mcts_v10_history_frame_f16.restype = ctypes.c_int32
+        compact_frame_args = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        for suffix in ("f32", "f16"):
+            for frame_kind in ("history", "current"):
+                function = getattr(
+                    lib, f"mcts_v10_compact_{frame_kind}_frame_{suffix}"
+                )
+                function.argtypes = compact_frame_args
+                function.restype = ctypes.c_int32
+        compact_stack_args = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_compact_stack_f32.argtypes = compact_stack_args
+        lib.mcts_v10_compact_stack_f32.restype = ctypes.c_int32
+        lib.mcts_v10_compact_stack_f16.argtypes = compact_stack_args
+        lib.mcts_v10_compact_stack_f16.restype = ctypes.c_int32
+        compact_stack_batch_args = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_compact_stack_batch_f32.argtypes = compact_stack_batch_args
+        lib.mcts_v10_compact_stack_batch_f32.restype = ctypes.c_int32
+        lib.mcts_v10_compact_stack_batch_f16.argtypes = compact_stack_batch_args
+        lib.mcts_v10_compact_stack_batch_f16.restype = ctypes.c_int32
+        current_frame_args = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_current_frame_f32.argtypes = current_frame_args
+        lib.mcts_v10_current_frame_f32.restype = ctypes.c_int32
+        lib.mcts_v10_current_frame_f16.argtypes = current_frame_args
+        lib.mcts_v10_current_frame_f16.restype = ctypes.c_int32
+        current_pair_args = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_current_frame_pair_f32.argtypes = current_pair_args
+        lib.mcts_v10_current_frame_pair_f32.restype = ctypes.c_int32
+        lib.mcts_v10_current_frame_pair_f16.argtypes = current_pair_args
+        lib.mcts_v10_current_frame_pair_f16.restype = ctypes.c_int32
         lib.mcts_encode_move_hashes.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -174,32 +252,45 @@ class NativeMCTSKernels:
 
         lib.mcts_completed_q.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
-            ctypes.c_double, ctypes.c_int32, ctypes.c_double, ctypes.c_void_p,
+            ctypes.c_double, ctypes.c_int32, ctypes.c_double,
+            ctypes.c_void_p,
         ]
         lib.mcts_completed_q.restype = ctypes.c_int32
         lib.mcts_improved_policy.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_void_p,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_void_p,
         ]
         lib.mcts_improved_policy.restype = ctypes.c_int32
         lib.mcts_select_root.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double,
+            ctypes.c_int32, ctypes.c_int32,
         ]
         lib.mcts_select_root.restype = ctypes.c_int32
         lib.mcts_final_action.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_int32,
         ]
         lib.mcts_final_action.restype = ctypes.c_int32
+        lib.mcts_final_action_eligible.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_int32,
+        ]
+        lib.mcts_final_action_eligible.restype = ctypes.c_int32
         lib.mcts_soften_policy.argtypes = [
             ctypes.c_void_p, ctypes.c_int32, ctypes.c_double, ctypes.c_void_p,
         ]
         lib.mcts_soften_policy.restype = ctypes.c_int32
 
         lib.mcts_forest_create.argtypes = [
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_int32,
             ctypes.c_int32, ctypes.c_int32,
         ]
         lib.mcts_forest_create.restype = ctypes.c_void_p
@@ -215,14 +306,24 @@ class NativeMCTSKernels:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
         ]
         lib.mcts_forest_set_edges.restype = ctypes.c_int32
+        lib.mcts_forest_bind_tree.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_uint64]
+        lib.mcts_forest_bind_tree.restype = ctypes.c_int32
+        lib.mcts_forest_release_tree.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.mcts_forest_release_tree.restype = ctypes.c_int32
         lib.mcts_forest_configure_root.argtypes = [
             ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32,
+            ctypes.c_int32,
         ]
         lib.mcts_forest_configure_root.restype = ctypes.c_int32
+        lib.mcts_forest_configure_root_pass.argtypes = [
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_int32,
+        ]
+        lib.mcts_forest_configure_root_pass.restype = ctypes.c_int32
         lib.mcts_forest_reroot.argtypes = [
-            ctypes.c_void_p, ctypes.c_int32, ctypes.c_double, ctypes.c_int32,
-            ctypes.c_double, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_double,
+            ctypes.c_int32, ctypes.c_double, ctypes.c_int32,
         ]
         lib.mcts_forest_reroot.restype = ctypes.c_int32
         lib.mcts_forest_select_batch.argtypes = [
@@ -354,6 +455,375 @@ class NativeMCTSKernels:
         if status != 0:
             raise RuntimeError(f"mcts_encode_board_planes failed with status {status}")
 
+    def write_v10_history_pair_planes(
+        self,
+        piece_bitboards: np.ndarray,
+        repetition_value: float,
+        out: np.ndarray,
+    ) -> None:
+        """Write both 13-plane history POVs from canonical white piece masks.
+
+        Output shape is ``(2, 13, 8, 8)`` in white then black POV order. The
+        first twelve planes contain P/N/B/R/Q/K pieces; plane 12 is the shared
+        known-count value or -1 unknown sentinel. No current-only metadata or
+        attack planes are produced.
+        """
+        if (
+            not isinstance(piece_bitboards, np.ndarray)
+            or piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (12,)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be contiguous uint64 with shape (12,)")
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != (2, 13, 8, 8)
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError("out must be a writable C-contiguous array with shape (2, 13, 8, 8)")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_history_pair_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_history_pair_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        status = function(
+            _pointer(piece_bitboards),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_history_pair failed with status {status}")
+
+    def write_v10_history_frame_planes(
+        self,
+        piece_bitboards: np.ndarray,
+        black_pov: bool,
+        repetition_value: float,
+        out: np.ndarray,
+    ) -> None:
+        """Write a single 13-plane history frame through the native kernel."""
+        if (
+            not isinstance(piece_bitboards, np.ndarray)
+            or piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (12,)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be contiguous uint64 with shape (12,)")
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != (13, 8, 8)
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError("out must be a writable C-contiguous array with shape (13, 8, 8)")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_history_frame_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_history_frame_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        status = function(
+            _pointer(piece_bitboards),
+            int(bool(black_pov)),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_history_frame failed with status {status}")
+
+    def write_v10_compact_frame(
+        self,
+        compact_board,
+        black_pov: bool,
+        repetition_value: float,
+        out: np.ndarray,
+        *,
+        history: bool,
+    ) -> None:
+        """Encode a v10 frame directly from the dataset's packed board bytes."""
+        try:
+            compact = np.frombuffer(compact_board, dtype=np.uint8)
+        except (TypeError, ValueError) as exc:
+            raise TypeError("compact_board must expose a contiguous byte buffer") from exc
+        if compact.shape != (38,):
+            raise ValueError("compact_board must contain exactly 38 bytes")
+        expected_shape = (13, 8, 8) if history else (32, 8, 8)
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != expected_shape
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError(
+                f"out must be a writable C-contiguous array with shape {expected_shape}"
+            )
+        if out.dtype == np.float16:
+            suffix = "f16"
+        elif out.dtype == np.float32:
+            suffix = "f32"
+        else:
+            raise ValueError("out must use float16 or float32")
+        frame_kind = "history" if history else "current"
+        function = getattr(
+            self._library,
+            f"mcts_v10_compact_{frame_kind}_frame_{suffix}",
+        )
+        status = function(
+            _pointer(compact),
+            int(bool(black_pov)),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise ValueError(
+                f"native compact v10 {frame_kind} frame rejected the packed board "
+                f"(status {status})"
+            )
+
+    def write_v10_compact_stack(
+        self,
+        records: np.ndarray,
+        current_index: int,
+        record_stride: int,
+        history_count: int,
+        history_capacity: int,
+        black_pov: bool,
+        repetitions: np.ndarray | None,
+        out: np.ndarray,
+    ) -> None:
+        """Encode compact history rows and the current row into one v10 stack."""
+        if (
+            not isinstance(records, np.ndarray)
+            or records.dtype != np.uint8
+            or records.ndim != 1
+            or not records.flags.c_contiguous
+            or not records.flags.aligned
+        ):
+            raise ValueError("records must be a contiguous uint8 view of packed rows")
+        if record_stride < 52 or records.size % int(record_stride):
+            raise ValueError("records length must be divisible by a valid record_stride")
+        history_count = int(history_count)
+        history_capacity = int(history_capacity)
+        if history_count < 0 or history_capacity < history_count:
+            raise ValueError("history_count must be between zero and history_capacity")
+        if repetitions is not None and (
+            not isinstance(repetitions, np.ndarray)
+            or repetitions.dtype != np.uint8
+            or repetitions.ndim != 1
+            or not repetitions.flags.c_contiguous
+            or not repetitions.flags.aligned
+        ):
+            raise ValueError("repetitions must be a contiguous uint8 view or None")
+        expected_shape = (13 * history_capacity + 32, 8, 8)
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != expected_shape
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError(f"out must be a writable contiguous array shaped {expected_shape}")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_compact_stack_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_compact_stack_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        rep_ptr = _pointer(repetitions) if repetitions is not None else ctypes.c_void_p()
+        rep_count = repetitions.size if repetitions is not None else 0
+        status = function(
+            _pointer(records),
+            records.size // int(record_stride),
+            int(record_stride),
+            int(current_index),
+            history_count,
+            history_capacity,
+            int(bool(black_pov)),
+            rep_ptr,
+            rep_count,
+            _pointer(out),
+        )
+        if status != 0:
+            raise ValueError(f"native compact v10 stack encoder failed with status {status}")
+
+    def write_v10_compact_stack_batch(
+        self,
+        records: np.ndarray,
+        indices: np.ndarray,
+        record_stride: int,
+        history_capacity: int,
+        repetitions: np.ndarray | None,
+        out: np.ndarray,
+    ) -> None:
+        """Encode a batch of selected rows, deriving history from game IDs."""
+        if (
+            not isinstance(records, np.ndarray)
+            or records.dtype != np.uint8
+            or records.ndim != 1
+            or not records.flags.c_contiguous
+            or not records.flags.aligned
+        ):
+            raise ValueError("records must be a contiguous uint8 view of packed rows")
+        record_stride = int(record_stride)
+        if record_stride < 52 or records.size % record_stride:
+            raise ValueError("records length must be divisible by a valid record_stride")
+        if (
+            not isinstance(indices, np.ndarray)
+            or indices.dtype != np.int64
+            or indices.ndim != 1
+            or not indices.flags.c_contiguous
+            or not indices.flags.aligned
+        ):
+            raise ValueError("indices must be a contiguous int64 vector of packed-row indices")
+        history_capacity = int(history_capacity)
+        if history_capacity < 0:
+            raise ValueError("history_capacity must be non-negative")
+        record_count = records.size // record_stride
+        if indices.size and (int(indices.min()) < 0 or int(indices.max()) >= record_count):
+            raise ValueError("indices reference a row outside the packed record array")
+        if repetitions is not None and (
+            not isinstance(repetitions, np.ndarray)
+            or repetitions.dtype != np.uint8
+            or repetitions.ndim != 1
+            or repetitions.size != record_count
+            or not repetitions.flags.c_contiguous
+            or not repetitions.flags.aligned
+        ):
+            raise ValueError("repetitions must be an aligned uint8 vector with one value per record")
+        expected_shape = (indices.size, 13 * history_capacity + 32, 8, 8)
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != expected_shape
+            or out.dtype not in (np.dtype(np.float16), np.dtype(np.float32))
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError(f"out must be a writable contiguous array shaped {expected_shape}")
+        suffix = "f16" if out.dtype == np.float16 else "f32"
+        function = getattr(self._library, f"mcts_v10_compact_stack_batch_{suffix}")
+        rep_ptr = _pointer(repetitions) if repetitions is not None else ctypes.c_void_p()
+        rep_count = repetitions.size if repetitions is not None else 0
+        status = function(
+            _pointer(records),
+            record_count,
+            record_stride,
+            _pointer(indices),
+            indices.size,
+            history_capacity,
+            rep_ptr,
+            rep_count,
+            _pointer(out),
+        )
+        if status != 0:
+            raise ValueError(f"native compact v10 batch encoder failed with status {status}")
+
+    def write_v10_current_frame_planes(
+        self,
+        piece_bitboards: np.ndarray,
+        black_to_move: bool,
+        castling_flags: int,
+        en_passant_square: int,
+        halfmove_clock: int,
+        repetition_value: float,
+        out: np.ndarray,
+    ) -> None:
+        """Write current piece and derived feature planes for one POV.
+
+        The canonical input is white-first P/N/B/R/Q/K bitboards. The native
+        kernel writes pieces 0:12, attacks 20:24, own/opponent occupancy 24:26,
+        opponent checker sources 26, signed material deltas 27:32, and all
+        board metadata/repetition planes from scalar arguments.
+        """
+        if (
+            not isinstance(piece_bitboards, np.ndarray)
+            or piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (12,)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be contiguous uint64 with shape (12,)")
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != (32, 8, 8)
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError("out must be a writable C-contiguous array with shape (32, 8, 8)")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_current_frame_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_current_frame_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        status = function(
+            _pointer(piece_bitboards),
+            int(bool(black_to_move)),
+            int(castling_flags),
+            int(en_passant_square),
+            int(halfmove_clock),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_current_frame failed with status {status}")
+
+    def write_v10_current_frame_pair_planes(
+        self,
+        piece_bitboards: np.ndarray,
+        castling_flags: int,
+        en_passant_square: int,
+        halfmove_clock: int,
+        repetition_value: float,
+        out: np.ndarray,
+    ) -> None:
+        """Write both current frames from canonical white-first piece masks.
+
+        Output shape is ``(2, 32, 8, 8)`` in white then black POV order. The
+        native kernel computes each king's checker sources independently.
+        Repetition and metadata planes 12:20 are filled from the scalars.
+        """
+        if (
+            not isinstance(piece_bitboards, np.ndarray)
+            or piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (12,)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be contiguous uint64 with shape (12,)")
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != (2, 32, 8, 8)
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError("out must be a writable C-contiguous array with shape (2, 32, 8, 8)")
+        if out.dtype == np.float16:
+            function = self._library.mcts_v10_current_frame_pair_f16
+        elif out.dtype == np.float32:
+            function = self._library.mcts_v10_current_frame_pair_f32
+        else:
+            raise ValueError("out must use float16 or float32")
+        status = function(
+            _pointer(piece_bitboards),
+            int(castling_flags),
+            int(en_passant_square),
+            int(halfmove_clock),
+            ctypes.c_float(float(repetition_value)),
+            _pointer(out),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_current_frame_pair failed with status {status}")
+
     def encode_move_hashes(
         self,
         move_hashes: np.ndarray,
@@ -404,7 +874,8 @@ class NativeMCTSKernels:
     ) -> None:
         status = self._library.mcts_completed_q(
             _pointer(visits), _pointer(value_sums), _pointer(priors), visits.size,
-            raw_value, int(use_mixed_value), q_range_floor, _pointer(output),
+            raw_value, int(use_mixed_value), q_range_floor,
+            _pointer(output),
         )
         if status != 0:
             raise RuntimeError(f"mcts_completed_q failed with status {status}")
@@ -417,11 +888,14 @@ class NativeMCTSKernels:
         max_visit: float,
         c_visit: float,
         c_scale: float,
+        q_scale_visit_knee: float,
+        q_scale_visit_exponent: float,
         output: np.ndarray,
     ) -> None:
         status = self._library.mcts_improved_policy(
             _pointer(log_priors), _pointer(priors), _pointer(completed_q),
-            log_priors.size, max_visit, c_visit, c_scale, _pointer(output),
+            log_priors.size, max_visit, c_visit, c_scale,
+            q_scale_visit_knee, q_scale_visit_exponent, _pointer(output),
         )
         if status != 0:
             raise RuntimeError(f"mcts_improved_policy failed with status {status}")
@@ -432,19 +906,48 @@ class NativeMCTSKernels:
         gumbel: np.ndarray,
         completed_q: np.ndarray,
         initial_visits: np.ndarray,
+        pass_initial_visits: np.ndarray,
         visits: np.ndarray,
         total_counts: np.ndarray,
         virtual_losses: np.ndarray,
         considered_visit: float,
         c_visit: float,
         c_scale: float,
+        q_scale_visit_knee: float,
+        q_scale_visit_exponent: float,
         apply_virtual_loss: bool,
+        q_scale_total_visits: bool = False,
     ) -> int:
         return int(self._library.mcts_select_root(
             _pointer(log_priors), _pointer(gumbel), _pointer(completed_q),
-            _pointer(initial_visits), _pointer(visits), _pointer(total_counts),
-            _pointer(virtual_losses), log_priors.size, considered_visit,
-            c_visit, c_scale, int(apply_virtual_loss),
+            _pointer(initial_visits), _pointer(pass_initial_visits),
+            _pointer(visits), _pointer(total_counts), _pointer(virtual_losses),
+            log_priors.size, considered_visit,
+            c_visit, c_scale, q_scale_visit_knee, q_scale_visit_exponent,
+            int(apply_virtual_loss), int(q_scale_total_visits),
+        ))
+
+    def final_action_eligible(
+        self,
+        log_priors: np.ndarray,
+        gumbel: np.ndarray,
+        completed_q: np.ndarray,
+        initial_visits: np.ndarray,
+        pass_initial_visits: np.ndarray,
+        visits: np.ndarray,
+        final_visit_threshold: float,
+        c_visit: float,
+        c_scale: float,
+        q_scale_visit_knee: float,
+        q_scale_visit_exponent: float,
+        q_scale_total_visits: bool = False,
+    ) -> int:
+        return int(self._library.mcts_final_action_eligible(
+            _pointer(log_priors), _pointer(gumbel), _pointer(completed_q),
+            _pointer(initial_visits), _pointer(pass_initial_visits),
+            _pointer(visits), log_priors.size, float(final_visit_threshold),
+            c_visit, c_scale, q_scale_visit_knee, q_scale_visit_exponent,
+            int(q_scale_total_visits),
         ))
 
     def final_action(
@@ -456,11 +959,15 @@ class NativeMCTSKernels:
         visits: np.ndarray,
         c_visit: float,
         c_scale: float,
+        q_scale_visit_knee: float,
+        q_scale_visit_exponent: float,
+        q_scale_total_visits: bool = False,
     ) -> int:
         return int(self._library.mcts_final_action(
             _pointer(log_priors), _pointer(gumbel), _pointer(completed_q),
             _pointer(initial_visits), _pointer(visits), log_priors.size,
-            c_visit, c_scale,
+            c_visit, c_scale, q_scale_visit_knee, q_scale_visit_exponent,
+            int(q_scale_total_visits),
         ))
 
     def soften_policy(
@@ -481,6 +988,8 @@ class NativeMCTSKernels:
         *,
         c_visit: float,
         c_scale: float,
+        q_scale_visit_knee: float,
+        q_scale_visit_exponent: float,
         q_range_floor: float,
         use_mixed_value: bool,
     ):
@@ -489,10 +998,11 @@ class NativeMCTSKernels:
             roots,
             c_visit=c_visit,
             c_scale=c_scale,
+            q_scale_visit_knee=q_scale_visit_knee,
+            q_scale_visit_exponent=q_scale_visit_exponent,
             q_range_floor=q_range_floor,
             use_mixed_value=use_mixed_value,
         )
-
 
 class NativeMCTSForest:
     """Persistent native tree for traversal, virtual visits and backup."""
@@ -504,6 +1014,8 @@ class NativeMCTSForest:
         *,
         c_visit: float,
         c_scale: float,
+        q_scale_visit_knee: float,
+        q_scale_visit_exponent: float,
         q_range_floor: float,
         use_mixed_value: bool,
     ):
@@ -512,6 +1024,8 @@ class NativeMCTSForest:
         self._context = self._lib.mcts_forest_create(
             float(c_visit),
             float(c_scale),
+            float(q_scale_visit_knee),
+            float(q_scale_visit_exponent),
             float(q_range_floor),
             int(bool(use_mixed_value)),
             4096,
@@ -519,13 +1033,20 @@ class NativeMCTSForest:
         )
         if not self._context:
             raise RuntimeError("mcts_forest_create failed")
+        self._poisoned = False
         self.nodes = []
         self._node_ids = {}
         self._native_expanded = set()
         self.root_ids = []
         self._active_roots = {}
+        self._tree_ids = {}
+        self._next_tree_id = 1
         self._prepare_calls = 0
         self._released_since_compact = 0
+        # Compaction only removes nodes made unreachable by changing or
+        # releasing roots. Searches that keep the same roots can grow their
+        # reachable trees, but a periodic compaction cannot reclaim anything.
+        self._roots_changed_since_compact = False
         try:
             self.root_ids = self._import_roots(list(roots))
         except Exception:
@@ -534,7 +1055,7 @@ class NativeMCTSForest:
 
     @property
     def active(self) -> bool:
-        return bool(self._context)
+        return bool(self._context) and not self._poisoned
 
     @property
     def node_count(self) -> int:
@@ -547,8 +1068,37 @@ class NativeMCTSForest:
     def close(self) -> None:
         context = self._context
         if context:
+            # Clear the handle first so a failed destroy is never retried by
+            # close(), __del__(), or a later SearchSession cleanup.
             self._context = None
             self._lib.mcts_forest_destroy(context)
+
+    def _poison_and_discard(self, cause: BaseException) -> None:
+        """Invalidate a forest after a native failure without inspecting it.
+
+        Once a native operation reports corruption (or raises an access
+        violation), no release/compaction call may safely traverse its arrays.
+        Destroying the opaque context is the only permitted cleanup. Preserve
+        the triggering exception if even that cleanup fails.
+        """
+        self._poisoned = True
+        context = self._context
+        self._context = None
+        if context:
+            try:
+                self._lib.mcts_forest_destroy(context)
+            except Exception as cleanup_error:
+                try:
+                    cause.add_note(
+                        f"native forest destroy also failed after poisoning: {cleanup_error}"
+                    )
+                except Exception:
+                    pass
+
+    def _raise_native_failure(self, message: str, status: int):
+        error = RuntimeError(f"{message} failed with status {status}")
+        self._poison_and_discard(error)
+        raise error
 
     def __del__(self):
         try:
@@ -560,6 +1110,16 @@ class NativeMCTSForest:
     def _raw_value(node) -> float:
         value = getattr(node, "raw_value", None)
         return float("nan") if value is None else float(value)
+
+    def _tree_id(self, tree_key) -> int:
+        tree_id = self._tree_ids.get(tree_key)
+        if tree_id is None:
+            tree_id = self._next_tree_id
+            self._next_tree_id += 1
+            if tree_id <= 0 or tree_id >= (1 << 64):
+                raise RuntimeError("native MCTS tree scope identifiers were exhausted")
+            self._tree_ids[tree_key] = tree_id
+        return int(tree_id)
 
     def _add_python_node(self, node, parent_id: int, parent_edge: int) -> int:
         existing = self._node_ids.get(id(node))
@@ -636,12 +1196,16 @@ class NativeMCTSForest:
             raise ValueError("native root/key size mismatch")
 
         prepared_ids = []
+        roots_changed = False
         for root, tree_key in zip(roots, tree_keys):
+            tree_id = self._tree_id(tree_key)
             previous = self._active_roots.get(tree_key)
             node_id = self._node_ids.get(id(root))
             if node_id is None:
                 node_id = self._import_roots([root])[0]
+                roots_changed = True
             elif previous is None or int(previous[1]) != int(node_id):
+                roots_changed = True
                 root_visits = int(getattr(root, "visit_count", 0) or 0)
                 root_value_sum = float(getattr(root, "value_sum", 0.0) or 0.0)
                 root_virtual_loss = int(getattr(root, "virtual_loss", 0) or 0)
@@ -664,14 +1228,28 @@ class NativeMCTSForest:
                 # tree-reuse telemetry read its counters.
                 self.sync_node(root)
 
+            status = int(self._lib.mcts_forest_bind_tree(
+                self._context,
+                int(node_id),
+                tree_id,
+            ))
+            if status != 0:
+                raise RuntimeError(f"mcts_forest_bind_tree failed with status {status}")
+
             self._active_roots[tree_key] = (root, int(node_id))
             prepared_ids.append(int(node_id))
 
         self.root_ids = prepared_ids
+        self._roots_changed_since_compact = (
+            self._roots_changed_since_compact or roots_changed
+        )
         self._prepare_calls += 1
         if (
-            self._released_since_compact >= 8
-            or self._prepare_calls % 16 == 0
+            self._roots_changed_since_compact
+            and (
+                self._released_since_compact >= 8
+                or self._prepare_calls % 16 == 0
+            )
         ):
             self.compact()
             self.root_ids = [
@@ -680,17 +1258,39 @@ class NativeMCTSForest:
             ]
 
     def release_tree(self, tree_key) -> None:
+        if not self.active:
+            # A poisoned forest has already discarded its opaque context.
+            # Python-side cleanup can proceed without touching native arrays.
+            self._tree_ids.pop(tree_key, None)
+            self._active_roots.pop(tree_key, None)
+            return
+        tree_id = self._tree_ids.pop(tree_key, None)
+        if tree_id is not None:
+            try:
+                status = int(self._lib.mcts_forest_release_tree(
+                    self._context,
+                    int(tree_id),
+                ))
+            except OSError as error:
+                self._poison_and_discard(error)
+                raise
+            if status != 0:
+                self._raise_native_failure("mcts_forest_release_tree", status)
         if self._active_roots.pop(tree_key, None) is not None:
             self._released_since_compact += 1
+            self._roots_changed_since_compact = True
         if not self._active_roots and self.node_count:
             self.compact()
 
     def compact(self) -> None:
         """Drop nodes unreachable from registered game roots entirely in C++."""
+        if not self.active:
+            return
         old_count = self.node_count
         if old_count <= 0:
             self.root_ids = []
             self._released_since_compact = 0
+            self._roots_changed_since_compact = False
             return
 
         active_items = list(self._active_roots.items())
@@ -699,51 +1299,66 @@ class NativeMCTSForest:
             dtype=np.int32,
         )
         old_to_new = np.empty(old_count, dtype=np.int32)
-        status = self._lib.mcts_forest_compact(
-            self._context,
-            _pointer(active_ids),
-            int(active_ids.size),
-            _pointer(old_to_new),
-            int(old_to_new.size),
-        )
+        try:
+            status = self._lib.mcts_forest_compact(
+                self._context,
+                _pointer(active_ids),
+                int(active_ids.size),
+                _pointer(old_to_new),
+                int(old_to_new.size),
+            )
+        except OSError as error:
+            self._poison_and_discard(error)
+            raise
         if status < 0:
-            raise RuntimeError(f"mcts_forest_compact failed with status {status}")
+            self._raise_native_failure("mcts_forest_compact", status)
 
         new_count = int(status)
+        # Read the native int32 buffer directly so each loop gets a Python int
+        # without allocating a NumPy scalar or a second Python list the size of
+        # the whole forest. Compaction runs at a fixed cadence in self-play.
+        old_to_new_ids = memoryview(old_to_new).cast("B").cast("i")
         new_nodes = [None] * new_count
-        for old_id, new_id in enumerate(old_to_new):
-            if int(new_id) >= 0:
-                new_nodes[int(new_id)] = self.nodes[old_id]
+        for old_id, new_id in enumerate(old_to_new_ids):
+            if new_id >= 0:
+                new_nodes[new_id] = self.nodes[old_id]
         if any(node is None for node in new_nodes):
-            raise RuntimeError("native compaction returned a sparse node mapping")
+            error = RuntimeError("native compaction returned a sparse node mapping")
+            self._poison_and_discard(error)
+            raise error
 
         self.nodes = new_nodes
         self._node_ids = {id(node): node_id for node_id, node in enumerate(new_nodes)}
         self._native_expanded = {
-            int(old_to_new[old_id])
+            old_to_new_ids[old_id]
             for old_id in self._native_expanded
-            if int(old_to_new[old_id]) >= 0
+            if old_to_new_ids[old_id] >= 0
         }
         self._active_roots = {
-            tree_key: (root, int(old_to_new[old_node_id]))
+            tree_key: (root, old_to_new_ids[old_node_id])
             for tree_key, (root, old_node_id) in active_items
-            if int(old_to_new[old_node_id]) >= 0
+            if old_to_new_ids[old_node_id] >= 0
         }
         self.root_ids = [
-            int(old_to_new[root_id])
+            old_to_new_ids[root_id]
             for root_id in self.root_ids
-            if int(old_to_new[root_id]) >= 0
+            if old_to_new_ids[root_id] >= 0
         ]
         self._released_since_compact = 0
+        self._roots_changed_since_compact = False
 
     def configure_root_states(self, states) -> None:
         for root_id, state in zip(self.root_ids, states):
             if not state:
                 continue
             initial = np.ascontiguousarray(state["initial_visits"], dtype=np.int32)
+            pass_initial = np.ascontiguousarray(
+                state.get("pass_initial_visits", state["initial_visits"]),
+                dtype=np.int32,
+            )
             gumbel = np.ascontiguousarray(state["gumbel"], dtype=np.float64)
             sequence = np.ascontiguousarray(state.get("sequence", ()), dtype=np.int32)
-            if initial.size != gumbel.size:
+            if initial.size != gumbel.size or initial.size != pass_initial.size:
                 raise ValueError("native root state size mismatch")
             root = self.nodes[root_id]
             if initial.size != len(root.edges.moves):
@@ -754,14 +1369,45 @@ class NativeMCTSForest:
                 self._context,
                 int(root_id),
                 _pointer(initial),
+                _pointer(pass_initial),
                 _pointer(gumbel),
                 int(initial.size),
+                _pointer(sequence),
+                int(sequence.size),
+                int(bool(state.get("q_scale_total_visits", False))),
+            )
+            if status != 0:
+                raise RuntimeError(
+                    f"mcts_forest_configure_root failed with status {status}"
+                )
+
+    def configure_root_pass(self, states) -> None:
+        """Update only pass-local data for roots configured earlier in a search."""
+        for root_id, state in zip(self.root_ids, states):
+            if not state:
+                continue
+            pass_initial = np.ascontiguousarray(
+                state.get("pass_initial_visits", state["initial_visits"]),
+                dtype=np.int32,
+            )
+            sequence = np.ascontiguousarray(state.get("sequence", ()), dtype=np.int32)
+            root = self.nodes[root_id]
+            if pass_initial.size != len(root.edges.moves):
+                raise ValueError(
+                    "native root pass state does not match the current root edges"
+                )
+            status = self._lib.mcts_forest_configure_root_pass(
+                self._context,
+                int(root_id),
+                _pointer(pass_initial),
+                int(pass_initial.size),
                 _pointer(sequence),
                 int(sequence.size),
             )
             if status != 0:
                 raise RuntimeError(
-                    f"mcts_forest_configure_root failed with status {status}"
+                    "mcts_forest_configure_root_pass failed with status "
+                    f"{status}"
                 )
 
     def _ensure_python_leaf(
@@ -799,22 +1445,33 @@ class NativeMCTSForest:
         parent_ids = np.empty(count, dtype=np.int32)
         parent_edges = np.empty(count, dtype=np.int32)
         depths = np.empty(count, dtype=np.int32)
-        status = self._lib.mcts_forest_select_batch(
-            self._context,
-            _pointer(root_ids),
-            count,
-            _pointer(selection_ids),
-            _pointer(leaf_ids),
-            _pointer(parent_ids),
-            _pointer(parent_edges),
-            _pointer(depths),
-        )
+        try:
+            status = self._lib.mcts_forest_select_batch(
+                self._context,
+                _pointer(root_ids),
+                count,
+                _pointer(selection_ids),
+                _pointer(leaf_ids),
+                _pointer(parent_ids),
+                _pointer(parent_edges),
+                _pointer(depths),
+            )
+        except OSError as error:
+            self._poison_and_discard(error)
+            raise
         if status != 0:
-            raise RuntimeError(f"mcts_forest_select_batch failed with status {status}")
-        leaves = [
-            self._ensure_python_leaf(int(leaf), int(parent), int(edge))
-            for leaf, parent, edge in zip(leaf_ids, parent_ids, parent_edges)
-        ]
+            self._raise_native_failure("mcts_forest_select_batch", status)
+        try:
+            leaves = [
+                self._ensure_python_leaf(int(leaf), int(parent), int(edge))
+                for leaf, parent, edge in zip(leaf_ids, parent_ids, parent_edges)
+            ]
+        except Exception as error:
+            # Native selection has already mutated visit/virtual-loss state.
+            # A Python/native mapping mismatch cannot be repaired by traversing
+            # or compacting this context.
+            self._poison_and_discard(error)
+            raise
         return leaves, selection_ids, depths
 
     def sync_expansions(self, nodes) -> None:
@@ -846,16 +1503,20 @@ class NativeMCTSForest:
             if int(offsets[-1]) > 0
             else np.empty(0, dtype=np.float32)
         )
-        status = self._lib.mcts_forest_expand_batch(
-            self._context,
-            _pointer(node_ids_array),
-            _pointer(offsets),
-            _pointer(flat_priors),
-            _pointer(raw_values),
-            int(node_ids_array.size),
-        )
+        try:
+            status = self._lib.mcts_forest_expand_batch(
+                self._context,
+                _pointer(node_ids_array),
+                _pointer(offsets),
+                _pointer(flat_priors),
+                _pointer(raw_values),
+                int(node_ids_array.size),
+            )
+        except OSError as error:
+            self._poison_and_discard(error)
+            raise
         if status < 0:
-            raise RuntimeError(f"mcts_forest_expand_batch failed with status {status}")
+            self._raise_native_failure("mcts_forest_expand_batch", status)
         self._native_expanded.update(node_ids)
 
     def backup_batch(self, selection_ids, values) -> None:
@@ -863,14 +1524,18 @@ class NativeMCTSForest:
         values = np.ascontiguousarray(values, dtype=np.float64)
         if selection_ids.size != values.size:
             raise ValueError("native backup batch size mismatch")
-        status = self._lib.mcts_forest_backup_batch(
-            self._context,
-            _pointer(selection_ids),
-            _pointer(values),
-            int(values.size),
-        )
+        try:
+            status = self._lib.mcts_forest_backup_batch(
+                self._context,
+                _pointer(selection_ids),
+                _pointer(values),
+                int(values.size),
+            )
+        except OSError as error:
+            self._poison_and_discard(error)
+            raise
         if status != 0:
-            raise RuntimeError(f"mcts_forest_backup_batch failed with status {status}")
+            self._raise_native_failure("mcts_forest_backup_batch", status)
 
     def sync_node(self, node, sync_root_stats=True) -> None:
         node_id = self._node_ids[id(node)]
@@ -878,20 +1543,24 @@ class NativeMCTSForest:
         root_visits = ctypes.c_int32()
         root_value_sum = ctypes.c_double()
         root_virtual_loss = ctypes.c_int32()
-        count = int(self._lib.mcts_forest_export_node(
-            self._context,
-            int(node_id),
-            ctypes.byref(root_visits),
-            ctypes.byref(root_value_sum),
-            ctypes.byref(root_virtual_loss),
-            _pointer(edges.visit_counts),
-            _pointer(edges.value_sums),
-            _pointer(edges.virtual_losses),
-            _pointer(edges.total_counts),
-            int(len(edges.moves)),
-        ))
+        try:
+            count = int(self._lib.mcts_forest_export_node(
+                self._context,
+                int(node_id),
+                ctypes.byref(root_visits),
+                ctypes.byref(root_value_sum),
+                ctypes.byref(root_virtual_loss),
+                _pointer(edges.visit_counts),
+                _pointer(edges.value_sums),
+                _pointer(edges.virtual_losses),
+                _pointer(edges.total_counts),
+                int(len(edges.moves)),
+            ))
+        except OSError as error:
+            self._poison_and_discard(error)
+            raise
         if count < 0:
-            raise RuntimeError(f"mcts_forest_export_node failed with status {count}")
+            self._raise_native_failure("mcts_forest_export_node", count)
         if sync_root_stats:
             node._root_visit_count = int(root_visits.value)
             node._root_value_sum = float(root_value_sum.value)
@@ -959,29 +1628,29 @@ class NativeMCTSForest:
             edges.mark_search_stats_changed()
 
 
-def get_native_mcts() -> NativeMCTSKernels | None:
-    """Return the process-local native backend, or ``None`` on safe fallback."""
-    global _INSTANCE, _LOAD_ATTEMPTED
-    if _LOAD_ATTEMPTED:
+def get_native_mcts() -> NativeMCTSKernels:
+    """Return the process-local C++ backend or raise a clear setup error."""
+    global _INSTANCE
+    disabled = str(os.environ.get("CHESS_NATIVE_MCTS", "1")).strip().lower()
+    if disabled in {"0", "false", "no", "off"}:
+        raise RuntimeError(
+            "Native MCTS C++ is required but CHESS_NATIVE_MCTS disables it; "
+            "remove that setting to use the required backend."
+        )
+    if _INSTANCE is not None:
         return _INSTANCE
-    if not _enabled_by_environment():
-        _LOAD_ATTEMPTED = True
-        return None
     with _INSTANCE_LOCK:
-        if _LOAD_ATTEMPTED:
+        if _INSTANCE is not None:
             return _INSTANCE
         source = _source_path()
         if not source.is_file():
-            _LOAD_ATTEMPTED = True
-            return None
+            raise RuntimeError(f"native MCTS C++ source is missing: {source}")
         try:
             _INSTANCE = NativeMCTSKernels(_build_library(source, _find_compiler()))
-        except Exception:
-            # Native acceleration must never make an RL run unavailable. Tests
-            # can request a hard failure through CHESS_NATIVE_MCTS_REQUIRED=1.
-            required = str(os.environ.get("CHESS_NATIVE_MCTS_REQUIRED", "0")).lower()
-            if required in {"1", "true", "yes", "on"}:
-                raise
-            _INSTANCE = None
-        _LOAD_ATTEMPTED = True
+        except Exception as exc:
+            raise RuntimeError(
+                "Required native MCTS C++ backend could not be built or loaded. "
+                "Check that g++ or clang++ is installed and CHESS_CXX points to "
+                "a working compiler, then inspect the build error below."
+            ) from exc
         return _INSTANCE

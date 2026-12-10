@@ -3,6 +3,7 @@
 import math
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import torch
@@ -15,6 +16,7 @@ from src.mcts.q_delta import (
     q_delta_histogram as _q_delta_histogram,
     q_delta_percentile_from_histogram as _q_delta_percentile_from_histogram,
 )
+from src.mcts.policy_budget import teacher_policy_weight_from_effective_simulations
 from src.mcts.search import (
     MultiGameBatchMCTS,
     _EMPTY_HISTORY_TENSOR,
@@ -31,6 +33,7 @@ from src.mcts.search import (
     _search_correction_metadata,
     _select_move_from_visits_safe,
 )
+from src.mcts.session import SearchSession
 from src.models.data.se_cnn_v9.helpers import move_to_index
 from src.training.rl.search_control import suffix_regret_targets
 from src.selfplay.opening_pool import load_opening_pool
@@ -81,6 +84,58 @@ def _hard_start_position_counts(hard_start, initial_board):
             f"{chess.board_fen(replay)!r} != {chess.board_fen(initial_board)!r}"
         )
     return counts
+
+
+def _hard_start_history_repetition_counts(hard_start, initial_board, history_fens):
+    """Recover frame repetition counts only when the supplied move prefix proves them."""
+    hard_start = dict(hard_start or {})
+    history_fens = list(history_fens or ())
+    if not history_fens:
+        return []
+    if 'position_history_uci' not in hard_start:
+        return [None] * len(history_fens)
+
+    start_fen = hard_start.get('position_history_start_fen')
+    replay = chess.new_board(start_fen) if start_fen else chess.new_board()
+    counts = {}
+    records = []
+
+    def record_position(board):
+        key = _board_position_key(board)
+        prior = int(counts.get(key, 0))
+        records.append((key, min(2, prior)))
+        counts[key] = prior + 1
+
+    record_position(replay)
+    for raw_uci in hard_start.get('position_history_uci') or ():
+        move = chess.move_from_uci(str(raw_uci))
+        if move is None or move not in chess.legal_moves(replay):
+            return [None] * len(history_fens)
+        chess.apply_move(replay, move)
+        record_position(replay)
+    if chess.board_fen(replay) != chess.board_fen(initial_board):
+        return [None] * len(history_fens)
+
+    wanted = []
+    for fen in history_fens:
+        try:
+            wanted.append(_board_position_key(chess.new_board(fen)))
+        except Exception:
+            return [None] * len(history_fens)
+    prior_records = records[:-1]
+    if len(wanted) > len(prior_records):
+        return [None] * len(history_fens)
+    suffix = prior_records[-len(wanted):] if wanted else []
+    if [key for key, _count in suffix] != wanted:
+        return [None] * len(history_fens)
+    return [count for _key, count in suffix]
+
+
+def _game_repetition_count_before_current(gs, board):
+    if not bool(gs.get('position_history_complete', True)):
+        return None
+    key = _board_position_key(board)
+    return max(0, int(gs.get('position_counts', {}).get(key, 0)) - 1)
 
 
 def _optional_nonnegative_search_count(value):
@@ -147,9 +202,10 @@ class _CompactSelfPlayHistoryEntry:
     """Compact internal candidate storage with the legacy indexed view.
 
     Games retain every candidate until the final trajectory length is known,
-    then select evenly spaced replay rows. Keep the sequence indices consumed
-    by suffix_regret_targets and the postgame selector, while storing sparse
-    tensors as exact bytes and scalar search metadata as float64 bytes.
+    then select coverage and optional KL weighted replay rows. Keep the
+    sequence indices consumed by suffix_regret_targets and the postgame
+    selector, while storing sparse tensors as exact bytes and scalar metadata
+    as float64 bytes.
     """
 
     __slots__ = (
@@ -169,9 +225,12 @@ class _CompactSelfPlayHistoryEntry:
         'search_simulations_effective',
         'search_simulations_fresh',
         'search_visits_inherited_credit',
+        'repetition_count',
+        'history_repetition_counts',
+        'played_action_index',
     )
 
-    _LENGTH = 18
+    _LENGTH = 20
     _METRIC_OFFSETS = {
         9: 0,
         12: 1,
@@ -179,6 +238,7 @@ class _CompactSelfPlayHistoryEntry:
         14: 3,
         15: 4,
         16: 5,
+        5: 6,
     }
 
     def __init__(
@@ -200,11 +260,15 @@ class _CompactSelfPlayHistoryEntry:
         played_q,
         orig_q,
         policy_kld,
+        policy_weight=1.0,
         search_visits,
         search_budget_assigned=None,
         search_simulations_effective=None,
         search_simulations_fresh=None,
         search_visits_inherited_credit=None,
+        repetition_count=None,
+        history_repetition_counts=(),
+        played_action_index=-1,
     ):
         self.history_count = int(history_count)
         self.ply_index = None if ply_index is None else int(ply_index)
@@ -215,13 +279,14 @@ class _CompactSelfPlayHistoryEntry:
         self.legal_indices = legal_indices.numpy().tobytes()
         self.fen = fen
         self.packed_metrics = struct.pack(
-            '<6d',
+            '<7d',
             float(root_q),
             float(search_q_delta),
             float(best_q),
             float(played_q),
             float(orig_q),
             float(policy_kld),
+            float(policy_weight),
         )
         self.history_fens = history_fens
         self.search_changed_top = bool(search_changed_top)
@@ -238,6 +303,9 @@ class _CompactSelfPlayHistoryEntry:
         self.search_visits_inherited_credit = _optional_nonnegative_search_count(
             search_visits_inherited_credit
         )
+        self.repetition_count = repetition_count
+        self.history_repetition_counts = tuple(history_repetition_counts or ())
+        self.played_action_index = int(played_action_index)
 
     def __len__(self):
         return self._LENGTH
@@ -256,7 +324,7 @@ class _CompactSelfPlayHistoryEntry:
             return self.policy_values
         if index == 3:
             return self.turn
-        if index in (4, 5):
+        if index == 4:
             return 1.0
         if index == 6:
             return self.source_code
@@ -270,10 +338,44 @@ class _CompactSelfPlayHistoryEntry:
             return self.search_changed_top
         if index == 17:
             return self.search_visits
+        if index == 18:
+            return self.repetition_count
+        if index == 19:
+            return self.history_repetition_counts
         metric_index = self._METRIC_OFFSETS.get(index)
         if metric_index is not None:
             return struct.unpack_from('<d', self.packed_metrics, metric_index * 8)[0]
         raise IndexError(index)
+
+
+def _merge_finalized_game_stats(target, source):
+    """Merge completed game counters while preserving fractional KL sums."""
+    if target is None:
+        target = {
+            key: ({} if isinstance(value, dict) else 0)
+            for key, value in source.items()
+        }
+    for key, value in source.items():
+        if key in {'opponent_source_counts', 'opening_sequence_counts'}:
+            destination = target.setdefault(key, {})
+            for label, count in value.items():
+                destination[label] = int(destination.get(label, 0)) + int(count)
+        elif key == 'opponent_source_results':
+            destination = target.setdefault(key, {})
+            for label, row in value.items():
+                dst = destination.setdefault(
+                    label, {'wins': 0, 'draws': 0, 'losses': 0, 'games': 0}
+                )
+                for field in ('wins', 'draws', 'losses', 'games'):
+                    dst[field] += int(row.get(field, 0) or 0)
+        elif key in {
+            'teacher_cap_kld_selected_sum',
+            'teacher_cap_kld_dropped_sum',
+        }:
+            target[key] = float(target.get(key, 0.0) or 0.0) + float(value or 0.0)
+        else:
+            target[key] = int(target.get(key, 0) or 0) + int(value or 0)
+    return target
 
 
 def _restore_compact_history_tensor(payload, dtype):
@@ -308,8 +410,57 @@ class SelfPlayEngine:
         opponent_source_label="current",
         opponent_models_by_label=None,
         opponent_plan_labels=None,
+        cohort_models=None,
+        cohort_opponent_models_by_label=None,
+        worker_rank=0,
     ):
         rl_cfg = config.get('reinforcement_learning', {})
+        self.search_cohort_count = max(
+            1, int(rl_cfg.get('self_play_search_cohort_count', 1) or 1)
+        )
+        self.search_cohort_mode = str(
+            rl_cfg.get('self_play_search_cohort_mode', 'serialized') or 'serialized'
+        ).strip().lower()
+        if self.search_cohort_mode not in {'serialized', 'concurrent'}:
+            raise ValueError(
+                "reinforcement_learning.self_play_search_cohort_mode must be "
+                "'serialized' or 'concurrent'"
+            )
+        self.per_game_rng_enabled = bool(
+            rl_cfg.get(
+                'self_play_per_game_rng_enabled',
+                self.search_cohort_count > 1,
+            )
+        )
+        if self.search_cohort_count > 1 and not self.per_game_rng_enabled:
+            raise ValueError(
+                "Grouped self-play search requires per-game RNG streams."
+            )
+        self.worker_rank = int(worker_rank)
+        self.teacher_policy_budget_weighting_enabled = bool(
+            rl_cfg.get('self_play_teacher_policy_budget_weighting_enabled', False)
+        )
+        self.teacher_policy_min_budget_ratio = min(
+            1.0,
+            max(0.0, float(rl_cfg.get('self_play_teacher_policy_min_budget_ratio', 0.60))),
+        )
+        self.cap_kl_weighted_fraction = min(
+            1.0,
+            max(0.0, float(rl_cfg.get('self_play_cap_kl_weighted_fraction', 0.0))),
+        )
+        self._root_rng_counter = 0
+        self._search_cohort_pending = 0
+        self._search_cohort_peak_pending = 0
+        self._search_cohort_concurrent_rounds = 0
+        self._search_executor = (
+            ThreadPoolExecutor(
+                max_workers=self.search_cohort_count,
+                thread_name_prefix=f'selfplay-search-{self.worker_rank}',
+            )
+            if self.search_cohort_count > 1
+            and self.search_cohort_mode == 'concurrent'
+            else None
+        )
         self.opening_pool_path = rl_cfg.get('self_play_opening_pool_path')
         if self.opening_pool_path:
             self.opening_lines = load_opening_pool(
@@ -335,26 +486,86 @@ class SelfPlayEngine:
             int(rl_cfg.get('value_phase_endgame_min_fullmove', 40)),
         )
 
-        self.mcts = MultiGameBatchMCTS(model, config, device)
-        self.opponent_models_by_label = {}
-        if isinstance(opponent_models_by_label, dict):
-            for label, opp_model in opponent_models_by_label.items():
-                if opp_model is not None:
-                    self.opponent_models_by_label[str(label)] = opp_model
-        elif opponent_model is not None:
-            self.opponent_models_by_label[self.opponent_source_label] = opponent_model
-        self.opponent_mcts_by_label = {
-            str(label): MultiGameBatchMCTS(opp_model, config, device)
-            for label, opp_model in self.opponent_models_by_label.items()
-            if opp_model is not None
-        }
+        if self.search_cohort_count > 1:
+            if not isinstance(cohort_models, (list, tuple)) or len(cohort_models) != self.search_cohort_count:
+                raise ValueError(
+                    "Grouped self-play requires one isolated inference model per cohort."
+                )
+            learner_models = list(cohort_models)
+            if any(candidate is None for candidate in learner_models):
+                raise ValueError("Every grouped self-play cohort needs an inference model.")
+            if len({id(candidate) for candidate in learner_models}) != len(learner_models):
+                raise ValueError("Each grouped self-play cohort needs an isolated inference model.")
+        else:
+            learner_models = [model]
+        self._learner_models_by_cohort = learner_models
+        self._learner_mcts_by_cohort = [
+            MultiGameBatchMCTS(
+                cohort_model, config, device, search_context='self_play'
+            )
+            for cohort_model in learner_models
+        ]
+        self.mcts = self._learner_mcts_by_cohort[0]
+
+        if self.search_cohort_count > 1 and cohort_opponent_models_by_label is not None:
+            if (
+                not isinstance(cohort_opponent_models_by_label, (list, tuple))
+                or len(cohort_opponent_models_by_label) != self.search_cohort_count
+            ):
+                raise ValueError(
+                    "Grouped self-play requires one opponent model map per cohort."
+                )
+            opponent_model_maps = [
+                {
+                    str(label): candidate
+                    for label, candidate in dict(model_map or {}).items()
+                    if candidate is not None
+                }
+                for model_map in cohort_opponent_models_by_label
+            ]
+            for label in set().union(*(set(row) for row in opponent_model_maps)):
+                candidates = [row.get(label) for row in opponent_model_maps]
+                present = [candidate for candidate in candidates if candidate is not None]
+                if len({id(candidate) for candidate in present}) != len(present):
+                    raise ValueError(
+                        f"Opponent model {label!r} is shared across grouped search cohorts."
+                    )
+        else:
+            first_map = {}
+            if isinstance(opponent_models_by_label, dict):
+                for label, opp_model in opponent_models_by_label.items():
+                    if opp_model is not None:
+                        first_map[str(label)] = opp_model
+            elif opponent_model is not None:
+                first_map[self.opponent_source_label] = opponent_model
+            opponent_model_maps = [first_map]
+            if self.search_cohort_count > 1:
+                raise ValueError(
+                    "Grouped self-play requires isolated opponent model maps per cohort."
+                )
+
+        self._opponent_mcts_by_cohort = [
+            {
+                str(label): MultiGameBatchMCTS(
+                    opp_model, config, device, search_context='self_play'
+                )
+                for label, opp_model in model_map.items()
+            }
+            for model_map in opponent_model_maps
+        ]
+        self.opponent_models_by_label = opponent_model_maps[0]
+        self.opponent_mcts_by_label = self._opponent_mcts_by_cohort[0]
         self.opponent_mcts = next(iter(self.opponent_mcts_by_label.values()), None)
         self.opponent_plan_labels = list(opponent_plan_labels or [])
-        self.history_positions = int(config.get('model', {}).get('history_positions', 0) or 0)
+        self.history_positions = int(self.mcts.history_positions)
         self.share_trees = bool(rl_cfg.get('self_play_share_trees', True))
 
         if device.type == 'cuda':
-            self.model = self.model.to(memory_format=torch.channels_last)
+            self._learner_models_by_cohort = [
+                candidate.to(memory_format=torch.channels_last)
+                for candidate in self._learner_models_by_cohort
+            ]
+            self.model = self._learner_models_by_cohort[0]
 
         self.num_simulations = int(config['reinforcement_learning']['mcts_simulations'])
         self.temp_threshold = config['reinforcement_learning']['mcts_temperature_threshold']
@@ -652,47 +863,17 @@ class SelfPlayEngine:
                 total += float(aggregated.get(f'opponent_mcts_{label}_{metric}', 0.0) or 0.0)
             aggregated[f'mcts_{metric}'] = float(total)
         for metric in (
-            'native_root_selection_calls',
-            'python_root_selection_calls',
             'native_completed_q_calls',
-            'python_completed_q_calls',
             'native_tree_selection_batches',
             'native_tree_backup_batches',
             'native_tree_selected_leaves',
-            'python_tree_selected_leaves',
             'native_tree_import_nodes',
             'native_tree_import_edges',
-            'native_tree_fallbacks',
         ):
             total = int(aggregated.get(f'learner_mcts_{metric}', 0) or 0)
             for label in self.opponent_mcts_by_label.keys():
                 total += int(aggregated.get(f'opponent_mcts_{label}_{metric}', 0) or 0)
             aggregated[f'mcts_{metric}'] = int(total)
-        root_selection_calls = int(aggregated.get('mcts_native_root_selection_calls', 0) or 0)
-        root_selection_calls += int(aggregated.get('mcts_python_root_selection_calls', 0) or 0)
-        aggregated['mcts_native_root_selection_rate'] = (
-            float(aggregated.get('mcts_native_root_selection_calls', 0) or 0)
-            / float(root_selection_calls)
-            if root_selection_calls > 0 else 0.0
-        )
-        completed_q_calls = int(aggregated.get('mcts_native_completed_q_calls', 0) or 0)
-        completed_q_calls += int(aggregated.get('mcts_python_completed_q_calls', 0) or 0)
-        aggregated['mcts_native_completed_q_rate'] = (
-            float(aggregated.get('mcts_native_completed_q_calls', 0) or 0)
-            / float(completed_q_calls)
-            if completed_q_calls > 0 else 0.0
-        )
-        tree_selected_leaves = int(
-            aggregated.get('mcts_native_tree_selected_leaves', 0) or 0
-        )
-        tree_selected_leaves += int(
-            aggregated.get('mcts_python_tree_selected_leaves', 0) or 0
-        )
-        aggregated['mcts_native_tree_selection_rate'] = (
-            float(aggregated.get('mcts_native_tree_selected_leaves', 0) or 0)
-            / float(tree_selected_leaves)
-            if tree_selected_leaves > 0 else 0.0
-        )
         aggregated['average_batch_size'] = float(nn_batch_items / nn_calls) if nn_calls > 0 else 0.0
         aggregated['central_average_batch_size'] = (
             float(central_batch_items / central_requests) if central_requests > 0 else 0.0
@@ -793,7 +974,7 @@ class SelfPlayEngine:
 
     @staticmethod
     def _select_evenly_spaced_candidates(candidates, effective_cap):
-        if effective_cap <= 0 or len(candidates) <= effective_cap:
+        if effective_cap <= 0:
             return list(candidates)
         ordered = sorted(candidates, key=lambda item: int(item['history_idx']))
         positions = np.linspace(0, len(ordered) - 1, num=effective_cap)
@@ -819,6 +1000,105 @@ class SelfPlayEngine:
         selected_lookup = set(selected_history[:effective_cap])
         return [item for item in ordered if int(item['history_idx']) in selected_lookup]
 
+    @staticmethod
+    def _select_quality_aware_candidates(
+        candidates,
+        effective_cap,
+        kl_weighted_fraction,
+        *,
+        rng=None,
+    ):
+        """Retain phase coverage, then spend the configured share on high-KL rows.
+
+        Rows without finite KL, or with a zero policy weight, are not eligible
+        for the weighted share. Any unfilled slots fall back to even coverage
+        over the remaining trajectory. Sampling is without replacement.
+        """
+        if effective_cap <= 0 or len(candidates) <= effective_cap:
+            return list(candidates)
+
+        ordered = sorted(candidates, key=lambda item: int(item['history_idx']))
+        unique = []
+        seen = set()
+        for item in ordered:
+            history_idx = int(item['history_idx'])
+            if history_idx in seen:
+                continue
+            seen.add(history_idx)
+            unique.append(item)
+        if len(unique) <= effective_cap:
+            return unique
+
+        weighted_fraction = min(1.0, max(0.0, float(kl_weighted_fraction)))
+        weighted_slots = int(math.floor(effective_cap * weighted_fraction))
+        coverage_slots = effective_cap - weighted_slots
+        selected = SelfPlayEngine._select_evenly_spaced_candidates(
+            unique,
+            coverage_slots,
+        )
+        selected_ids = {int(item['history_idx']) for item in selected}
+        remaining = [
+            item for item in unique
+            if int(item['history_idx']) not in selected_ids
+        ]
+        weighted_slots = min(weighted_slots, effective_cap - len(selected))
+
+        if weighted_slots > 0:
+            eligible = []
+            for item in remaining:
+                try:
+                    policy_weight = float(item.get('policy_weight', 1.0))
+                    policy_kld = float(item.get('policy_kld', float('nan')))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if (
+                    math.isfinite(policy_weight)
+                    and policy_weight > 0.0
+                    and math.isfinite(policy_kld)
+                    and policy_kld > 0.0
+                ):
+                    eligible.append((item, policy_kld))
+
+            if eligible:
+                raw_weights = np.asarray([value for _, value in eligible], dtype=np.float64)
+                # A small number of extreme rows should not consume the full
+                # quality quota; preserve rank while bounding their leverage.
+                clip = float(np.percentile(raw_weights, 95.0))
+                if math.isfinite(clip) and clip > 0.0:
+                    weights = np.minimum(raw_weights, clip)
+                    total_weight = float(weights.sum())
+                    if math.isfinite(total_weight) and total_weight > 0.0:
+                        weighted_rng = np.random if rng is None else rng
+                        take = min(weighted_slots, len(eligible))
+                        try:
+                            indices = weighted_rng.choice(
+                                len(eligible),
+                                size=take,
+                                replace=False,
+                                p=weights / total_weight,
+                            )
+                            selected.extend(eligible[int(index)][0] for index in np.atleast_1d(indices))
+                        except (ValueError, FloatingPointError):
+                            # A malformed probability vector must not shrink
+                            # replay coverage; the deterministic fallback below
+                            # fills every remaining slot.
+                            pass
+
+        selected_ids = {int(item['history_idx']) for item in selected}
+        remaining = [
+            item for item in unique
+            if int(item['history_idx']) not in selected_ids
+        ]
+        if len(selected) < effective_cap:
+            selected.extend(
+                SelfPlayEngine._select_evenly_spaced_candidates(
+                    remaining,
+                    effective_cap - len(selected),
+                )
+            )
+        selected = sorted(selected, key=lambda item: int(item['history_idx']))
+        return selected[:effective_cap]
+
     def _select_history_indices_to_keep(self, candidates, history_len, is_decisive=False):
         if not candidates:
             return [], 0, 0
@@ -839,10 +1119,16 @@ class SelfPlayEngine:
             selected = filtered
             cap_dropped = 0
         else:
-            # Keep the stored trajectory representative. Search confidence and
-            # tactical salience belong in the target distribution, not in a
-            # second hidden sampling policy layered on top of it.
-            selected = self._select_evenly_spaced_candidates(filtered, effective_cap)
+            if self.cap_kl_weighted_fraction > 0.0:
+                selected = self._select_quality_aware_candidates(
+                    filtered,
+                    effective_cap,
+                    self.cap_kl_weighted_fraction,
+                )
+            else:
+                # Preserve the legacy even-coverage policy when KL selection is
+                # explicitly disabled.
+                selected = self._select_evenly_spaced_candidates(filtered, effective_cap)
             cap_dropped = len(filtered) - len(selected)
 
         selected.sort(key=lambda item: int(item['history_idx']))
@@ -852,9 +1138,19 @@ class SelfPlayEngine:
         candidates = []
         for history_idx, history_entry in enumerate(gs['game_history']):
             importance_score = float(history_entry[4]) if len(history_entry) > 4 else 0.0
+            try:
+                policy_weight = float(history_entry[5]) if len(history_entry) > 5 else 1.0
+            except (TypeError, ValueError, OverflowError):
+                policy_weight = 1.0
+            try:
+                policy_kld = float(history_entry[16]) if len(history_entry) > 16 else float('nan')
+            except (TypeError, ValueError, OverflowError):
+                policy_kld = float('nan')
             candidates.append({
                 'history_idx': history_idx,
                 'importance_score': importance_score,
+                'policy_weight': policy_weight,
+                'policy_kld': policy_kld,
                 'source_code': int(history_entry[6]) if len(history_entry) > 6 else _REPLAY_SOURCE_UNKNOWN,
             })
         return candidates
@@ -886,6 +1182,16 @@ class SelfPlayEngine:
         orig_q = float(history_entry[15]) if len(history_entry) > 15 else float('nan')
         policy_kld = float(history_entry[16]) if len(history_entry) > 16 else float('nan')
         search_visits = int(history_entry[17]) if len(history_entry) > 17 else 0
+        repetition_count = (
+            history_entry[18]
+            if len(history_entry) > 18
+            else None
+        )
+        history_repetition_counts = (
+            tuple(history_entry[19] or ())
+            if len(history_entry) > 19
+            else ()
+        )
         search_budget_assigned = getattr(history_entry, 'search_budget_assigned', None)
         search_simulations_effective = getattr(
             history_entry, 'search_simulations_effective', None
@@ -905,6 +1211,11 @@ class SelfPlayEngine:
             game_ply_index = int(history_idx)
         else:
             game_ply_index = int(game_ply_index)
+
+        reply_action_index = int(getattr(history_entry, 'played_action_index', -1))
+        reply_target_index = int(
+            gs.get('_played_action_indices', {}).get(game_ply_index + 1, -1)
+        )
 
         if outcome == 0.0:
             value = draw_value_target
@@ -933,6 +1244,8 @@ class SelfPlayEngine:
             'value_weight': value_weight,
             'moves_left': moves_left,
             'game_ply_index': game_ply_index,
+            'reply_action_index': reply_action_index,
+            'reply_target_index': reply_target_index,
             'legal_indices': legal_indices,
             'source_code': source_code,
             'fen': fen,
@@ -945,6 +1258,8 @@ class SelfPlayEngine:
             'orig_q': orig_q,
             'policy_kld': policy_kld,
             'search_visits': search_visits,
+            'repetition_count': repetition_count,
+            'history_repetition_counts': history_repetition_counts,
             'search_budget_assigned': search_budget_assigned,
             'search_simulations_effective': search_simulations_effective,
             'search_simulations_fresh': search_simulations_fresh,
@@ -961,6 +1276,45 @@ class SelfPlayEngine:
             history_fens = history_fens[-int(history_positions):]
         else:
             history_fens = []
+
+        if self.mcts._path_dependent_repetition:
+            history_repetition_counts = list(
+                item.get('history_repetition_counts', ()) or ()
+            )
+            if history_positions > 0:
+                history_repetition_counts = history_repetition_counts[-int(history_positions):]
+            else:
+                history_repetition_counts = []
+            if len(history_repetition_counts) != len(history_fens):
+                history_repetition_counts = [None] * len(history_fens)
+
+            encoded_history = []
+            for fen, repetition_count in zip(
+                history_fens,
+                history_repetition_counts,
+            ):
+                cache_key = (fen, repetition_count)
+                encoded = encoded_fen_cache.get(cache_key)
+                if encoded is None:
+                    encoded = self.mcts._encode_history_entry(
+                        fen,
+                        repetition_count=repetition_count,
+                    )
+                    encoded_fen_cache[cache_key] = encoded
+                encoded_history.append(encoded)
+
+            current_repetition_count = item.get('repetition_count')
+            current_board = chess.new_board(current_fen)
+            current_tensor = self.mcts._board_to_tensor_profiled(
+                current_board,
+                repetition_count=current_repetition_count,
+            )
+            return self.mcts._build_history_tensor(
+                current_board,
+                encoded_history,
+                current_tensor=current_tensor,
+                repetition_count=current_repetition_count,
+            )
 
         encoded_history = []
         for fen in history_fens + [current_fen]:
@@ -995,6 +1349,28 @@ class SelfPlayEngine:
             history_len,
             is_decisive=(outcome != 0.0),
         )
+        selected_history_ids = {
+            int(candidate['history_idx']) for candidate in selected_candidates
+        }
+        selected_kld_sum = 0.0
+        selected_kld_count = 0
+        dropped_kld_sum = 0.0
+        dropped_kld_count = 0
+        if self.cap_kl_weighted_fraction > 0.0:
+            for candidate in selection_candidates:
+                kld = float(candidate.get('policy_kld', float('nan')))
+                if not math.isfinite(kld):
+                    continue
+                if int(candidate['history_idx']) in selected_history_ids:
+                    selected_kld_sum += kld
+                    selected_kld_count += 1
+                else:
+                    dropped_kld_sum += kld
+                    dropped_kld_count += 1
+        gs['_teacher_cap_kld_selected_sum'] = selected_kld_sum
+        gs['_teacher_cap_kld_selected_count'] = selected_kld_count
+        gs['_teacher_cap_kld_dropped_sum'] = dropped_kld_sum
+        gs['_teacher_cap_kld_dropped_count'] = dropped_kld_count
         encoded_fen_cache = {}
 
         for candidate in selected_candidates:
@@ -1042,6 +1418,8 @@ class SelfPlayEngine:
                 item.get('search_simulations_effective'),
                 item.get('search_simulations_fresh'),
                 item.get('search_visits_inherited_credit'),
+                int(item.get('reply_action_index', -1)),
+                int(item.get('reply_target_index', -1)),
             ))
         if self.profile_enabled:
             self._profile_add('policy_target_postgame_time', time.perf_counter() - postgame_t0)
@@ -1118,30 +1496,40 @@ class SelfPlayEngine:
         return None
 
     def _clear_game_search_state(self, gs):
-        tree_key = gs.get('_native_tree_key', id(gs.get('board')))
-        self.mcts.release_native_tree(tree_key)
-        opponent_mcts = gs.get('opponent_mcts')
-        if opponent_mcts is not None:
-            opponent_mcts.release_native_tree(tree_key)
-        gs['root'] = None
-        gs['opponent_root'] = None
-        gs['_root_synced'] = False
-        gs['_opponent_root_synced'] = False
+        for session_key in ('_search_session', '_opponent_search_session'):
+            session = gs.get(session_key)
+            if session is not None:
+                session.clear()
 
     @staticmethod
-    def _advance_search_root(root, move):
-        if root is None:
-            return None, False
-        edge_idx = root.edges._get_move_index(move) if root.edges is not None else None
-        child = (
-            root.edges.nodes[int(edge_idx)]
-            if edge_idx is not None and int(edge_idx) < len(root.edges.nodes)
-            else None
-        )
-        if child is None:
-            return None, False
-        _ = child.board
-        return child.detach_as_root(), True
+    def _close_game_search_sessions(gs):
+        for session_key in ('_search_session', '_opponent_search_session'):
+            session = gs.get(session_key)
+            if session is not None:
+                session.close()
+                gs[session_key] = None
+
+    @staticmethod
+    def _advance_game_search_sessions(gs, move):
+        board = gs['board']
+        known = bool(gs.get('position_history_complete', True))
+        for session_key, history_key in (
+            ('_search_session', 'board_history'),
+            (
+                '_opponent_search_session',
+                'opponent_board_history',
+            ),
+        ):
+            session = gs.get(session_key)
+            if session is None:
+                continue
+            session.advance(
+                move,
+                board=board,
+                board_history=gs[history_key],
+                position_counts=gs.get('position_counts'),
+                repetition_known=known,
+            )
 
     def _maybe_finish_with_syzygy(self, gs, board):
         if self.syzygy is None or chess.is_game_over(board, claim_draw=False):
@@ -1201,10 +1589,39 @@ class SelfPlayEngine:
             if move is None or move not in chess.legal_moves(board):
                 break
 
-            gs['board_history'].append(self.mcts._encode_history_entry(board))
+            repetition_count = _game_repetition_count_before_current(gs, board)
+            gs['_played_action_indices'][int(gs['move_count'])] = int(
+                self.mcts.encode_move_index(move, board)
+            )
+            gs['board_history'].append(
+                self.mcts._encode_history_entry(
+                    board,
+                    repetition_count=repetition_count,
+                )
+            )
+            opponent_mcts = gs.get('opponent_mcts')
+            opponent_history = gs.get('opponent_board_history')
+            if (
+                opponent_mcts is not None
+                and opponent_history is not gs['board_history']
+            ):
+                gs['opponent_board_history'].append(
+                    opponent_mcts._encode_history_entry(
+                        board,
+                        repetition_count=repetition_count,
+                    )
+                )
             gs.setdefault('fen_history', []).append(chess.board_fen(board))
+            gs.setdefault('repetition_history', []).append(repetition_count)
             self._trim_history_cache(gs['board_history'])
+            self._trim_history_cache(
+                gs.get('opponent_board_history', []),
+                history_positions=(
+                    opponent_mcts.history_positions if opponent_mcts is not None else 0
+                ),
+            )
             self._trim_history_cache(gs['fen_history'])
+            self._trim_history_cache(gs['repetition_history'])
             chess.apply_move(board, move)
             if len(gs['_opening_sequence']) < _OPENING_DIVERSITY_SEQUENCE_PLIES:
                 gs['_opening_sequence'].append(move.uci())
@@ -1217,9 +1634,16 @@ class SelfPlayEngine:
                 break
         gs['_opening_prefix_plies'] = applied_plies
 
-    def _trim_history_cache(self, history):
+    def _trim_history_cache(self, history, history_positions=None):
         """Keep only entries that can still affect the model input or replay row."""
-        limit = max(0, int(self.history_positions))
+        limit = max(
+            0,
+            int(
+                self.history_positions
+                if history_positions is None
+                else history_positions
+            ),
+        )
         if limit == 0:
             history.clear()
         elif len(history) > limit:
@@ -1254,6 +1678,10 @@ class SelfPlayEngine:
         total_decisive_length_sum = 0
         total_curriculum_dropped_positions = 0
         total_cap_dropped_positions = 0
+        total_teacher_cap_kld_selected_sum = 0.0
+        total_teacher_cap_kld_selected_count = 0
+        total_teacher_cap_kld_dropped_sum = 0.0
+        total_teacher_cap_kld_dropped_count = 0
         total_resigned_games = 0
         total_syzygy_ended_games = 0
         total_syzygy_probe_positions = 0
@@ -1364,6 +1792,18 @@ class SelfPlayEngine:
         total_decisive_length_sum += int(batch_stats.get('decisive_length_sum', 0))
         total_curriculum_dropped_positions += int(batch_stats.get('curriculum_dropped_positions', 0))
         total_cap_dropped_positions += int(batch_stats.get('cap_dropped_positions', 0))
+        total_teacher_cap_kld_selected_sum += float(
+            batch_stats.get('teacher_cap_kld_selected_sum', 0.0) or 0.0
+        )
+        total_teacher_cap_kld_selected_count += int(
+            batch_stats.get('teacher_cap_kld_selected_count', 0) or 0
+        )
+        total_teacher_cap_kld_dropped_sum += float(
+            batch_stats.get('teacher_cap_kld_dropped_sum', 0.0) or 0.0
+        )
+        total_teacher_cap_kld_dropped_count += int(
+            batch_stats.get('teacher_cap_kld_dropped_count', 0) or 0
+        )
         total_resigned_games += int(batch_stats.get('resigned_games', 0))
         total_syzygy_ended_games += int(batch_stats.get('syzygy_ended_games', 0))
         total_syzygy_probe_positions += int(batch_stats.get('syzygy_probe_positions', 0))
@@ -1530,6 +1970,20 @@ class SelfPlayEngine:
             'decisive_length_sum': int(total_decisive_length_sum),
             'curriculum_dropped_positions': int(total_curriculum_dropped_positions),
             'cap_dropped_positions': int(total_cap_dropped_positions),
+            'teacher_cap_selected_policy_kld_mean': (
+                total_teacher_cap_kld_selected_sum / total_teacher_cap_kld_selected_count
+                if total_teacher_cap_kld_selected_count > 0 else None
+            ),
+            'teacher_cap_dropped_policy_kld_mean': (
+                total_teacher_cap_kld_dropped_sum / total_teacher_cap_kld_dropped_count
+                if total_teacher_cap_kld_dropped_count > 0 else None
+            ),
+            'teacher_cap_selected_policy_kld_count': int(
+                total_teacher_cap_kld_selected_count
+            ),
+            'teacher_cap_dropped_policy_kld_count': int(
+                total_teacher_cap_kld_dropped_count
+            ),
             'resigned_games': int(total_resigned_games),
             'syzygy_ended_games': int(total_syzygy_ended_games),
             'syzygy_probe_positions': int(total_syzygy_probe_positions),
@@ -1807,6 +2261,10 @@ class SelfPlayEngine:
             'decisive_length_sum': 0,
             'curriculum_dropped_positions': 0,
             'cap_dropped_positions': 0,
+            'teacher_cap_kld_selected_sum': 0.0,
+            'teacher_cap_kld_selected_count': 0,
+            'teacher_cap_kld_dropped_sum': 0.0,
+            'teacher_cap_kld_dropped_count': 0,
             'hard_start_games': 0,
             'opening_prefix_sampled_games': 0,
             'opening_prefix_games': 0,
@@ -1910,6 +2368,13 @@ class SelfPlayEngine:
             )
             stats['curriculum_dropped_positions'] += curriculum_dropped
             stats['cap_dropped_positions'] += cap_dropped
+            for key in (
+                'teacher_cap_kld_selected_sum',
+                'teacher_cap_kld_selected_count',
+                'teacher_cap_kld_dropped_sum',
+                'teacher_cap_kld_dropped_count',
+            ):
+                stats[key] += gs.get(f'_{key}', 0)
 
         return positions, game_lengths, stats
 
@@ -1943,25 +2408,7 @@ class SelfPlayEngine:
         finalized_game_stats = None
 
         def _merge_finalized_stats(target, source):
-            if target is None:
-                target = {
-                    key: ({} if isinstance(value, dict) else 0)
-                    for key, value in source.items()
-                }
-            for key, value in source.items():
-                if key in {'opponent_source_counts', 'opening_sequence_counts'}:
-                    for label, count in value.items():
-                        target[key][label] = int(target[key].get(label, 0)) + int(count)
-                elif key == 'opponent_source_results':
-                    for label, row in value.items():
-                        dst = target[key].setdefault(
-                            label, {'wins': 0, 'draws': 0, 'losses': 0, 'games': 0}
-                        )
-                        for field in ('wins', 'draws', 'losses', 'games'):
-                            dst[field] += int(row.get(field, 0) or 0)
-                else:
-                    target[key] += int(value or 0)
-            return target
+            return _merge_finalized_game_stats(target, source)
 
         def _flush_completed_games(force=False):
             nonlocal finalized_game_stats
@@ -2007,17 +2454,70 @@ class SelfPlayEngine:
                 if isinstance(candidate, dict) and candidate.get('fen'):
                     hard_start = candidate
             initial_board = chess.new_board(hard_start.get('fen')) if hard_start else chess.new_board()
-            hard_history_fens = list((hard_start or {}).get('history_fens', []) or [])[-self.history_positions:]
+            opponent_history_positions = int(
+                opponent_mcts.history_positions if opponent_mcts is not None else 0
+            )
+            max_history_positions = max(
+                self.history_positions,
+                opponent_history_positions,
+            )
+            all_hard_history_fens = list(
+                (hard_start or {}).get('history_fens', []) or []
+            )
+            if max_history_positions > 0:
+                all_hard_history_fens = all_hard_history_fens[-max_history_positions:]
+            else:
+                all_hard_history_fens = []
             if hard_start:
                 position_counts = _hard_start_position_counts(hard_start, initial_board)
             else:
                 position_counts = {_board_position_key(initial_board): 1}
-            encoded_hard_history = []
-            for history_fen in hard_history_fens:
-                try:
-                    encoded_hard_history.append(self.mcts._encode_history_entry(chess.new_board(history_fen)))
-                except Exception:
-                    continue
+            position_history_complete = bool(
+                not hard_start
+                or 'position_history_uci' in hard_start
+                or int(initial_board.halfmove_clock) == 0
+            )
+            hard_history_repetition_counts = _hard_start_history_repetition_counts(
+                hard_start,
+                initial_board,
+                all_hard_history_fens,
+            )
+            def _encode_hard_history(search_mcts):
+                depth = int(search_mcts.history_positions)
+                if depth <= 0:
+                    return []
+                history_fens = all_hard_history_fens[-depth:]
+                repetition_counts = hard_history_repetition_counts[-len(history_fens):]
+                return [
+                    search_mcts._encode_history_entry(
+                        chess.new_board(history_fen),
+                        repetition_count=repetition_count,
+                    )
+                    for history_fen, repetition_count in zip(
+                        history_fens,
+                        repetition_counts,
+                    )
+                ]
+
+            encoded_hard_history = _encode_hard_history(self.mcts)
+            share_history_cache = bool(
+                opponent_mcts is not None
+                and self.mcts.input_encoder_id == opponent_mcts.input_encoder_id
+                and self.history_positions == opponent_history_positions
+            )
+            encoded_opponent_history = (
+                encoded_hard_history
+                if share_history_cache
+                else _encode_hard_history(opponent_mcts)
+                if opponent_mcts is not None
+                else []
+            )
+            learner_session = SearchSession(self.mcts, tree_key=object())
+            opponent_session = (
+                SearchSession(opponent_mcts, tree_key=object())
+                if opponent_mcts is not None
+                else None
+            )
             fen_parts = chess.board_fen(initial_board).split()
             try:
                 fullmove = max(1, int(fen_parts[5]))
@@ -2027,12 +2527,13 @@ class SelfPlayEngine:
             gs = {
                 'board': initial_board,
                 'board_history': encoded_hard_history,
-                'fen_history': hard_history_fens,
+                'opponent_board_history': encoded_opponent_history,
+                'fen_history': all_hard_history_fens[-self.history_positions:] if self.history_positions > 0 else [],
+                'repetition_history': hard_history_repetition_counts[-self.history_positions:] if self.history_positions > 0 else [],
                 'position_counts': position_counts,
-                'root': None,
-                '_root_synced': False,
-                'opponent_root': None,
-                '_opponent_root_synced': False,
+                'position_history_complete': position_history_complete,
+                '_search_session': learner_session,
+                '_opponent_search_session': opponent_session,
                 'game_history': [],
                 'move_count': initial_ply,
                 'done': False,
@@ -2059,8 +2560,8 @@ class SelfPlayEngine:
                 '_opening_sequence': [],
                 '_opening_prefix_sampled': False,
                 '_opening_prefix_plies': 0,
+                '_played_action_indices': {},
                 '_archive_id': int((hard_start or {}).get('archive_id', -1)),
-                '_native_tree_key': id(initial_board),
                 '_stream_job_id': game_spec.get('job_id'),
                 # The global dispatcher id is stable across workers for this
                 # iteration. Replay combines it with insertion iteration, so
@@ -2106,6 +2607,7 @@ class SelfPlayEngine:
                     if not gs.get('_finalized_for_batch', False):
                         gs['_finalized_for_batch'] = True
                         completed_game_states.append(gs)
+                        self._close_game_search_sessions(gs)
                         _flush_completed_games()
                 else:
                     active.append(gs)
@@ -2330,22 +2832,27 @@ class SelfPlayEngine:
 
             visit_counts_by_index = {}
 
-            def _run_search_for_indices(indices, mcts_ref, root_key, synced_key):
+            def _run_search_for_indices(indices, mcts_ref, history_key, session_key):
                 if not indices:
                     return
                 group_states = []
                 for i in indices:
                     gs = game_states[i]
-                    group_states.append([
+                    session = gs.get(session_key)
+                    if session is None:
+                        raise RuntimeError(
+                            f"Missing search session {session_key!r} for active self-play game"
+                        )
+                    repetition_known = bool(
+                        gs.get('position_history_complete', True)
+                    )
+                    group_states.append(session.make_state(
                         gs['board'],
-                        gs.get(root_key),
-                        bool(gs.get(synced_key, False)),
-                        gs['board_history'],
-                        int(gs.get('move_count', 0) or 0),
-                        gs.get('position_counts'),
-                        None,
-                        gs['_native_tree_key'],
-                    ])
+                        board_history=gs[history_key],
+                        position_counts=gs.get('position_counts'),
+                        repetition_known=repetition_known,
+                        simulation_budget_override=None,
+                    ))
                 visit_counts_list_group, search_metadata_group = mcts_ref.search_many(
                     group_states,
                     num_simulations=self.num_simulations,
@@ -2359,8 +2866,8 @@ class SelfPlayEngine:
                     search_metadata_group,
                 ):
                     gs = game_states[gs_idx]
-                    gs[root_key] = local_state[1]
-                    gs[synced_key] = bool(local_state[2])
+                    session = gs[session_key]
+                    session.commit(local_state)
                     visit_counts_by_index[gs_idx] = (visit_counts, search_metadata)
                     used = int(search_metadata.get('simulations_used', 0)) if isinstance(search_metadata, dict) else 0
                     search_stats['sim_used'] += used
@@ -2434,14 +2941,29 @@ class SelfPlayEngine:
                             search_stats['difficulty_budget_cross_sum'] += difficulty * float(budget)
                             search_stats['budget_sq_sum'] += float(budget) * float(budget)
             if not self.opponent_mcts_by_label:
-                _run_search_for_indices(active_indices, self.mcts, 'root', '_root_synced')
+                _run_search_for_indices(
+                    active_indices,
+                    self.mcts,
+                    'board_history',
+                    '_search_session',
+                )
             else:
-                _run_search_for_indices(learner_indices, self.mcts, 'root', '_root_synced')
+                _run_search_for_indices(
+                    learner_indices,
+                    self.mcts,
+                    'board_history',
+                    '_search_session',
+                )
                 for label, indices in grouped_opponent_indices.items():
                     opponent_mcts = self.opponent_mcts_by_label.get(label)
                     if opponent_mcts is None:
                         continue
-                    _run_search_for_indices(indices, opponent_mcts, 'opponent_root', '_opponent_root_synced')
+                    _run_search_for_indices(
+                        indices,
+                        opponent_mcts,
+                        'opponent_board_history',
+                        '_opponent_search_session',
+                    )
             for idx in active_indices:
                 gs = game_states[idx]
                 board = gs['board']
@@ -2456,9 +2978,13 @@ class SelfPlayEngine:
                     temperature = 0.0
                 learner_turn = bool(gs.get('_learner_turn_cache', True))
                 game_opponent_mcts = gs.get('opponent_mcts')
-                root_key = 'root' if learner_turn or game_opponent_mcts is None else 'opponent_root'
-                synced_key = '_root_synced' if learner_turn or game_opponent_mcts is None else '_opponent_root_synced'
-                root = gs.get(root_key)
+                session_key = (
+                    '_search_session'
+                    if learner_turn or game_opponent_mcts is None
+                    else '_opponent_search_session'
+                )
+                search_session = gs.get(session_key)
+                root = search_session.root if search_session is not None else None
                 adjudication_t0 = time.perf_counter() if self.profile_enabled else None
                 adjudicated_result = self._maybe_adjudicate_game(gs, root, board)
                 if self.profile_enabled:
@@ -2543,26 +3069,57 @@ class SelfPlayEngine:
                         # legal indices are exactly the current board's legal
                         # mask.  Reusing them avoids regenerating legal moves
                         # and remapping every move for replay storage.
-                        _, cached_legal_indices = root.get_legal_moves_and_indices()
+                        if self.mcts.input_encoder_id == 'planes_history_v2':
+                            cached_legal_indices = self.mcts._encode_legal_indices_native(
+                                [root],
+                                [root.get_legal_moves()],
+                            )[0]
+                        else:
+                            _, cached_legal_indices = root.get_legal_moves_and_indices()
                         legal_indices_full = torch.from_numpy(
                             cached_legal_indices.astype(np.int16, copy=False)
                         )
                     else:
-                        legal_indices_full = torch.tensor(
-                            [move_to_index(legal_move, board) for legal_move in chess.legal_moves(board)],
-                            dtype=torch.int16,
-                        )
+                        legal_moves = chess.legal_moves(board)
+                        if self.mcts.input_encoder_id == 'planes_history_v2':
+                            native_indices = self.mcts.encode_legal_move_indices(
+                                board,
+                                legal_moves,
+                            )
+                            legal_indices_full = torch.from_numpy(
+                                native_indices.astype(np.int16, copy=False)
+                            )
+                        else:
+                            legal_indices_full = torch.tensor(
+                                [move_to_index(legal_move, board) for legal_move in legal_moves],
+                                dtype=torch.int16,
+                            )
                     history_count = len(gs['board_history'])
                     # The active replay cap is deliberately evenly spaced and
                     # training is game-balanced, so importance ranking is not a
                     # sampling input. The compact history sequence exposes the
                     # legacy constant slot to postgame replay construction.
-                    # Every completed Gumbel root is one policy example. Its
-                    # uncertainty is already encoded by the soft improved-policy
-                    # target, so confidence must not scale CE a second time.
+                    # Policy weight comes from completed effective visits when
+                    # budget-based teacher weighting is active. The assigned
+                    # budget alone is not evidence that the search completed.
                     search_changed_top, search_q_delta = (
                         _search_correction_metadata(search_metadata)
                     )
+                    policy_weight = 1.0
+                    if self.teacher_policy_budget_weighting_enabled:
+                        effective_simulations = (
+                            search_metadata.get('simulations_used')
+                            if isinstance(search_metadata, dict)
+                            else None
+                        )
+                        budget_weight = teacher_policy_weight_from_effective_simulations(
+                            effective_simulations,
+                            nominal_simulations=self.num_simulations,
+                            min_budget_ratio=self.teacher_policy_min_budget_ratio,
+                        )
+                        if budget_weight is not None:
+                            policy_weight = float(budget_weight)
+                    weak_teacher_target = policy_weight <= 0.0
                     replay_source_code = _replay_source_code(
                         learner_turn,
                         game_opponent_mcts,
@@ -2581,32 +3138,52 @@ class SelfPlayEngine:
                         policy_indices=policy_indices,
                         policy_values=policy_values,
                         turn=board.turn,
+                        policy_weight=policy_weight,
                         source_code=replay_source_code,
                         legal_indices=legal_indices_full,
                         fen=chess.board_fen(board),
                         root_q=(
                             float(replay_search_metadata.get('root_value'))
-                            if replay_search_metadata.get('root_value') is not None
+                            if (
+                                not weak_teacher_target
+                                and replay_search_metadata.get('root_value') is not None
+                            )
                             else float('nan')
                         ),
                         history_fens=tuple(
                             gs.get('fen_history', [])[-self.history_positions:]
                         ),
+                        repetition_count=_game_repetition_count_before_current(gs, board),
+                        history_repetition_counts=tuple(
+                            gs.get('repetition_history', [])[-self.history_positions:]
+                        ),
+                        played_action_index=int(
+                            self.mcts.encode_move_index(move, board, root=root)
+                        ),
                         search_changed_top=search_changed_top,
                         search_q_delta=search_q_delta,
                         best_q=(
                             float(replay_search_metadata.get('best_q'))
-                            if replay_search_metadata.get('best_q') is not None
+                            if (
+                                not weak_teacher_target
+                                and replay_search_metadata.get('best_q') is not None
+                            )
                             else float('nan')
                         ),
                         played_q=(
                             float(replay_search_metadata.get('played_q'))
-                            if replay_search_metadata.get('played_q') is not None
+                            if (
+                                not weak_teacher_target
+                                and replay_search_metadata.get('played_q') is not None
+                            )
                             else float('nan')
                         ),
                         orig_q=(
                             float(replay_search_metadata.get('orig_q'))
-                            if replay_search_metadata.get('orig_q') is not None
+                            if (
+                                not weak_teacher_target
+                                and replay_search_metadata.get('orig_q') is not None
+                            )
                             else float('nan')
                         ),
                         policy_kld=(
@@ -2636,10 +3213,40 @@ class SelfPlayEngine:
 
                 # Update history BEFORE making the move
                 # Store cached tensors for both POVs to avoid repeated FEN parse + tensor rebuild.
-                gs['board_history'].append(self.mcts._encode_history_entry(board))
+                repetition_count = _game_repetition_count_before_current(gs, board)
+                gs['_played_action_indices'][int(gs['move_count'])] = int(
+                    self.mcts.encode_move_index(move, board, root=root)
+                )
+                gs['board_history'].append(
+                    self.mcts._encode_history_entry(
+                        board,
+                        repetition_count=repetition_count,
+                    )
+                )
+                game_opponent_mcts = gs.get('opponent_mcts')
+                if (
+                    game_opponent_mcts is not None
+                    and gs.get('opponent_board_history') is not gs['board_history']
+                ):
+                    gs['opponent_board_history'].append(
+                        game_opponent_mcts._encode_history_entry(
+                            board,
+                            repetition_count=repetition_count,
+                        )
+                    )
                 gs.setdefault('fen_history', []).append(chess.board_fen(board))
+                gs.setdefault('repetition_history', []).append(repetition_count)
                 self._trim_history_cache(gs['board_history'])
+                self._trim_history_cache(
+                    gs.get('opponent_board_history', []),
+                    history_positions=(
+                        game_opponent_mcts.history_positions
+                        if game_opponent_mcts is not None
+                        else 0
+                    ),
+                )
                 self._trim_history_cache(gs['fen_history'])
+                self._trim_history_cache(gs['repetition_history'])
 
                 if (
                     not gs.get('_hard_start', False)
@@ -2647,28 +3254,17 @@ class SelfPlayEngine:
                 ):
                     gs['_opening_sequence'].append(move.uci())
 
-                # Keep both side-specific MCTS trees synchronized with the
-                # actual game line. Mixed-opponent self-play otherwise starts
-                # every move from a fresh root and produces noisier targets.
-                if self.share_trees or gs['has_frozen_opponent']:
-                    root_keys = [('root', '_root_synced')]
-                    if gs['has_frozen_opponent']:
-                        # Different networks must retain independent trees: their
-                        # priors and Q values are not interchangeable.
-                        root_keys.append(('opponent_root', '_opponent_root_synced'))
-                    for candidate_root_key, candidate_synced_key in root_keys:
-                        next_root, next_synced = self._advance_search_root(
-                            gs.get(candidate_root_key),
-                            move,
-                        )
-                        gs[candidate_root_key] = next_root
-                        gs[candidate_synced_key] = next_synced
-                else:
+                # Preserve the explicit no-sharing mode. Frozen opponents have
+                # separate model sessions and both must observe every actual ply.
+                keep_model_trees = self.share_trees or gs['has_frozen_opponent']
+                if not keep_model_trees:
                     self._clear_game_search_state(gs)
 
                 chess.apply_move(board, move)
                 gs['move_count'] += 1
                 _record_position_count(gs['position_counts'], board)
+                if keep_model_trees:
+                    self._advance_game_search_sessions(gs, move)
 
                 forced_game_over = chess.is_game_over(board, claim_draw=False)
                 auto_claim_draw = self._should_auto_claim_draw(board, gs['move_count'])
@@ -2976,6 +3572,18 @@ class SelfPlayEngine:
             'decisive_length_sum': int(decisive_length_sum),
             'curriculum_dropped_positions': int(curriculum_dropped_positions),
             'cap_dropped_positions': int(cap_dropped_positions),
+            'teacher_cap_kld_selected_sum': float(
+                finalized_game_stats.get('teacher_cap_kld_selected_sum', 0.0) or 0.0
+            ),
+            'teacher_cap_kld_selected_count': int(
+                finalized_game_stats.get('teacher_cap_kld_selected_count', 0) or 0
+            ),
+            'teacher_cap_kld_dropped_sum': float(
+                finalized_game_stats.get('teacher_cap_kld_dropped_sum', 0.0) or 0.0
+            ),
+            'teacher_cap_kld_dropped_count': int(
+                finalized_game_stats.get('teacher_cap_kld_dropped_count', 0) or 0
+            ),
             'opponent_source': source_label,
             'opponent_source_counts': opponent_source_counts,
             'opponent_source_results': opponent_source_results,

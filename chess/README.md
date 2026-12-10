@@ -46,8 +46,10 @@ Pozostałe wejścia:
 ```powershell
 python .\chess\scripts\eval_elo.py       # ocena checkpointów vs Stockfish
 python .\chess\scripts\list_models.py    # checkpointy i metadane
-python .\chess\scripts\uci_engine.py     # adapter UCI
+python .\chess\scripts\uci_engine.py     # adapter UCI; add --warmup to prime batch-1 before first readyok
 ```
+
+Warmup, checkpoint and CUDA Graph lifetime are described in [inference warmup](docs/inference_warmup.md).
 
 ## Jak działa model
 
@@ -68,11 +70,13 @@ Wejście zawiera bieżącą pozycję, historię pozycji oraz metadane szachowe (
 
 ### IL — Imitation Learning
 
-`train_il.py` buduje dane binarne i cache z PGN, a potem trenuje model w mixed precision. Najlepszy checkpoint jest wybierany przez monitor walidacyjny; SWA tworzy dodatkowy, uśredniony checkpoint. Ustawienia treningu są w `chess/config/default.yaml`, a przygotowanie danych w `chess/config/data.yaml`.
+`train_il.py` przygotowuje dane z PGN i trenuje model w mixed precision. Najlepszy checkpoint jest wybierany przez monitor walidacyjny. Ustawienia treningu są w `chess/config/default.yaml`.
+
+Wybierz model parametrem `--architecture`, np. `python .\chess\scripts\train_il.py --architecture nested_cnn_v10`. Modele IL odczytują ten sam wersjonowany zbiór z targetami polityki i WDL. Każdy model koduje wejście zgodnie ze swoją specyfikacją. Domyślna epoka pobiera do 17 mln pozycji treningowych, a stała walidacja do 3 mln. Wspólny sampler uwzględnia soft policy, jakość, różnorodność i postęp wyliczany z predykcji już dostępnych podczas treningu. Po pierwszych aktualizacjach różne modele mogą wybierać różne próbki z tej samej puli. Checkpoint zapisuje identyfikator zbioru i stan samplera.
 
 Najważniejsze artefakty:
 
-- `chess/models/best_model_il.pt` — najlepszy checkpoint IL,
+- `chess/models/best_model_v10_il.pt` — najlepszy checkpoint IL dla V10,
 - `chess/models/IL/` — checkpointy etapowe i stany do resume,
 - `chess/logs/csv/il_training_*.csv` — pełne metryki,
 - `chess/logs/il_training_*.png` — wykres generowany po treningu.
@@ -100,6 +104,12 @@ Poniższe obrazy są zapisanymi artefaktami konkretnych zakończonych runów, pr
 Run obejmuje 42 epoki modelu o 3.13 mln parametrów i 8 blokach. Najlepszy punkt walidacyjny miał `val loss = 2.0950`, `policy top-1 = 65.31%` i `value MAE = 0.3084`; dashboard raportuje także MCTS Elo `2015` dla najlepszego checkpointu.
 
 ![IL training progress](docs/training/il-v9.9b.png)
+
+### IL — v10
+
+Trening objął 50 epok modelu o 4.31 mln parametrów i 8 blokach. W ostatniej epoce model osiągnął najniższą łączną stratę walidacyjną (`2.0738`), `policy top-1 = 65.56%` i `value MAE = 0.3080`. Do końcowego pomiaru Elo względem Stockfisha użyto checkpointu z 47. epoki, wybranego przez monitor `value_aware`. Uzyskał on szacowane `1947` Elo dla samej sieci oraz `2796`, `2818` i `2879` Elo dla MCTS przy odpowiednio 96, 192 i 384 symulacjach.
+
+![Przebieg treningu IL v10](docs/training/IL_v10.png)
 
 ### RL — rl62
 
@@ -130,12 +140,18 @@ Pokazuje throughput self-play, czas etapów iteracji, skład opóźnienia centra
 - **Replay i policy target shape** — czy replay pozostaje świeży i zróżnicowany, a targety MCTS zachowują sensowną ostrość.
 - **positions/s i completed MCTS visits/s** — przepustowość generowania danych; latency central inference pomaga odróżnić problem GPU, kolejkowania lub workerów.
 
+## Wyniki eksperymentów
+
+- [Wyniki potwierdzone i zachowane](docs/experiments.md)
+- [Wyniki negatywne i nierozstrzygnięte](docs/experiments_unsuccessful.md)
+
 ## Konfiguracja i katalogi
 
 ```text
 chess/
 ├── config/
-│   ├── default.yaml          # IL, RL, MCTS, hardware i central inference
+│   ├── default.yaml          # IL, hardware i central inference
+│   ├── search.yaml           # RL i MCTS
 │   ├── data.yaml             # PGN, preprocessing, cache i sampling
 │   ├── evaluation.yaml       # play, logging i Elo
 │   └── models/se_cnn_v9.yaml # profil architektury
@@ -154,10 +170,20 @@ chess/
 └── logs/                     # bieżące CSV/PNG, ignorowane przez Git
 ```
 
-`load_project_config()` scala trzy pliki konfiguracji projektu. Do pojedynczego eksperymentu można podać dodatkowy YAML jako override bez kopiowania pełnej konfiguracji.
+`load_project_config()` scala cztery pliki konfiguracji projektu. Do pojedynczego eksperymentu można podać dodatkowy YAML jako override bez kopiowania pełnej konfiguracji.
 
 ## Dane i cache
 
-Skrypt pobierający PGN zapisuje rozpakowane partie w `chess/data/`; archiwa tymczasowe są w `chess/data/_archives/nikonoel/`. `data.yaml` dzieli ustawienia według kosztu zmiany: część parametrów przebudowuje binarny dataset, część tylko indeksy/cache, a sampling epoki może zmieniać się bez pełnego preprocessingu.
+Skrypt pobierający PGN zapisuje rozpakowane partie w `chess/data/`. Archiwa tymczasowe są w `chess/data/_archives/nikonoel/`. Ustawienia wspólnego przygotowania danych są w `data.il_dataset`, a budżet puli w `data.sampling`. Ekstrakcja zapisuje półruchy przyjętych partii w shardach źródłowych. Przy tych samych źródłach i ustawieniach modele współdzielą `dataset_id`, pulę i walidację. Po dodaniu archiwum istniejące shardy są ponownie wykorzystywane.
+
+Podczas budowy terminal pokazuje paski postępu dla ekstrakcji PGN, przygotowania puli i otwarcia loadera. Skanowanie raportuje rzeczywistą liczbę przetworzonych rekordów. Sortowania bez licznika postępu pokazują zakończenie operacji. Po przekierowaniu wyjścia do pliku każdy etap zapisuje początek i koniec. `data.il_dataset.workers: auto` dobiera procesy ekstrakcji do dostępnych CPU i liczby oczekujących zadań. Duże, regularne PGN-y są dzielone na zakresy zaczynające się na granicach partii. Do wspólnej kolejki FIFO trafia po jednej części z każdego pliku w każdej rundzie, więc kilka PGN może być przetwarzanych równolegle. Wyniki są scalane w kolejności z pliku. Gotowe shardy są używane ponownie. GPU zaczyna pracę na danych po otwarciu loadera.
+
+`data.il_dataset.memory_budget_gib` domyślnie wynosi 8. Planer budowy dobiera do budżetu liczbę aktywnych wątków, rozmiar partycji agregacji i rozmiar bloku odtwarzającego kolejność kandydatów. `data.il_dataset.curation_workers: auto` dopuszcza dostępne CPU w granicach limitów etapów. Wartość liczbowa dodatkowo ogranicza równoległość. Te ustawienia pozostawiają `dataset_id` i liczebności zbioru bez zmian. System operacyjny osobno zarządza pamięcią podręczną plików mapowanych.
+
+Selekcja zapisuje duże indeksy kandydatów w plikach mapowanych i scala wybrane pozycje blokami. Agregacja zapisuje Policy i WDL do plików partycji podczas wspólnego skanu obserwacji w każdym splicie. Liczniki są lokalne dla partycji, a końcowe tablice powstają w kolejności kandydatów. Budowa potrzebuje dodatkowego miejsca na SSD w katalogu datasetu. Po przerwaniu ponowna budowa z tymi samymi źródłami i ustawieniami może wykorzystać zatwierdzone etapy i partycje.
+
+`epoch_positions` określa nominalną liczbę próbek treningowych w epoce, a `validation_positions` limit stałej walidacji. W trybie `data.sampling.pool_mode: auto` cel puli wynosi `ceil(epoch_positions * max(1, imitation_learning.epochs / target_mean_exposure))`. Przy 17 mln próbek, 50 epokach i `target_mean_exposure: 4.0` daje to 212,5 mln pozycji (12,5×). Faktyczną pulę ogranicza rozmiar dostępnego zbioru po filtracji. Średnia 4× dotyczy całej puli, a liczba ekspozycji poszczególnych pozycji zależy od samplera.
+
+Liczbowy `data.sampling.pool_factor` pozwala wybrać stały mnożnik. Podanie `data.il_dataset.dataset_id` otwiera konkretną zapisaną pulę również wtedy, gdy kolejny bieg ma inną liczbę epok. Trening wznowiony z checkpointu wspólnego pipeline'u wraca do przypisanej puli i odtwarza stan samplera. `max_games_per_source` umożliwia małe próby na początku każdego PGN. Starsze override'y z kluczem `data.v10_dataset` są nadal odczytywane.
 
 Cache kompilacji i natywnego MCTS trafia do `chess/.cache/` i jest ignorowany przez Git.

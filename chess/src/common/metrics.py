@@ -9,6 +9,58 @@ import torch.nn.functional as F
 import numpy as np
 
 
+def _metric_values_to_host(scalars, vectors=()):
+    """Read metric reductions on CPU, packing CUDA values by device and dtype."""
+    scalar_values = [None] * len(scalars)
+    vector_values = [None] * len(vectors)
+    grouped = {}
+
+    def _collect(kind, index, value):
+        value = value.detach()
+        flat = value.reshape(-1)
+        if value.device.type == 'cpu':
+            if kind == 'scalar':
+                scalar_values[index] = value.item()
+            else:
+                vector_values[index] = flat.tolist()
+            return
+        key = (value.device, value.dtype)
+        grouped.setdefault(key, []).append((kind, index, flat))
+
+    for index, value in enumerate(scalars):
+        _collect('scalar', index, value)
+    for index, value in enumerate(vectors):
+        _collect('vector', index, value)
+
+    for entries in grouped.values():
+        parts = [entry[2] for entry in entries]
+        packed = parts[0] if len(parts) == 1 else torch.cat(parts)
+        host_values = packed.cpu().tolist()
+        offset = 0
+        for kind, index, part in entries:
+            end = offset + int(part.numel())
+            result = host_values[offset:end]
+            if kind == 'scalar':
+                scalar_values[index] = result[0]
+            else:
+                vector_values[index] = result
+            offset = end
+
+    return scalar_values, vector_values
+
+
+def _apply_metric_accumulations(updates, vectors=()):
+    scalar_values, vector_values = _metric_values_to_host(
+        [update[2] for update in updates], vectors=vectors
+    )
+    for (container, key, _), value in zip(updates, scalar_values):
+        if isinstance(container, dict):
+            container[key] += value
+        else:
+            setattr(container, key, getattr(container, key) + value)
+    return vector_values
+
+
 class MetricsCalculator:
     """
     Calculate comprehensive training metrics
@@ -131,6 +183,7 @@ class MetricsCalculator:
         self.soft_policy_mass_min = 1.0
         self.soft_target_count = 0
 
+    @torch.no_grad()
     def update_soft_target_stats(self, occurrence_count=None, sample_weight=None, policy_mass_kept=None):
         if occurrence_count is None:
             return
@@ -138,21 +191,32 @@ class MetricsCalculator:
         n = int(counts.numel())
         if n <= 0:
             return
-        self.soft_occurrence_sum += counts.sum().item()
-        self.soft_occurrence_max = max(self.soft_occurrence_max, counts.max().item())
+        scalars = [counts.sum(), counts.max()]
         if sample_weight is not None:
             weights = sample_weight.detach().float().reshape(-1)
-            self.soft_sample_weight_sum += weights.sum().item()
+            scalars.append(weights.sum())
         else:
-            self.soft_sample_weight_sum += float(n)
+            weights = None
         if policy_mass_kept is not None:
             mass = policy_mass_kept.detach().float().reshape(-1)
-            self.soft_policy_mass_sum += mass.sum().item()
-            self.soft_policy_mass_min = min(self.soft_policy_mass_min, mass.min().item())
+            scalars.extend((mass.sum(), mass.min()))
+        else:
+            mass = None
+
+        values, _ = _metric_values_to_host(scalars)
+        self.soft_occurrence_sum += values[0]
+        self.soft_occurrence_max = max(self.soft_occurrence_max, values[1])
+        weight_index = 2 if weights is not None else None
+        self.soft_sample_weight_sum += values[weight_index] if weight_index is not None else float(n)
+        mass_index = 2 + int(weights is not None)
+        if mass is not None:
+            self.soft_policy_mass_sum += values[mass_index]
+            self.soft_policy_mass_min = min(self.soft_policy_mass_min, values[mass_index + 1])
         else:
             self.soft_policy_mass_sum += float(n)
         self.soft_target_count += n
 
+    @torch.no_grad()
     def update_value_phase_loss(self, value_pred, target_value=None, target_wdl=None,
                                 move_indices=None, sample_weight=None,
                                 value_phase_opening_max=12, value_phase_endgame_min=40):
@@ -193,16 +257,26 @@ class MetricsCalculator:
             ),
             'endgame': phase_move_indices >= float(value_phase_endgame_min),
         }
+        pending = []
+        phase_names = []
         for phase_name, phase_mask in phase_masks.items():
-            if not bool(phase_mask.any().item()):
+            phase_rows = phase_mask.nonzero(as_tuple=True)[0]
+            if phase_rows.numel() == 0:
                 continue
-            phase_weights = weights[phase_mask]
-            weight_sum = phase_weights.sum().item()
+            phase_names.append(phase_name)
+            phase_weights = weights.index_select(0, phase_rows)
+            pending.append((self.value_phase_wdl_ce_weight, phase_name, phase_weights.sum()))
+            phase_losses = losses.index_select(0, phase_rows)
+            pending.append((self.value_phase_wdl_ce_sum, phase_name, (phase_losses * phase_weights).sum()))
+        values, _ = _metric_values_to_host([entry[2] for entry in pending])
+        for index, phase_name in enumerate(phase_names):
+            weight_sum = values[index * 2]
             if weight_sum <= 0.0:
                 continue
-            self.value_phase_wdl_ce_sum[phase_name] += (losses[phase_mask] * phase_weights).sum().item()
             self.value_phase_wdl_ce_weight[phase_name] += weight_sum
+            self.value_phase_wdl_ce_sum[phase_name] += values[index * 2 + 1]
 
+    @torch.no_grad()
     def update_moves_left_metrics(self, pred_moves_left_log, target_moves_left_log=None,
                                   target_moves_left=None, move_indices=None,
                                   total_moves=None, sample_weight=None,
@@ -235,43 +309,55 @@ class MetricsCalculator:
         else:
             weights = torch.ones_like(abs_error)
 
-        weight_sum = weights.sum().item()
+        pending = [weights.sum(), (abs_error * weights).sum(), (log_losses * weights).sum()]
+        phase_names = []
+        phase_masks = {}
+        if move_indices is not None:
+            if move_indices.dim() > 1:
+                move_indices = move_indices.squeeze(-1)
+            phase_move_indices = move_indices.to(device=device, dtype=torch.float32)
+            phase_masks = {
+                'opening': phase_move_indices <= float(value_phase_opening_max),
+                'middlegame': (
+                    (phase_move_indices > float(value_phase_opening_max))
+                    & (phase_move_indices < float(value_phase_endgame_min))
+                ),
+                'endgame': phase_move_indices >= float(value_phase_endgame_min),
+            }
+            for phase_name, phase_mask in phase_masks.items():
+                phase_rows = phase_mask.nonzero(as_tuple=True)[0]
+                if phase_rows.numel() == 0:
+                    continue
+                phase_names.append(phase_name)
+                phase_weights = weights.index_select(0, phase_rows)
+                phase_abs_error = abs_error.index_select(0, phase_rows)
+                phase_log_losses = log_losses.index_select(0, phase_rows)
+                pending.extend((
+                    phase_weights.sum(),
+                    (phase_abs_error * phase_weights).sum(),
+                    (phase_log_losses * phase_weights).sum(),
+                ))
+
+        values, _ = _metric_values_to_host(pending)
+        weight_sum = values[0]
         if weight_sum <= 0.0:
             return
-        self.moves_left_abs_error_sum += (abs_error * weights).sum().item()
+        self.moves_left_abs_error_sum += values[1]
         self.moves_left_weight_sum += weight_sum
-        self.moves_left_loss_sum += (log_losses * weights).sum().item()
+        self.moves_left_loss_sum += values[2]
         self.moves_left_loss_weight_sum += weight_sum
 
-        if move_indices is None:
-            return
-        if move_indices.dim() > 1:
-            move_indices = move_indices.squeeze(-1)
-        phase_move_indices = move_indices.to(device=device, dtype=torch.float32)
-        phase_masks = {
-            'opening': phase_move_indices <= float(value_phase_opening_max),
-            'middlegame': (
-                (phase_move_indices > float(value_phase_opening_max))
-                & (phase_move_indices < float(value_phase_endgame_min))
-            ),
-            'endgame': phase_move_indices >= float(value_phase_endgame_min),
-        }
-        for phase_name, phase_mask in phase_masks.items():
-            if not bool(phase_mask.any().item()):
-                continue
-            phase_weights = weights[phase_mask]
-            phase_weight_sum = phase_weights.sum().item()
+        for index, phase_name in enumerate(phase_names):
+            base = 3 + index * 3
+            phase_weight_sum = values[base]
             if phase_weight_sum <= 0.0:
                 continue
-            self.moves_left_phase_abs_error_sum[phase_name] += (
-                abs_error[phase_mask] * phase_weights
-            ).sum().item()
+            self.moves_left_phase_abs_error_sum[phase_name] += values[base + 1]
             self.moves_left_phase_weight_sum[phase_name] += phase_weight_sum
-            self.moves_left_phase_loss_sum[phase_name] += (
-                log_losses[phase_mask] * phase_weights
-            ).sum().item()
+            self.moves_left_phase_loss_sum[phase_name] += values[base + 2]
             self.moves_left_phase_loss_weight_sum[phase_name] += phase_weight_sum
     
+    @torch.no_grad()
     def update(self, policy_pred, value_pred, target_move, target_value, legal_moves_mask=None,
                move_indices=None, total_moves=None, value_weight_min=0.1,
                value_weight_min_total_moves=40, value_max_moves=200,
@@ -291,6 +377,8 @@ class MetricsCalculator:
         """
         batch_size = policy_pred.size(0)
         self.total_samples += batch_size
+        pending_metrics = []
+        legal_coverage_tensors = []
         
         # Convert policy scores to probabilities only for confidence/coverage.
         # Top-k is invariant to logits vs log-probabilities.
@@ -322,12 +410,17 @@ class MetricsCalculator:
                 legal_top2[:, 0] - legal_top2[:, 1]
                 if legal_top2.size(1) > 1 else legal_top2[:, 0]
             )
-            self.policy_entropy_sum += legal_entropy.sum().item()
-            self.policy_top1_prob_sum += legal_top1_prob.sum().item()
+            legal_entropy_sum = legal_entropy.sum()
+            pending_metrics.extend((
+                (self, 'policy_entropy_sum', legal_entropy_sum),
+                (self, 'policy_top1_prob_sum', legal_top1_prob.sum()),
+            ))
             self.policy_entropy_count += int(legal_entropy.numel())
-            self.policy_legal_entropy_sum += legal_entropy.sum().item()
-            self.policy_legal_top1_prob_sum += legal_top1_prob.sum().item()
-            self.policy_legal_top1_margin_sum += legal_margin.sum().item()
+            pending_metrics.extend((
+                (self, 'policy_legal_entropy_sum', legal_entropy_sum),
+                (self, 'policy_legal_top1_prob_sum', legal_top1_prob.sum()),
+                (self, 'policy_legal_top1_margin_sum', legal_margin.sum()),
+            ))
             self.policy_legal_entropy_count += int(legal_entropy.numel())
             if topk < 5:
                 pad = torch.full(
@@ -348,23 +441,34 @@ class MetricsCalculator:
                     dtype=top5_indices.dtype,
                 )
                 top5_indices = torch.cat([top5_indices, pad], dim=1)
-            full_probs = torch.softmax(policy_pred.float(), dim=1)
+            # The float32 logits path already built this exact softmax above.
+            if policy_is_logits and policy_pred.dtype == torch.float32:
+                full_probs = policy_probs
+            else:
+                full_probs = torch.softmax(policy_pred.float(), dim=1)
             full_entropy = -(full_probs * full_probs.clamp_min(1.0e-12).log()).sum(dim=1)
             full_top1_prob = full_probs.max(dim=1).values
-            self.policy_entropy_sum += full_entropy.sum().item()
-            self.policy_top1_prob_sum += full_top1_prob.sum().item()
+            pending_metrics.extend((
+                (self, 'policy_entropy_sum', full_entropy.sum()),
+                (self, 'policy_top1_prob_sum', full_top1_prob.sum()),
+            ))
             self.policy_entropy_count += int(full_entropy.numel())
+            confidence_max_probs = (
+                full_top1_prob
+                if policy_is_logits and policy_pred.dtype == torch.float32
+                else None
+            )
+        if legal_indices is not None:
+            confidence_max_probs = None
         
         # Check if target is in top-k
         target_expanded = target_move.unsqueeze(1).expand_as(top5_indices)
         
-        top1_correct = (top5_indices[:, 0] == target_move).float().sum().item()
-        top3_correct = (top5_indices[:, :3] == target_expanded[:, :3]).any(dim=1).float().sum().item()
-        top5_correct = (top5_indices == target_expanded).any(dim=1).float().sum().item()
-        
-        self.policy_top1_correct += top1_correct
-        self.policy_top3_correct += top3_correct
-        self.policy_top5_correct += top5_correct
+        pending_metrics.extend((
+            (self, 'policy_top1_correct', (top5_indices[:, 0] == target_move).float().sum()),
+            (self, 'policy_top3_correct', (top5_indices[:, :3] == target_expanded[:, :3]).any(dim=1).float().sum()),
+            (self, 'policy_top5_correct', (top5_indices == target_expanded).any(dim=1).float().sum()),
+        ))
 
         if target_policy_indices is not None and target_policy_values is not None:
             target_policy_indices = target_policy_indices.to(device=policy_pred.device, dtype=torch.long)
@@ -382,8 +486,10 @@ class MetricsCalculator:
             target_mass = target_mass / target_mass.sum(dim=1, keepdim=True).clamp_min(1.0e-8)
             target_entropy = -(target_mass * target_mass.clamp_min(1.0e-12).log()).sum(dim=1)
             target_top1_mass = target_mass.max(dim=1).values
-            self.policy_target_entropy_sum += target_entropy.sum().item()
-            self.policy_target_top1_mass_sum += target_top1_mass.sum().item()
+            pending_metrics.extend((
+                (self, 'policy_target_entropy_sum', target_entropy.sum()),
+                (self, 'policy_target_top1_mass_sum', target_top1_mass.sum()),
+            ))
             self.policy_target_entropy_count += int(target_entropy.numel())
 
             if self.expensive_policy_diagnostics:
@@ -400,10 +506,13 @@ class MetricsCalculator:
                     support_top2[:, 0],
                 )
                 valid_support_rows = valid_targets.any(dim=1)
-                if bool(valid_support_rows.any().item()):
-                    self.policy_target_support_top1_prob_sum += support_top1_prob[valid_support_rows].sum().item()
-                    self.policy_target_support_top1_margin_sum += support_margin[valid_support_rows].sum().item()
-                    self.policy_target_support_count += int(valid_support_rows.sum().item())
+                support_rows = valid_support_rows.nonzero(as_tuple=True)[0]
+                if support_rows.numel() > 0:
+                    pending_metrics.extend((
+                        (self, 'policy_target_support_top1_prob_sum', support_top1_prob.index_select(0, support_rows).sum()),
+                        (self, 'policy_target_support_top1_margin_sum', support_margin.index_select(0, support_rows).sum()),
+                    ))
+                    self.policy_target_support_count += support_rows.numel()
 
             def _mass_in_top(k):
                 matches = target_policy_indices.unsqueeze(1) == top5_indices[:, :k].unsqueeze(2)
@@ -413,9 +522,11 @@ class MetricsCalculator:
             mass_top1 = _mass_in_top(1)
             mass_top3 = _mass_in_top(3)
             mass_top5 = _mass_in_top(5)
-            self.policy_target_mass_top1_sum += mass_top1.sum().item()
-            self.policy_target_mass_top3_sum += mass_top3.sum().item()
-            self.policy_target_mass_top5_sum += mass_top5.sum().item()
+            pending_metrics.extend((
+                (self, 'policy_target_mass_top1_sum', mass_top1.sum()),
+                (self, 'policy_target_mass_top3_sum', mass_top3.sum()),
+                (self, 'policy_target_mass_top5_sum', mass_top5.sum()),
+            ))
             self.policy_target_mass_count += int(mass_top1.numel())
         
         # ============================================================
@@ -452,16 +563,16 @@ class MetricsCalculator:
                 target_classes[(target_value >= -0.9) & (target_value <= 0.9)] = 1
                 wdl_ce = F.cross_entropy(value_pred.float(), target_classes, reduction='none')
             pred_classes = torch.argmax(value_pred, dim=1)
-            self.value_wdl_correct += (pred_classes == target_classes).sum().item()
+            pending_metrics.append((self, 'value_wdl_correct', (pred_classes == target_classes).sum()))
             self.value_wdl_total += target_classes.numel()
-            self.value_wdl_ce_sum += wdl_ce.sum().item()
+            pending_metrics.append((self, 'value_wdl_ce_sum', wdl_ce.sum()))
         else:
             # Legacy scalar format
             value_scalar = value_pred.squeeze()
         
         value_mae = torch.abs(value_scalar - target_value)
         # ⚡ Running sum instead of list (avoids GPU→CPU sync per batch)
-        self.value_abs_error_sum += value_mae.sum().item()
+        pending_metrics.append((self, 'value_abs_error_sum', value_mae.sum()))
         self.value_abs_error_count += value_mae.numel()
         
         # Phase diagnostics (optional). These do not weight the value loss.
@@ -478,28 +589,39 @@ class MetricsCalculator:
                 'endgame': phase_move_indices >= float(value_phase_endgame_min),
             }
             for phase_name, phase_mask in phase_masks.items():
-                count = int(phase_mask.sum().item())
+                phase_rows = phase_mask.nonzero(as_tuple=True)[0]
+                count = phase_rows.numel()
                 if count <= 0:
                     continue
-                phase_errors = value_mae[phase_mask]
-                self.value_phase_abs_error_sum[phase_name] += phase_errors.sum().item()
+                phase_errors = value_mae.index_select(0, phase_rows)
+                pending_metrics.extend((
+                    (self.value_phase_abs_error_sum, phase_name, phase_errors.sum()),
+                ))
                 self.value_phase_abs_error_count[phase_name] += count
-                phase_pred = value_scalar[phase_mask].float()
-                phase_target = target_value[phase_mask].float()
-                self.value_phase_pred_sum[phase_name] += phase_pred.sum().item()
-                self.value_phase_pred_sq_sum[phase_name] += (phase_pred * phase_pred).sum().item()
-                self.value_phase_target_sum[phase_name] += phase_target.sum().item()
-                self.value_phase_target_sq_sum[phase_name] += (phase_target * phase_target).sum().item()
+                phase_pred = value_scalar.index_select(0, phase_rows).float()
+                phase_target = target_value.index_select(0, phase_rows).float()
+                pending_metrics.extend((
+                    (self.value_phase_pred_sum, phase_name, phase_pred.sum()),
+                    (self.value_phase_pred_sq_sum, phase_name, (phase_pred * phase_pred).sum()),
+                    (self.value_phase_target_sum, phase_name, phase_target.sum()),
+                    (self.value_phase_target_sq_sum, phase_name, (phase_target * phase_target).sum()),
+                ))
         
         # ============================================================
         # PREDICTION CONFIDENCE
         # ============================================================
         
         # Max probability (confidence in best move)
-        max_probs = policy_probs.max(dim=1)[0]
+        max_probs = (
+            confidence_max_probs
+            if confidence_max_probs is not None
+            else policy_probs.max(dim=1)[0]
+        )
         # ⚡ Running sums for mean + std (avoids GPU→CPU sync per batch)
-        self.confidence_sum += max_probs.sum().item()
-        self.confidence_sq_sum += (max_probs * max_probs).sum().item()
+        pending_metrics.extend((
+            (self, 'confidence_sum', max_probs.sum()),
+            (self, 'confidence_sq_sum', (max_probs * max_probs).sum()),
+        ))
         self.confidence_count += max_probs.numel()
         
         # ============================================================
@@ -509,7 +631,13 @@ class MetricsCalculator:
         if legal_moves_mask is not None:
             # Sum of probability mass on legal moves
             legal_prob_sum = (policy_probs * legal_moves_mask).sum(dim=1)
-            self.legal_coverages.extend(legal_prob_sum.cpu().tolist())
+            legal_coverage_tensors.append(legal_prob_sum)
+
+        coverage_values = _apply_metric_accumulations(
+            pending_metrics, vectors=legal_coverage_tensors
+        )
+        if coverage_values:
+            self.legal_coverages.extend(coverage_values[0])
     
     def compute(self):
         """
@@ -639,6 +767,7 @@ class MetricsCalculator:
         return metrics
 
 
+@torch.no_grad()
 def compute_batch_metrics(policy_pred, value_pred, target_move, target_value, target_wdl=None):
     """
     Compute metrics for a single batch (lightweight version)
@@ -654,14 +783,16 @@ def compute_batch_metrics(policy_pred, value_pred, target_move, target_value, ta
     """
     batch_size = policy_pred.size(0)
     
+    metric_tensors = []
+
     # Top-1 accuracy
     _, top1_pred = policy_pred.max(dim=1)
-    top1_acc = (top1_pred == target_move).float().mean().item()
+    metric_tensors.append((top1_pred == target_move).float().mean())
     
     # Top-3 accuracy
     _, top3_indices = torch.topk(policy_pred, k=3, dim=1)
     target_expanded = target_move.unsqueeze(1).expand_as(top3_indices)
-    top3_acc = (top3_indices == target_expanded).any(dim=1).float().mean().item()
+    metric_tensors.append((top3_indices == target_expanded).any(dim=1).float().mean())
     
     # Value MAE - handle WDL
     if value_pred.dim() == 2 and value_pred.size(1) == 3:
@@ -678,15 +809,15 @@ def compute_batch_metrics(policy_pred, value_pred, target_move, target_value, ta
             target_dist = target_dist / target_dist.sum(dim=1, keepdim=True).clamp_min(1.0e-8)
             target_classes = torch.argmax(target_dist, dim=1)
             log_probs = F.log_softmax(value_pred.float(), dim=1)
-            wdl_ce = -(target_dist.to(log_probs.dtype) * log_probs).sum(dim=1).mean().item()
+            wdl_ce = -(target_dist.to(log_probs.dtype) * log_probs).sum(dim=1).mean()
         else:
             target_classes = torch.zeros_like(target_value, dtype=torch.long)
             target_classes[target_value > 0.9] = 0
             target_classes[target_value < -0.9] = 2
             target_classes[(target_value >= -0.9) & (target_value <= 0.9)] = 1
-            wdl_ce = F.cross_entropy(value_pred, target_classes).item()
+            wdl_ce = F.cross_entropy(value_pred, target_classes)
         pred_classes = torch.argmax(value_pred, dim=1)
-        wdl_acc = (pred_classes == target_classes).float().mean().item()
+        wdl_acc = (pred_classes == target_classes).float().mean()
     else:
         value_scalar = value_pred.squeeze()
         wdl_acc = 0.0
@@ -694,11 +825,19 @@ def compute_batch_metrics(policy_pred, value_pred, target_move, target_value, ta
     
     target_value = target_value.reshape(-1)
     
-    value_mae = torch.abs(value_scalar - target_value).mean().item()
+    value_mae = torch.abs(value_scalar - target_value).mean()
     
     # Confidence
     policy_probs = torch.exp(policy_pred)
-    avg_confidence = policy_probs.max(dim=1)[0].mean().item()
+    avg_confidence = policy_probs.max(dim=1)[0].mean()
+
+    metric_tensors.extend((value_mae, avg_confidence))
+    if isinstance(wdl_acc, torch.Tensor):
+        metric_tensors.extend((wdl_acc, wdl_ce))
+    metric_values, _ = _metric_values_to_host(metric_tensors)
+    top1_acc, top3_acc, value_mae, avg_confidence = metric_values[:4]
+    if len(metric_values) > 4:
+        wdl_acc, wdl_ce = metric_values[4:]
     
     return {
         'policy_top1_acc': top1_acc,

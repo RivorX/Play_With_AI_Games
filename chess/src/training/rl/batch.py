@@ -32,6 +32,8 @@ class ReplayBatch:
     search_simulations_effective: torch.Tensor
     search_simulations_fresh: torch.Tensor
     search_visits_inherited_credit: torch.Tensor
+    reply_action_indices: torch.Tensor
+    reply_targets: torch.Tensor
 
     @classmethod
     def from_tuple(cls, batch: Sequence[torch.Tensor]) -> "ReplayBatch":
@@ -39,21 +41,20 @@ class ReplayBatch:
         if isinstance(batch, cls):
             return batch
         if len(batch) >= 18:
-            fields = list(batch[:18])
-            fields.extend(list(batch[18:22]))
-            fields.extend([None] * (22 - len(fields)))
+            fields = list(batch[:24])
+            fields.extend([None] * (24 - len(fields)))
         elif len(batch) >= 13:
-            fields = list(batch[:13]) + [None] * 5
+            fields = list(batch[:13]) + [None] * 11
         elif len(batch) >= 11:
-            fields = list(batch[:11]) + [None] * 7
+            fields = list(batch[:11]) + [None] * 13
         elif len(batch) >= 10:
-            fields = list(batch[:10]) + [None] * 8
+            fields = list(batch[:10]) + [None] * 14
         elif len(batch) >= 8:
             # Older batches use sparse policy support as their legal support.
-            fields = list(batch[:8]) + [None] * 10
+            fields = list(batch[:8]) + [None] * 16
             fields[8:10] = fields[1], fields[3]
         elif len(batch) >= 7:
-            fields = list(batch[:7]) + [None] * 11
+            fields = list(batch[:7]) + [None] * 17
             fields[7] = torch.full_like(fields[4], -1.0, dtype=torch.float32)
             fields[8:10] = fields[1], fields[3]
         else:
@@ -66,10 +67,10 @@ class ReplayBatch:
                 boards, policy_indices, policy_values, policy_mask, value_targets,
                 policy_sample_weights, value_sample_weights, moves_left_targets,
                 policy_indices, policy_mask,
-            ] + [None] * 8
+            ] + [None] * 10
 
-        if len(fields) < 22:
-            fields.extend([None] * (22 - len(fields)))
+        if len(fields) < 24:
+            fields.extend([None] * (24 - len(fields)))
 
         value_targets = fields[4]
         policy_sample_weights = fields[5]
@@ -86,6 +87,8 @@ class ReplayBatch:
             (19, policy_sample_weights, -1, torch.int32),
             (20, policy_sample_weights, -1, torch.int32),
             (21, policy_sample_weights, -1, torch.int32),
+            (22, policy_sample_weights, -1, torch.int16),
+            (23, policy_sample_weights, -1, torch.int16),
         )
         for index, template, fill_value, dtype in defaults:
             if fields[index] is None:

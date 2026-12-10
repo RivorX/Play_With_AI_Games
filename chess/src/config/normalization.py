@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import math
+from numbers import Integral, Real
 
 
 def _with_defaults(defaults, values):
@@ -14,6 +16,15 @@ def _with_defaults(defaults, values):
         else:
             result[key] = deepcopy(value)
     return result
+
+
+def _validate_drop_path_rate(value, path):
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f'{path} must be a finite numeric value in [0, 1)')
+    rate = float(value)
+    if not math.isfinite(rate) or not 0.0 <= rate < 1.0:
+        raise ValueError(f'{path} must be a finite numeric value in [0, 1)')
+    return rate
 
 
 # The YAML is grouped by the pipeline stage that owns each knob.  Runtime code
@@ -98,17 +109,13 @@ _AUTO_TUNE_DEFAULTS = {
 }
 
 _IL_DEFAULTS = {
+    'dataloader_num_workers': 2,
+    'drop_path_rate': 0.05,
     'lr_plateau_patience': 'auto',
     'lr_plateau_factor': 0.7,
     'lr_plateau_min_scale': 0.35,
     'lr_plateau_cooldown': 1,
     'lr_plateau_reset_patience': True,
-    'swa_auto_min_epoch': 36,
-    'swa_anneal_epochs': 5,
-    'swa_min_updates_before_stop': 8,
-    'swa_lr_ratio': 0.08,
-    'swa_lr_max': 0.00012,
-    'swa_bn_refresh_max_batches': 512,
 }
 
 _HARDWARE_DEFAULTS = {
@@ -156,18 +163,31 @@ _CENTRAL_INFERENCE_DEFAULTS = {
     'stall_warning_s': 15,
     'load_timeout_s': 300,
     'use_compile': True,
-    # Fixed compile buckets make cuDNN autotuning stable.  On the RTX 5060 Ti
-    # paired 192-simulation self-play improved played positions/s by ~1.4%
-    # and reduced descriptor queue wait by ~9.5%; the one-time warmup is
-    # amortized by the persistent inference server.
-    'cudnn_benchmark': True,
+    # Eager central models can run one batch-1 forward during model loading.
+    # This primes eager kernels before the first request, at explicit startup
+    # cost; compiled models already warm every configured compile bucket.
+    'eager_warmup_on_load': False,
+    # Central batch sizes vary, so autotuning's new-shape cost outweighs
+    # steady-state gains by default. Users may explicitly enable it.
+    'cudnn_benchmark': False,
     'sync_timing': False,
 }
 
 _PLAY_DEFAULTS = {
+    # Minimum time a completed move remains visible in the local play screen.
+    # This is consumed only by the GUI turn worker, never by match/eval workers.
+    'min_visible_move_seconds': 1.0,
     'match_workers': 'auto',
     'match_batch_games': 'auto',
-    'match_max_moves': 220,
+    # Auto uses the already-loaded in-process models for a one-worker match;
+    # central GPU batching remains available when multiple MCTS workers help.
+    'match_central_inference': 'auto',
+    # Play sessions are short-lived, so cold torch.compile warmup is usually
+    # slower than eager startup. Set true only when the process/cache is warm.
+    'match_central_inference_compile': False,
+    # None means GUI matches end only on a legal chess result. Set a positive
+    # ply count explicitly for short diagnostic matches.
+    'match_max_moves': None,
 }
 
 _LOGGING_DEFAULTS = {
@@ -223,6 +243,7 @@ _ELO_DEFAULTS = {
     'nn_eval_adaptive_target_standard_error': 30.0,
     'nn_eval_adaptive_min_games_for_se_stop': 128,
     'mcts_eval_workers': 0,
+    'mcts_timed_parallel_games': 4,
     'mcts_eval_simulations': 192,
     'final_mcts_profile_multipliers': [0.5, 1.0, 2.0],
     'il_eval_every': 2,
@@ -263,19 +284,28 @@ _RL_SECTION_PREFIXES = {
 
 _RL_KEY_ALIASES = {
     'self_play.max_batch_games_per_worker': 'max_batch_games_per_worker',
+    'search.search_efficiency_feedback_enabled': 'mcts_search_efficiency_feedback_enabled',
+    'self_play.teacher_policy_budget_weighting_enabled': 'self_play_teacher_policy_budget_weighting_enabled',
+    'self_play.teacher_policy_min_budget_ratio': 'self_play_teacher_policy_min_budget_ratio',
+    'self_play.cap_kl_weighted_fraction': 'self_play_cap_kl_weighted_fraction',
     'self_play.syzygy_paths': 'syzygy_paths',
+    'self_play.syzygy_auto_download_enabled': 'syzygy_auto_download_enabled',
     'losses.policy': 'policy_loss_weight',
     'losses.value': 'value_loss_weight',
     'losses.value_scalar_aux': 'value_scalar_aux_loss_weight',
     'losses.value_search_consistency': 'value_search_consistency_loss_weight',
     'losses.moves_left': 'moves_left_loss_weight',
     'losses.search_q': 'search_q_loss_weight',
+    'losses.policy_surprise_weight': 'policy_surprise_weight',
 }
 
 
-# Stable implementation choices intentionally hidden from YAML. They keep the
-# staged presentation small while preserving the exact current RL behavior.
+# Stable implementation defaults. Public loss settings are also declared in
+# the grouped YAML and normalized here for flat/legacy configs.
 _RL_DEFAULTS = {
+    'drop_path_rate': 0.02,
+    # Optional loss-side KL attention is disabled when cap retention already uses KL.
+    'policy_surprise_weight': 0.0,
     # Self-play/search runtime.
     'self_play_worker_cap_multiplier': 1.7, 'self_play_torch_threads': 1,
     'self_play_history_fp16': True, 'self_play_central_inference_enabled': True,
@@ -283,9 +313,12 @@ _RL_DEFAULTS = {
     'self_play_compile_lock_timeout_s': 900, 'self_play_save_every_games': 1,
     'self_play_auto_claim_draw': True, 'self_play_claim_repetition_after_moves': 64,
     'self_play_claim_draw_after_moves': 120, 'syzygy_enabled': True,
-    'syzygy_auto_download_enabled': True, 'self_play_progress_interval_games': 5,
+    'syzygy_auto_download_enabled': False, 'self_play_progress_interval_games': 5,
     'self_play_opening_diversity_enabled': True,
     'self_play_opening_pool_path': None, 'self_play_opening_pool_sha256': None,
+    'self_play_teacher_policy_budget_weighting_enabled': False,
+    'self_play_teacher_policy_min_budget_ratio': 0.60,
+    'self_play_cap_kl_weighted_fraction': 0.0,
     # A bounded archive-start share improves value-target independence without
     # replacing the normal initial-position distribution.
     'self_play_hard_start_fraction': 0.20, 'self_play_hard_start_min_age': 1,
@@ -295,10 +328,9 @@ _RL_DEFAULTS = {
     'search_control_enabled': True, 'search_control_archive_capacity': 800,
     'search_control_min_archive_size': 16, 'search_control_rank_alpha': 0.50,
     'search_control_ema_alpha': 0.50,
-    # Reanalyse is a small freshness budget, not a second self-play phase. It
-    # must not replace normal 192-sim targets with a cheaper search target.
-    'replay_reanalyse_enabled': True, 'replay_reanalyse_interval': 4,
-    'replay_reanalyse_fraction': 0.02, 'replay_reanalyse_max_positions': 64,
+    # Refresh a bounded cohort of stale replay targets using standard search.
+    'replay_reanalyse_enabled': True, 'replay_reanalyse_interval': 1,
+    'replay_reanalyse_fraction': 0.005, 'replay_reanalyse_max_positions': 512,
     'replay_reanalyse_min_age': 2, 'replay_reanalyse_min_staleness': 2,
     'replay_reanalyse_max_refreshes': 2, 'replay_reanalyse_simulations': 192,
     'replay_reanalyse_batch_positions': 16,
@@ -308,8 +340,19 @@ _RL_DEFAULTS = {
     'self_play_device': 'cuda', 'self_play_worker_auto_multiplier': 0.75,
     'max_batch_games_per_worker': 48,
     'self_play_randomize_learner_color': True, 'self_play_store_frozen_best_positions': False,
+    'mcts_algorithm': 'gumbel',
+    'mcts_dynamic_budget_strategy': 'feedback',
+    'mcts_search_efficiency_feedback_enabled': True,
+    'mcts_gumbel_root_schedule': 'standard',
+    'mcts_gumbel_reuse_q_scale': 'fresh',
     'mcts_gumbel_c_scale': 0.10, 'mcts_gumbel_q_range_floor': 0.25,
+    # Exponent 1 preserves the historical linear Q-growth exactly. Values
+    # below 1 soften only the visit-driven growth after the knee.
+    'mcts_gumbel_q_scale_visit_knee': 256.0,
+    'mcts_gumbel_q_scale_visit_exponent': 1.0,
     'mcts_gumbel_target_temperature': 0.95,
+    'mcts_single_root_batch_cap': 0,
+    'mcts_local_cuda_graph_forward': None,
     'mcts_reuse_tree': True, 'mcts_tree_reuse_visit_credit_enabled': True,
     'mcts_cache_history_tensors': True,
     'mcts_temperature': 0.0, 'mcts_temperature_threshold': 0,
@@ -353,7 +396,8 @@ _RL_DEFAULTS = {
     'promotion_stat_gate_enabled': True, 'promotion_stat_gate_z': 1.645,
     'actor_guard_confidence_z': 1.28,
     'promotion_score_lower_bound_min': 0.50, 'promotion_require_anchor_non_regression': False,
-    'promotion_no_mcts_gate_enabled': True, 'promotion_no_mcts_score_rate_min': 0.48,
+    # Kept only when reading legacy configs; raw NN can never gate promotion.
+    'promotion_no_mcts_gate_enabled': False, 'promotion_no_mcts_score_rate_min': 0.48,
     'promotion_anchor_min_score_rate': 0.50, 'promotion_anchor_min_true_win_rate': 0.0,
     'promotion_anchor_no_mcts_gate_enabled': False,
     'promotion_anchor_no_mcts_score_rate_min': 0.50,
@@ -434,6 +478,41 @@ def normalize_rl_config(config):
 
     has_grouped_rl = any(section in rl_cfg for section in _RL_SECTION_PREFIXES)
     if not has_grouped_rl:
+        rl_cfg['drop_path_rate'] = _validate_drop_path_rate(
+            rl_cfg.get('drop_path_rate', 0.02),
+            'reinforcement_learning.drop_path_rate',
+        )
+        _reject_removed_policy_correction_mixture(rl_cfg)
+        rl_cfg.setdefault('mcts_algorithm', 'gumbel')
+        _validate_mcts_algorithm(rl_cfg['mcts_algorithm'])
+        rl_cfg.setdefault('mcts_dynamic_budget_strategy', 'feedback')
+        _validate_dynamic_budget_strategy(rl_cfg['mcts_dynamic_budget_strategy'])
+        rl_cfg.setdefault('mcts_search_efficiency_feedback_enabled', True)
+        _validate_search_efficiency_feedback_enabled(
+            rl_cfg['mcts_search_efficiency_feedback_enabled']
+        )
+        _validate_dynamic_budget_config(rl_cfg)
+        rl_cfg.setdefault('syzygy_auto_download_enabled', False)
+        rl_cfg.pop('mcts_budget_mode', None)
+        rl_cfg.pop('mcts_move_time_seconds', None)
+        rl_cfg.setdefault('mcts_gumbel_root_schedule', 'standard')
+        _validate_gumbel_root_schedule(rl_cfg['mcts_gumbel_root_schedule'])
+        rl_cfg.setdefault('mcts_local_cuda_graph_forward', None)
+        _validate_local_cuda_graph_forward(rl_cfg['mcts_local_cuda_graph_forward'])
+        rl_cfg.setdefault('mcts_gumbel_reuse_q_scale', 'fresh')
+        _validate_gumbel_reuse_q_scale(rl_cfg['mcts_gumbel_reuse_q_scale'])
+        rl_cfg.setdefault('mcts_gumbel_q_scale_visit_knee', 256.0)
+        rl_cfg.setdefault('mcts_gumbel_q_scale_visit_exponent', 1.0)
+        _validate_gumbel_q_scale_visit_curve(
+            rl_cfg['mcts_gumbel_q_scale_visit_knee'],
+            rl_cfg['mcts_gumbel_q_scale_visit_exponent'],
+        )
+        rl_cfg['policy_surprise_weight'] = _validate_policy_surprise_weight(
+            rl_cfg.get('policy_surprise_weight', 0.0)
+        )
+        _reject_removed_fixed_teacher_budget_keys(rl_cfg)
+        _validate_teacher_policy_budget_config(rl_cfg)
+        _validate_policy_weighting_mode(rl_cfg)
         rl_cfg['search_control_effective_archive_capacity'] = (
             _effective_search_control_archive_capacity(rl_cfg)
         )
@@ -459,13 +538,285 @@ def normalize_rl_config(config):
     if isinstance(stockfish_cfg, dict):
         normalized['stockfish_elo'] = stockfish_cfg
 
+    normalized['drop_path_rate'] = _validate_drop_path_rate(
+        normalized.get('drop_path_rate', 0.02),
+        'reinforcement_learning.drop_path_rate',
+    )
+    _reject_removed_fixed_teacher_budget_keys(normalized)
+    _reject_removed_policy_correction_mixture(normalized)
     normalized['mcts_batch_size'] = int(normalized.get('mcts_simulations', 192))
+    normalized['policy_surprise_weight'] = _validate_policy_surprise_weight(
+        normalized.get('policy_surprise_weight', 0.0)
+    )
+    _validate_teacher_policy_budget_config(normalized)
+    _validate_policy_weighting_mode(normalized)
+    _validate_mcts_algorithm(normalized['mcts_algorithm'])
+    _validate_dynamic_budget_strategy(normalized['mcts_dynamic_budget_strategy'])
+    _validate_search_efficiency_feedback_enabled(
+        normalized['mcts_search_efficiency_feedback_enabled']
+    )
+    _validate_dynamic_budget_config(normalized)
+    _validate_gumbel_root_schedule(normalized['mcts_gumbel_root_schedule'])
+    _validate_local_cuda_graph_forward(normalized['mcts_local_cuda_graph_forward'])
+    _validate_gumbel_reuse_q_scale(normalized['mcts_gumbel_reuse_q_scale'])
+    _validate_gumbel_q_scale_visit_curve(
+        normalized['mcts_gumbel_q_scale_visit_knee'],
+        normalized['mcts_gumbel_q_scale_visit_exponent'],
+    )
+    normalized.pop('mcts_budget_mode', None)
+    normalized.pop('mcts_move_time_seconds', None)
     normalized['search_control_effective_archive_capacity'] = (
         _effective_search_control_archive_capacity(normalized)
     )
     config['reinforcement_learning'] = normalized
     _preflight_configured_opening_pool(config, normalized)
     return config
+
+
+def _reject_removed_policy_correction_mixture(rl_cfg):
+    """Reject the retired duplicate correction-CE objective explicitly."""
+    legacy_key = 'policy_correction_mixture_weight'
+    if legacy_key not in rl_cfg:
+        return
+    value = rl_cfg.pop(legacy_key)
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(
+            'reinforcement_learning.losses.policy_correction_mixture_weight was '
+            'removed; delete this setting (it is not an alias for policy_surprise_weight)'
+        )
+    if not math.isfinite(float(value)) or float(value) != 0.0:
+        raise ValueError(
+            'reinforcement_learning.losses.policy_correction_mixture_weight was '
+            'removed; delete this setting and use the supported policy weighting mode'
+        )
+
+
+def _validate_policy_surprise_weight(value):
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(
+            'reinforcement_learning.losses.policy_surprise_weight '
+            'must be a finite number in [0.0, 1.0]'
+        )
+    value = float(value)
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(
+            'reinforcement_learning.losses.policy_surprise_weight '
+            'must be a finite number in [0.0, 1.0]'
+        )
+    return value
+
+
+def _validate_policy_weighting_mode(rl_cfg):
+    if (
+        float(rl_cfg.get('policy_surprise_weight', 0.0)) > 0.0
+        and float(rl_cfg.get('self_play_cap_kl_weighted_fraction', 0.0)) > 0.0
+    ):
+        raise ValueError(
+            'policy_surprise_weight and self_play.cap_kl_weighted_fraction are '
+            'alternative KL-attention modes; set one of them to 0.0'
+        )
+
+
+def _validate_unit_interval(value, key):
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f'{key} must be a finite number in [0.0, 1.0]')
+    value = float(value)
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f'{key} must be a finite number in [0.0, 1.0]')
+    return value
+
+
+def _validate_positive_int32(value, key):
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError(f'{key} must be an integer in [1, 2147483647]')
+    value = int(value)
+    if not 1 <= value <= 2_147_483_647:
+        raise ValueError(f'{key} must be an integer in [1, 2147483647]')
+    return value
+
+
+def _reject_removed_fixed_teacher_budget_keys(rl_cfg):
+    """Fail clearly when a config still requests the retired fixed split."""
+    removed_keys = (
+        'self_play_teacher_budget_split_enabled',
+        'self_play_teacher_full_budget_fraction',
+        'self_play_teacher_full_simulations',
+        'self_play_teacher_fast_simulations',
+    )
+    present = [key for key in removed_keys if key in rl_cfg]
+    if present:
+        raise ValueError(
+            'fixed teacher full/fast budget settings were removed; delete '
+            + ', '.join(present)
+            + ' and use the dynamic feedback budget with '
+            'self_play.teacher_policy_budget_weighting_enabled'
+        )
+
+
+def _validate_teacher_policy_budget_config(rl_cfg):
+    policy_weighting_enabled = rl_cfg.get(
+        'self_play_teacher_policy_budget_weighting_enabled', False
+    )
+    if type(policy_weighting_enabled) is not bool:
+        raise ValueError(
+            'reinforcement_learning.self_play.teacher_policy_budget_weighting_enabled '
+            'must be true or false'
+        )
+    min_policy_budget_ratio = _validate_unit_interval(
+        rl_cfg.get('self_play_teacher_policy_min_budget_ratio', 0.60),
+        'reinforcement_learning.self_play.teacher_policy_min_budget_ratio',
+    )
+    cap_fraction = _validate_unit_interval(
+        rl_cfg.get('self_play_cap_kl_weighted_fraction', 0.0),
+        'reinforcement_learning.self_play.cap_kl_weighted_fraction',
+    )
+    rl_cfg['self_play_teacher_policy_budget_weighting_enabled'] = (
+        policy_weighting_enabled
+    )
+    rl_cfg['self_play_teacher_policy_min_budget_ratio'] = min_policy_budget_ratio
+    rl_cfg['self_play_cap_kl_weighted_fraction'] = cap_fraction
+
+
+def _validate_local_cuda_graph_forward(value):
+    if value is not None and type(value) is not bool:
+        raise ValueError(
+            'reinforcement_learning.search.local_cuda_graph_forward must be '
+            f'null, false, or true; got {value!r}'
+        )
+
+
+def _validate_search_efficiency_feedback_enabled(value):
+    if type(value) is not bool:
+        raise ValueError(
+            'reinforcement_learning.search.search_efficiency_feedback_enabled '
+            'must be true or false'
+        )
+
+
+def _validate_dynamic_budget_config(rl_cfg):
+    """Validate the public per-root adaptive simulation-budget bounds."""
+    enabled_key = 'mcts_dynamic_budget_enabled'
+    if enabled_key in rl_cfg and type(rl_cfg[enabled_key]) is not bool:
+        raise ValueError(
+            'reinforcement_learning.search.dynamic_budget_enabled must be true or false'
+        )
+
+    minimum_key = 'mcts_dynamic_budget_min'
+    if minimum_key in rl_cfg:
+        minimum = rl_cfg[minimum_key]
+        if type(minimum) is not int or minimum < 16:
+            raise ValueError(
+                'reinforcement_learning.search.dynamic_budget_min must be an '
+                'integer of at least 16'
+            )
+
+    multiplier_key = 'mcts_dynamic_budget_max_multiplier'
+    if multiplier_key in rl_cfg:
+        multiplier = rl_cfg[multiplier_key]
+        try:
+            multiplier_value = float(multiplier)
+        except (TypeError, ValueError, OverflowError):
+            multiplier_value = math.nan
+        if (
+            isinstance(multiplier, bool)
+            or not isinstance(multiplier, Real)
+            or not math.isfinite(multiplier_value)
+            or multiplier_value < 1.0
+        ):
+            raise ValueError(
+                'reinforcement_learning.search.dynamic_budget_max_multiplier '
+                'must be a finite number greater than or equal to 1'
+            )
+
+
+def _validate_dynamic_budget_strategy(value):
+    if not isinstance(value, str) or value not in {'prior', 'feedback'}:
+        raise ValueError(
+            'reinforcement_learning.search.dynamic_budget_strategy must be '
+            f"'prior' or 'feedback'; got {value!r}"
+        )
+
+
+def _validate_gumbel_root_schedule(value):
+    """Reject unknown Gumbel root scheduler names before runtime setup."""
+    if not isinstance(value, str) or value not in {'standard', 'revisiting'}:
+        raise ValueError(
+            "reinforcement_learning.search.gumbel_root_schedule must be "
+            f"'standard' or 'revisiting'; got {value!r}"
+        )
+
+
+def _validate_gumbel_reuse_q_scale(value):
+    """Select the visit count used to scale retained root completed-Q values."""
+    if not isinstance(value, str) or value not in {'fresh', 'total'}:
+        raise ValueError(
+            "reinforcement_learning.search.gumbel_reuse_q_scale must be "
+            f"'fresh' or 'total'; got {value!r}"
+        )
+
+
+def _validate_gumbel_q_scale_visit_curve(knee, exponent):
+    try:
+        knee = float(knee)
+        exponent = float(exponent)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            'reinforcement_learning.search.gumbel_q_scale_visit_knee and '
+            'gumbel_q_scale_visit_exponent must be numeric'
+        ) from exc
+    if not math.isfinite(knee) or knee <= 0.0:
+        raise ValueError(
+            'reinforcement_learning.search.gumbel_q_scale_visit_knee must be finite and > 0'
+        )
+    if not math.isfinite(exponent) or exponent < 0.0 or exponent > 1.0:
+        raise ValueError(
+            'reinforcement_learning.search.gumbel_q_scale_visit_exponent must be in [0, 1]'
+        )
+
+
+def _validate_mcts_algorithm(value):
+    """Reject unknown MCTS algorithms before search/runtime setup."""
+    if not isinstance(value, str) or value != 'gumbel':
+        raise ValueError(
+            "reinforcement_learning.search.algorithm must be 'gumbel'; "
+            f"got unsupported value {value!r}"
+        )
+
+
+def _normalize_inference_config(config):
+    raw_inference_cfg = config.get('inference', {}) or {}
+    if not isinstance(raw_inference_cfg, dict):
+        raise ValueError('inference must be a mapping')
+    inference_cfg = dict(raw_inference_cfg)
+    inference_cfg.setdefault('search_efficiency_feedback_enabled', False)
+    if type(inference_cfg['search_efficiency_feedback_enabled']) is not bool:
+        raise ValueError('inference.search_efficiency_feedback_enabled must be true or false')
+    mode = inference_cfg.get('budget_mode', 'simulations')
+    if not isinstance(mode, str):
+        raise ValueError("inference.budget_mode must be 'simulations' or 'time'")
+    mode = mode.strip().lower()
+    if mode == 'simulation':
+        mode = 'simulations'
+    if mode not in {'simulations', 'time'}:
+        raise ValueError("inference.budget_mode must be 'simulations' or 'time'")
+    inference_cfg['budget_mode'] = mode
+    raw_seconds = inference_cfg.get('move_time_seconds', 0.2)
+    if isinstance(raw_seconds, bool):
+        raise ValueError(
+            'inference.move_time_seconds must be a finite positive number'
+        )
+    try:
+        seconds = float(raw_seconds)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            'inference.move_time_seconds must be a finite positive number'
+        ) from exc
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        raise ValueError(
+            'inference.move_time_seconds must be a finite positive number'
+        )
+    inference_cfg['move_time_seconds'] = seconds
+    config['inference'] = inference_cfg
 
 
 def _preflight_configured_opening_pool(config, rl_cfg):
@@ -506,6 +857,10 @@ def normalize_config(config):
         _IL_DEFAULTS,
         config.get('imitation_learning', {}),
     )
+    config['imitation_learning']['drop_path_rate'] = _validate_drop_path_rate(
+        config['imitation_learning'].get('drop_path_rate', 0.05),
+        'imitation_learning.drop_path_rate',
+    )
     config['hardware'] = _with_defaults(
         _HARDWARE_DEFAULTS,
         config.get('hardware', {}),
@@ -515,6 +870,17 @@ def normalize_config(config):
         config.get('central_inference', {}),
     )
     config['play'] = _with_defaults(_PLAY_DEFAULTS, config.get('play', {}))
+    try:
+        visible_seconds = float(config['play']['min_visible_move_seconds'])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            'play.min_visible_move_seconds must be a finite non-negative number'
+        ) from exc
+    if not math.isfinite(visible_seconds) or visible_seconds < 0:
+        raise ValueError(
+            'play.min_visible_move_seconds must be a finite non-negative number'
+        )
+    config['play']['min_visible_move_seconds'] = visible_seconds
     config['logging'] = _with_defaults(
         _LOGGING_DEFAULTS,
         config.get('logging', {}),
@@ -523,5 +889,11 @@ def normalize_config(config):
         _ELO_DEFAULTS,
         config.get('elo_estimation', {}),
     )
+    timed_parallel_games = config['elo_estimation'].get('mcts_timed_parallel_games', 4)
+    if isinstance(timed_parallel_games, bool) or not isinstance(timed_parallel_games, int):
+        raise ValueError('elo_estimation.mcts_timed_parallel_games must be a positive integer')
+    if timed_parallel_games < 1:
+        raise ValueError('elo_estimation.mcts_timed_parallel_games must be a positive integer')
     config['debug'] = _with_defaults(_DEBUG_DEFAULTS, config.get('debug', {}))
+    _normalize_inference_config(config)
     return config

@@ -1,13 +1,49 @@
 ﻿"""IL startup flow (menu, checkpoint catalog, resume/transfer loading)."""
 
 import sys
+from pathlib import Path
 
-from src.model import load_checkpoint_file, transfer_matching_weights
+import torch
+
+from src.model import load_checkpoint_file, resolve_model_spec, transfer_matching_weights
 from src.models.catalog import (
     load_checkpoint_metadata,
     print_model_table,
     sort_entries_by_folder_and_elo,
 )
+from src.training.optimizers import (
+    normalize_normuon_axis,
+    normalize_optimizer_name,
+    validate_optimizer_checkpoint,
+)
+from src.training.il.scheduler import (
+    normalize_il_scheduler_name,
+    restore_legacy_wsd_plateau_reference,
+)
+
+
+def resolve_il_normuon_axis(config, optimizer_name=None):
+    """Resolve IL's NorMuon axis while ignoring it for other optimizers."""
+    il_cfg = config.get("imitation_learning", {}) or {}
+    policy = normalize_optimizer_name(
+        optimizer_name if optimizer_name is not None else il_cfg.get("optimizer", "adamw")
+    )
+    if policy != "normuon":
+        return normalize_normuon_axis()
+    return normalize_normuon_axis(il_cfg.get("normuon_axis", "row"))
+
+
+def _validate_normuon_axis_resume(saved_policy, saved_axis, active_axis):
+    if normalize_optimizer_name(saved_policy) != "normuon":
+        return
+    saved_axis = normalize_normuon_axis(saved_axis)
+    active_axis = normalize_normuon_axis(active_axis)
+    if saved_axis != active_axis:
+        raise ValueError(
+            "IL resume NorMuon axis mismatch: checkpoint uses "
+            f"{saved_axis}, while the selected config uses {active_axis}. "
+            "Select the checkpoint's axis or start a new run."
+        )
 
 
 def ask_resume_additional_epochs(completed_epochs, default_additional):
@@ -37,52 +73,129 @@ def ask_resume_additional_epochs(completed_epochs, default_additional):
         print("Invalid value. Enter an integer >= 0.")
 
 
-def ask_il_target_positions(default_millions=15):
-    """Ask for the IL training-position target in millions, or max for all."""
-    default_is_max = isinstance(default_millions, str) and default_millions.strip().lower() in {
-        "max",
-        "all",
-        "wszystkie",
-    }
-    if default_is_max:
-        if not sys.stdin.isatty():
-            return "max"
-        default_text = "max"
-        default_millions = None
-    else:
+_WSD_RESUME_SETTING_KEYS = (
+    "total_epochs",
+    "warmup_pct",
+    "decay_fraction",
+    "plateau_patience",
+    "min_stable_epochs",
+    "min_delta",
+)
+
+
+def ask_il_wsd_resume_schedule_choice(
+    saved_settings,
+    current_settings,
+    *,
+    input_fn=None,
+    interactive=None,
+):
+    """Choose whether a resume keeps saved WSD settings or adopts current settings."""
+    saved_settings = dict(saved_settings or {})
+    current_settings = dict(current_settings or {})
+    differences = [
+        key
+        for key in _WSD_RESUME_SETTING_KEYS
+        if saved_settings.get(key) is not None
+        and current_settings.get(key) is not None
+        and not _wsd_setting_values_equal(
+            key, saved_settings.get(key), current_settings.get(key)
+        )
+    ]
+    if not differences:
+        return "saved"
+    if interactive is None:
+        interactive = bool(sys.stdin.isatty() and sys.stdout.isatty())
+    if not interactive:
+        return "saved"
+
+    def _format_settings(settings):
+        warmup = settings.get("warmup_pct")
+        decay = settings.get("decay_fraction")
         try:
-            default_millions = float(default_millions)
-        except (TypeError, ValueError):
-            default_millions = 15.0
-        default_millions = max(1.0, default_millions)
-        default_text = f"{default_millions:g}"
+            phase_mix = (
+                f"warmup/stable/decay="
+                f"{float(warmup) * 100:g}%/"
+                f"{max(0.0, 1.0 - float(warmup) - float(decay)) * 100:g}%/"
+                f"{float(decay) * 100:g}%"
+            )
+        except (TypeError, ValueError, OverflowError):
+            phase_mix = f"warmup={warmup}, decay={decay}"
+        return (
+            f"epochs={settings.get('total_epochs')}, "
+            f"{phase_mix}, "
+            f"plateau patience={settings.get('plateau_patience')}, "
+            f"minimum stable={settings.get('min_stable_epochs')}, "
+            f"min_delta={settings.get('min_delta')}"
+        )
 
-    if not sys.stdin.isatty():
-        return int(round(default_millions * 1_000_000))
+    print("\nSaved and current WSD resume settings differ:")
+    print(f"  Checkpoint: {_format_settings(saved_settings)}")
+    print(f"  Current:    {_format_settings(current_settings)}")
+    print("1) Keep checkpoint settings (default)")
+    print("2) Use current config for future epochs")
+    input_fn = input_fn or input
+    while True:
+        try:
+            choice = input_fn("Choose [1/2] (default 1): ").strip().lower()
+        except EOFError:
+            return "saved"
+        if choice in {"", "1", "saved", "checkpoint"}:
+            return "saved"
+        if choice in {"2", "current", "config"}:
+            return "current"
+        print("Invalid choice. Enter 1, 2, or press Enter for default.")
 
-    _print_block_title("IL Data")
-    print("How many million positions should IL use?")
-    print("Enter a number, or max for all available positions.")
+
+def _wsd_setting_values_equal(key, saved, current):
+    if key in {"total_epochs", "plateau_patience", "min_stable_epochs"}:
+        try:
+            return int(saved) == int(current)
+        except (TypeError, ValueError, OverflowError):
+            return saved == current
+    try:
+        return float(saved) == float(current)
+    except (TypeError, ValueError, OverflowError):
+        return saved == current
+
+
+def ask_il_architecture(available_profiles, default_architecture=None, input_fn=None, interactive=None):
+    """Choose a loadable IL architecture, defaulting safely outside a TTY."""
+    profiles = dict(available_profiles or {})
+    if not profiles:
+        raise ValueError("No registered architecture has a loadable model profile.")
+    if default_architecture not in profiles:
+        default_architecture = next(iter(profiles))
+    if interactive is None:
+        interactive = bool(sys.stdin.isatty() and sys.stdout.isatty())
+    if not interactive:
+        return default_architecture
+
+    input_fn = input_fn or input
+    architecture_ids = list(profiles)
+    default_number = architecture_ids.index(default_architecture) + 1
+    print("\nAvailable model architectures for IL:")
+    for number, architecture_id in enumerate(architecture_ids, start=1):
+        marker = " (configured default)" if architecture_id == default_architecture else ""
+        print(f"{number}) {profiles[architecture_id]}{marker}")
 
     while True:
         try:
-            raw = input(f"Target positions in millions (default {default_text}): ").strip().lower()
+            raw = input_fn(
+                f"Choose model [1-{len(architecture_ids)}] "
+                f"(Enter = {default_number}): "
+            ).strip()
         except EOFError:
-            raw = ""
-
+            return default_architecture
         if not raw:
-            raw = default_text
-        if raw in {"max", "all", "wszystkie"}:
-            return "max"
-
-        raw = raw.replace(",", ".")
+            return default_architecture
         try:
-            value = float(raw)
-            if value > 0:
-                return int(round(value * 1_000_000))
+            choice = int(raw)
+            if 1 <= choice <= len(architecture_ids):
+                return architecture_ids[choice - 1]
         except ValueError:
             pass
-        print("Invalid value. Enter a number like 15, or max.")
+        print(f"Invalid choice. Enter a number from 1 to {len(architecture_ids)}.")
 
 
 def ask_transfer_freeze_epochs(default_epochs=0):
@@ -227,16 +340,21 @@ def _path_relative_to_base(path, base_dir):
         return str(path)
 
 
-def _collect_il_checkpoints(best_model_path, il_dir):
+def _collect_il_checkpoints(best_model_path, il_dir, fallback_best_paths=()):
     candidates = []
     il_checkpoints = sorted(
-        il_dir.glob("*.pt"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
+        (path for path in il_dir.rglob("*.pt") if path.is_file()),
+        key=lambda p: (-p.stat().st_mtime, str(p).lower()),
     )
-    has_version_best = any(checkpoint.name.endswith("_best.pt") for checkpoint in il_checkpoints)
-    if best_model_path.exists() and not has_version_best:
-        candidates.append(best_model_path)
+    has_version_best = any(
+        checkpoint.name == "best.pt" or checkpoint.name.endswith("_best.pt")
+        for checkpoint in il_checkpoints
+    )
+    if not has_version_best:
+        for path in (best_model_path, *tuple(fallback_best_paths or ())):
+            path = Path(path)
+            if path.exists() and path not in candidates:
+                candidates.append(path)
 
     for checkpoint in il_checkpoints:
         if checkpoint not in candidates:
@@ -279,8 +397,10 @@ def ask_il_start_mode(has_checkpoints):
         print("Invalid choice. Enter 1, 2, 3, or press Enter for default.")
 
 
-def has_il_checkpoints(best_model_path, il_dir):
-    return len(_collect_il_checkpoints(best_model_path, il_dir)) > 0
+def has_il_checkpoints(best_model_path, il_dir, fallback_best_paths=()):
+    return len(
+        _collect_il_checkpoints(best_model_path, il_dir, fallback_best_paths)
+    ) > 0
 
 
 def _normalize_source_state(source_state, target_keys):
@@ -368,8 +488,51 @@ def _safe_int(value):
         return None
 
 
+def _resume_contract_mismatch(model, checkpoint, *, allow_policy_head_change=False):
+    """Reject a full resume when a checkpoint belongs to a different model/data contract."""
+    target_spec = getattr(model, "model_spec", None)
+    if not isinstance(target_spec, dict):
+        return None
+    model_config = getattr(model, "model_config", {}) or {}
+    source_spec = resolve_model_spec({"model": dict(model_config)}, checkpoint)
+    target_input = target_spec.get("input_spec") or {}
+    source_input = source_spec.get("input_spec") or {}
+    target_policy = target_spec.get("policy_spec") or {}
+    source_policy = source_spec.get("policy_spec") or {}
+    checks = (
+        ("architecture", target_spec.get("architecture_id"), source_spec.get("architecture_id")),
+        ("input encoder", target_input.get("encoder_id"), source_input.get("encoder_id")),
+        ("history depth", target_input.get("history_positions"), source_input.get("history_positions")),
+        ("input planes", target_input.get("input_planes"), source_input.get("input_planes")),
+        ("repetition plane mode", target_input.get("repetition_plane_mode"), source_input.get("repetition_plane_mode")),
+        ("policy codec", target_policy.get("codec_id"), source_policy.get("codec_id")),
+    )
+    if (
+        not allow_policy_head_change
+        and target_spec.get("architecture_id") == source_spec.get("architecture_id") == "nested_cnn_v10"
+    ):
+        setting = "policy_head_normalization"
+        target_norm = (target_spec.get("model_kwargs") or {}).get(setting, "fixed_variance")
+        source_norm = (source_spec.get("model_kwargs") or {}).get(setting, "fixed_variance")
+        checks += ((
+            "policy head normalization",
+            str(target_norm).strip().lower(),
+            str(source_norm).strip().lower(),
+        ),)
+    mismatches = [
+        f"{name}: current={current!r}, checkpoint={saved!r}"
+        for name, current, saved in checks
+        if current != saved
+    ]
+    return "; ".join(mismatches) if mismatches else None
+
+
 def _build_checkpoint_catalog(candidates, model, device, base_dir):
     target_state = model.state_dict()
+    target_architecture = str(
+        getattr(model, "architecture_id", "")
+        or (getattr(model, "model_spec", {}) or {}).get("architecture_id", "")
+    )
     catalog = []
 
     for checkpoint_path in candidates:
@@ -395,9 +558,98 @@ def _build_checkpoint_catalog(candidates, model, device, base_dir):
             entry["error"] = "missing model_state_dict"
             catalog.append(entry)
             continue
+        entry["checkpoint_role"] = checkpoint.get("checkpoint_role")
+        saved_il_dataset = (
+            checkpoint.get("il_dataset")
+            or checkpoint.get("v10_dataset")
+            or {}
+        )
+        if not isinstance(saved_il_dataset, dict):
+            saved_il_dataset = {}
+        entry["il_dataset_id"] = (
+            checkpoint.get("il_dataset_id")
+            or checkpoint.get("v10_dataset_id")
+            or saved_il_dataset.get("dataset_id")
+        )
+        sampler_state = checkpoint.get("adaptive_sampler_state")
+        saved_epoch_size = _safe_int(checkpoint.get("adaptive_epoch_size"))
+        if saved_epoch_size is None and isinstance(sampler_state, dict):
+            saved_epoch_size = _safe_int(sampler_state.get("epoch_size"))
+        entry["adaptive_epoch_size"] = saved_epoch_size
+        optimizer_state = checkpoint.get("optimizer_state_dict")
+        optimizer_policy = checkpoint.get("optimizer_policy")
+        if optimizer_policy is None and isinstance(optimizer_state, dict):
+            optimizer_policy = optimizer_state.get("optimizer_policy")
+        entry["optimizer_policy"] = normalize_optimizer_name(
+            optimizer_policy or "adamw"
+        )
+        normuon_axis = checkpoint.get("normuon_axis")
+        if normuon_axis is None and isinstance(optimizer_state, dict):
+            normuon_axis = optimizer_state.get("normuon_axis")
+        entry["normuon_axis"] = normalize_normuon_axis(normuon_axis)
+        scheduler_state = checkpoint.get("scheduler_state_dict")
+        if not isinstance(scheduler_state, dict):
+            scheduler_state = {}
+        scheduler_name = checkpoint.get("il_scheduler_name")
+        if scheduler_name is None:
+            scheduler_name = scheduler_state.get("scheduler_name", "cosine")
+        entry["il_scheduler_name"] = normalize_il_scheduler_name(scheduler_name)
+        if entry["il_scheduler_name"] == "wsd":
+            entry["scheduler_total_epochs"] = scheduler_state.get("total_epochs")
+            entry["scheduler_wsd_settings"] = {
+                key: scheduler_state.get(key)
+                for key in _WSD_RESUME_SETTING_KEYS
+            }
+            entry["scheduler_remaining_cooldown"] = scheduler_state.get(
+                "remaining_cooldown_epochs"
+            )
+            if entry["scheduler_remaining_cooldown"] is None:
+                try:
+                    active_decay_start = scheduler_state.get(
+                        "actual_decay_start_epoch"
+                    )
+                    if active_decay_start is None:
+                        active_decay_start = scheduler_state.get("decay_start_epoch")
+                    active_decay_end = scheduler_state.get("active_decay_end_epoch")
+                    if active_decay_end is None:
+                        active_decay_end = (
+                            int(active_decay_start)
+                            + int(scheduler_state.get("decay_epochs"))
+                        )
+                    entry["scheduler_remaining_cooldown"] = max(
+                        0,
+                        int(active_decay_end) - int(scheduler_state.get("last_epoch", 0)),
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if entry["scheduler_remaining_cooldown"] is not None:
+                entry["scheduler_finished"] = (
+                    int(entry["scheduler_remaining_cooldown"]) == 0
+                )
+            if not entry.get("scheduler_finished") and isinstance(optimizer_state, dict):
+                param_groups = optimizer_state.get("param_groups", [])
+                if (
+                    isinstance(param_groups, list)
+                    and param_groups
+                    and all(
+                        isinstance(group, dict)
+                        and _safe_float(group.get("lr")) == 0.0
+                        for group in param_groups
+                    )
+                ):
+                    entry["scheduler_finished"] = True
 
         compat = _compute_compatibility(target_state, model_state)
+        source_architecture = str(entry.get("architecture_id") or "se_cnn_v9")
+        architecture_compatible = (
+            not target_architecture or source_architecture == target_architecture
+        )
+        if not architecture_compatible:
+            compat["strict_resume_ok"] = False
+        if entry.get("checkpoint_role") == "inference":
+            compat["strict_resume_ok"] = False
         entry.update(compat)
+        entry["architecture_compatible"] = architecture_compatible
         catalog.append(entry)
 
     return sort_entries_by_folder_and_elo(catalog)
@@ -546,9 +798,22 @@ def _infer_changed_parameter_names(model, transfer_report):
     return sorted(changed_params)
 
 
-def plan_il_startup(model, device, base_dir, best_model_path, il_dir, start_mode=None, base_learning_rate=None):
+def plan_il_startup(
+    model,
+    device,
+    base_dir,
+    best_model_path,
+    il_dir,
+    start_mode=None,
+    base_learning_rate=None,
+    fallback_best_paths=(),
+    normuon_axis=None,
+    wsd_current_settings=None,
+):
     """Interactive startup menu + checkpoint selection (no state loading yet)."""
-    available_checkpoints = _collect_il_checkpoints(best_model_path, il_dir)
+    available_checkpoints = _collect_il_checkpoints(
+        best_model_path, il_dir, fallback_best_paths
+    )
     catalog_base_dir = best_model_path.parent
     selected_checkpoint = None
     checkpoint_catalog = []
@@ -572,6 +837,30 @@ def plan_il_startup(model, device, base_dir, best_model_path, il_dir, start_mode
         start_mode = "new"
 
     selected_entry = _find_checkpoint_entry(checkpoint_catalog, selected_checkpoint)
+    wsd_resume_schedule_choice = "saved"
+    if start_mode == "resume" and selected_entry is not None:
+        saved_policy = normalize_optimizer_name(
+            selected_entry.get("optimizer_policy", "adamw")
+        )
+        _validate_normuon_axis_resume(
+            saved_policy,
+            selected_entry.get("normuon_axis", "row"),
+            normuon_axis,
+        )
+        if (
+            normalize_il_scheduler_name(
+                selected_entry.get("il_scheduler_name", "cosine")
+            ) == "wsd"
+            and normalize_il_scheduler_name(
+                (wsd_current_settings or {}).get("scheduler_name", "cosine")
+            ) == "wsd"
+            and selected_entry.get("scheduler_finished") is not True
+            and selected_entry.get("architecture_compatible") is not False
+        ):
+            wsd_resume_schedule_choice = ask_il_wsd_resume_schedule_choice(
+                selected_entry.get("scheduler_wsd_settings"),
+                wsd_current_settings,
+            )
     selected_checkpoint_label = None
     transfer_freeze_epochs = 0
     transfer_trainable_param_names = []
@@ -629,6 +918,7 @@ def plan_il_startup(model, device, base_dir, best_model_path, il_dir, start_mode
         "selected_checkpoint": selected_checkpoint,
         "selected_checkpoint_label": selected_checkpoint_label,
         "selected_entry": selected_entry,
+        "wsd_resume_schedule_choice": wsd_resume_schedule_choice,
         "transfer_freeze_epochs": transfer_freeze_epochs,
         "transfer_trainable_param_names": transfer_trainable_param_names,
         "transfer_post_unfreeze_lr": transfer_post_unfreeze_lr,
@@ -659,11 +949,21 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
     estimated_elo_mcts_se = None
     estimated_elo_mcts_ci95 = None
     estimated_elo_mcts_simulations = None
+    history_csv = None
     selected_compatibility_ratio = None
     transfer_match_ratio = None
     transfer_freeze_epochs = int(startup_plan.get("transfer_freeze_epochs", 0) or 0)
     transfer_trainable_param_names = list(startup_plan.get("transfer_trainable_param_names") or [])
     transfer_post_unfreeze_lr = _safe_float(startup_plan.get("transfer_post_unfreeze_lr"))
+    adaptive_sampler_state = None
+    adaptive_dataset_id = None
+    adaptive_pool_factor = None
+    adaptive_epoch_size = None
+    il_dataset_id = None
+    il_legacy_data_transition = False
+    v10_dataset_id = None
+    v10_legacy_validation = False
+    resume_rng_state = None
 
     if start_mode in {"resume", "transfer"}:
         if selected_checkpoint_label is None:
@@ -709,8 +1009,120 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
             print(f"  checkpoint scan warning: {selected_entry['error']}")
 
         checkpoint = load_checkpoint_file(str(selected_checkpoint), device)
+        if (
+            start_mode == "resume"
+            and checkpoint.get("checkpoint_role") == "inference"
+        ):
+            raise ValueError(
+                "This is an inference-only best checkpoint and cannot resume training. "
+                "Choose the run's latest.pt checkpoint for full resume, or select Transfer."
+            )
         if "model_state_dict" not in checkpoint:
             raise KeyError(f"Checkpoint missing 'model_state_dict': {selected_checkpoint}")
+        if start_mode == "resume":
+            adaptive_sampler_state = checkpoint.get("adaptive_sampler_state")
+            adaptive_dataset_id = checkpoint.get("adaptive_dataset_id")
+            adaptive_pool_factor = _safe_float(checkpoint.get("adaptive_pool_factor"))
+            adaptive_epoch_size = _safe_int(checkpoint.get("adaptive_epoch_size"))
+            if adaptive_epoch_size is None and isinstance(adaptive_sampler_state, dict):
+                adaptive_epoch_size = _safe_int(adaptive_sampler_state.get("epoch_size"))
+            # The old V10 writer used v10_dataset_id. New shared-pipeline
+            # checkpoints write il_dataset_id for every registered encoder.
+            saved_dataset_settings = (
+                checkpoint.get("il_dataset")
+                or checkpoint.get("v10_dataset")
+                or {}
+            )
+            v10_dataset_id = checkpoint.get("v10_dataset_id")
+            il_dataset_id = (
+                checkpoint.get("il_dataset_id")
+                or v10_dataset_id
+                or saved_dataset_settings.get("dataset_id")
+            )
+            if il_dataset_id is not None:
+                il_dataset_id = str(il_dataset_id)
+            if not adaptive_dataset_id:
+                adaptive_dataset_id = il_dataset_id
+            if not adaptive_dataset_id and isinstance(adaptive_sampler_state, dict):
+                adaptive_dataset_id = adaptive_sampler_state.get("dataset_id")
+            # All old checkpoints predate the unified curated pool. Restore
+            # model/optimizer state, then start dataset and sampler continuity
+            # explicitly from the new pool.
+            il_legacy_data_transition = not bool(il_dataset_id)
+            v10_legacy_validation = il_legacy_data_transition
+            resume_rng_state = checkpoint.get("rng_state")
+        if start_mode == "resume":
+            target_wsd_plan = (
+                scheduler.phase_plan
+                if getattr(scheduler, "scheduler_name", "cosine") == "wsd"
+                else None
+            )
+            scheduler_state = checkpoint.get("scheduler_state_dict")
+            saved_scheduler_name = checkpoint.get("il_scheduler_name")
+            if saved_scheduler_name is None and isinstance(scheduler_state, dict):
+                saved_scheduler_name = scheduler_state.get("scheduler_name")
+            saved_scheduler_name = normalize_il_scheduler_name(
+                saved_scheduler_name or "cosine"
+            )
+            active_scheduler_name = normalize_il_scheduler_name(
+                getattr(scheduler, "scheduler_name", "cosine")
+            )
+            if saved_scheduler_name != active_scheduler_name:
+                raise ValueError(
+                    "IL resume scheduler mismatch: checkpoint uses "
+                    f"{saved_scheduler_name}, while the selected config uses "
+                    f"{active_scheduler_name}. Select the checkpoint's "
+                    "scheduler or start a new run."
+                )
+            if active_scheduler_name == "wsd" and not isinstance(
+                scheduler_state, dict
+            ):
+                raise ValueError(
+                    "IL WSD resume checkpoint is missing its scheduler state. "
+                    "Select another checkpoint or start a new run."
+                )
+
+            optimizer_state = checkpoint.get("optimizer_state_dict")
+            saved_policy = checkpoint.get("optimizer_policy")
+            if saved_policy is None and isinstance(optimizer_state, dict):
+                saved_policy = optimizer_state.get("optimizer_policy")
+            saved_policy = normalize_optimizer_name(saved_policy or "adamw")
+            active_policy = normalize_optimizer_name(
+                getattr(optimizer, "optimizer_policy", "adamw")
+            )
+            if saved_policy != active_policy:
+                raise ValueError(
+                    "IL resume optimizer mismatch: checkpoint uses "
+                    f"{saved_policy}, while the selected config uses {active_policy}. "
+                    "Select the checkpoint's optimizer or start a new run."
+                )
+            saved_axis = checkpoint.get("normuon_axis")
+            if saved_axis is None and isinstance(optimizer_state, dict):
+                saved_axis = optimizer_state.get("normuon_axis")
+            _validate_normuon_axis_resume(
+                active_policy,
+                saved_axis,
+                getattr(optimizer, "normuon_axis", "row"),
+            )
+            if isinstance(optimizer_state, dict):
+                validate_optimizer_checkpoint(optimizer, optimizer_state)
+        history_csv = checkpoint.get("history_csv")
+        if start_mode in {"resume", "transfer"}:
+            contract_mismatch = _resume_contract_mismatch(
+                model, checkpoint, allow_policy_head_change=start_mode == "transfer"
+            )
+            if contract_mismatch:
+                if start_mode == "transfer":
+                    raise ValueError(
+                        "IL transfer is unsupported across different model/data "
+                        f"contracts ({contract_mismatch}). Start a fresh run or "
+                        "select a checkpoint with the same architecture, encoder, "
+                        "history depth, input planes, and policy codec."
+                    )
+                raise ValueError(
+                    "Full IL resume is incompatible with the selected model profile "
+                    f"({contract_mismatch}). Choose New or Transfer explicitly."
+                )
         target_keys = set(model.state_dict().keys())
         normalized_model_state = _normalize_source_state(checkpoint["model_state_dict"], target_keys)
 
@@ -771,11 +1183,15 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
                     print("WARNING: Resume checkpoint has no optimizer state.")
 
                 if scheduler is not None and "scheduler_state_dict" in checkpoint:
-                    if optimizer_state_loaded:
+                    if optimizer_state_loaded or getattr(scheduler, "scheduler_name", "cosine") == "wsd":
                         try:
                             scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
                             print("Resume: scheduler state loaded")
                         except Exception as exc:
+                            if getattr(scheduler, "scheduler_name", "cosine") == "wsd":
+                                raise ValueError(
+                                    f"Failed to restore WSD scheduler state: {exc}"
+                                ) from exc
                             print(f"WARNING: Failed to load scheduler state ({exc}).")
                     else:
                         print("Resume: scheduler state skipped because optimizer state was not loaded.")
@@ -803,8 +1219,65 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
                     except Exception as exc:
                         print(f"WARNING: Failed to load RNG state ({exc}).")
 
-                best_val_loss = float(checkpoint.get("best_val_loss", checkpoint.get("loss", float("inf"))))
+                if getattr(scheduler, "scheduler_name", "cosine") == "wsd":
+                    saved_best_monitor = checkpoint.get("best_val_loss")
+                    if saved_best_monitor is None:
+                        saved_best_monitor = checkpoint.get(
+                            "early_stop_monitor_loss",
+                            checkpoint.get("loss", float("inf")),
+                        )
+                    best_val_loss = float(saved_best_monitor)
+                else:
+                    best_val_loss = float(
+                        checkpoint.get("best_val_loss", checkpoint.get("loss", float("inf")))
+                    )
                 patience_counter = int(checkpoint.get("patience_counter", 0))
+                loaded_scheduler_state = checkpoint.get("scheduler_state_dict")
+                if (
+                    getattr(scheduler, "scheduler_name", "cosine") == "wsd"
+                    and isinstance(loaded_scheduler_state, dict)
+                    and int(loaded_scheduler_state.get("state_version", 1)) < 2
+                    and scheduler.significant_improvement_reference is None
+                ):
+                    # In WSD v1 best_val_loss was also the min_delta baseline.
+                    # Reuse it for legacy resumes; if unavailable, seed from
+                    # this checkpoint's monitored validation and clear stale
+                    # patience because its comparison baseline is unknown.
+                    restore_legacy_wsd_plateau_reference(
+                        scheduler,
+                        loaded_scheduler_state,
+                        best_monitor_loss=best_val_loss,
+                        latest_monitor_loss=checkpoint.get("early_stop_monitor_loss"),
+                    )
+                if il_legacy_data_transition:
+                    # Preserve loaded model, optimizer and LR trajectory, but
+                    # establish a fresh comparison baseline for the curated
+                    # validation split used by the shared data pipeline.
+                    best_val_loss = float("inf")
+                    patience_counter = 0
+                    if getattr(scheduler, "scheduler_name", "cosine") == "wsd":
+                        scheduler.set_significant_improvement_reference(
+                            None,
+                            reset_bad_epochs=True,
+                        )
+                    print(
+                        "Resume: legacy checkpoint has no curated dataset identity. "
+                        "The validation monitor baseline was reset."
+                    )
+                if (
+                    getattr(scheduler, "scheduler_name", "cosine") == "wsd"
+                    and startup_plan.get("wsd_resume_schedule_choice") == "current"
+                ):
+                    if scheduler.adopt_resume_plan(target_wsd_plan):
+                        print(
+                            "Resume: current WSD settings applied from the loaded "
+                            f"learning rate; decay reaches zero at epoch {scheduler.decay_end_epoch}."
+                        )
+                    else:
+                        print(
+                            "Resume: current WSD settings were not applied because "
+                            "the schedule is finished or the selected target has no future epochs."
+                        )
                 if estimated_elo is not None:
                     elo_epoch_info = (
                         f" (epoch {estimated_elo_epoch})"
@@ -858,9 +1331,19 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
         "estimated_elo_mcts_se": estimated_elo_mcts_se,
         "estimated_elo_mcts_ci95": estimated_elo_mcts_ci95,
         "estimated_elo_mcts_simulations": estimated_elo_mcts_simulations,
+        "history_csv": history_csv,
         "selected_compatibility_ratio": selected_compatibility_ratio,
         "transfer_match_ratio": transfer_match_ratio,
         "transfer_freeze_epochs": transfer_freeze_epochs,
         "transfer_trainable_param_names": transfer_trainable_param_names,
         "transfer_post_unfreeze_lr": transfer_post_unfreeze_lr,
+        "adaptive_sampler_state": adaptive_sampler_state,
+        "adaptive_dataset_id": adaptive_dataset_id,
+        "adaptive_pool_factor": adaptive_pool_factor,
+        "adaptive_epoch_size": adaptive_epoch_size,
+        "il_dataset_id": il_dataset_id,
+        "il_legacy_data_transition": il_legacy_data_transition,
+        "v10_dataset_id": v10_dataset_id,
+        "v10_legacy_validation": v10_legacy_validation,
+        "resume_rng_state": resume_rng_state,
     }

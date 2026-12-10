@@ -1,31 +1,53 @@
 """Central batched NN inference shared by self-play and evaluation."""
 
 import hashlib
+import json
 import os
 import queue
 import threading
 import time
+import uuid
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import (
+    Future,
+    ThreadPoolExecutor,
+    TimeoutError as FutureTimeoutError,
+)
+from contextlib import contextmanager
 
 import numpy as np
 import torch
 
 from src.inference.fused_output import packed_output_views, packed_output_width_bytes
-from src.inference.shared_memory import shared_inference_array
+from src.inference.prediction import (
+    _PREDICTION_PROVENANCE_SCHEMA_VERSION,
+    _prediction_provenance_for_sources,
+    predict_raw,
+)
+from src.inference.shared_memory import (
+    SharedInferenceGenerationPublisher,
+    read_shared_evaluation_generation,
+    shared_inference_array,
+    shared_inference_generation_arrays,
+)
 from src.mcts.native import get_native_mcts
+from src.models.data.registry import get_input_encoder
 from src.mcts.search import (
     _configure_inductor_for_selfplay,
     _debug_nested,
     _maybe_compile_selfplay_model,
 )
 
+_SHARED_INPUT_LOCK_STATE = threading.local()
+
+
+def _thread_holds_shared_input_lock(lock):
+    return id(lock) in getattr(_SHARED_INPUT_LOCK_STATE, "held_locks", set())
+
 
 def _configure_selfplay_worker_runtime(config, device_id):
     rl_cfg = config.get('reinforcement_learning', {})
     self_play_threads = rl_cfg.get('self_play_torch_threads', None)
-
-    _configure_inductor_for_selfplay(config)
 
     if self_play_threads is not None:
         try:
@@ -44,6 +66,10 @@ def _configure_selfplay_worker_runtime(config, device_id):
     else:
         device = torch.device(f'cuda:{device_id}' if torch.cuda.is_available() else 'cpu')
         if device.type == 'cuda':
+            # CPU-only clients used with central inference never compile a
+            # local model. Avoid importing torch._inductor in every spawned
+            # worker; it materially increases each process's committed RAM.
+            _configure_inductor_for_selfplay(config)
             torch.backends.cudnn.benchmark = True
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
@@ -53,12 +79,12 @@ def _configure_selfplay_worker_runtime(config, device_id):
     return device
 
 
-def _build_selfplay_worker_model(config, device):
+def _build_selfplay_worker_model(config, device, model_spec=None):
     from src.model import create_model
 
     worker_config = dict(config)
     worker_config['model'] = {**config.get('model', {}), 'print_summary': False}
-    model = create_model(worker_config).to(device)
+    model = create_model(worker_config, model_spec=model_spec).to(device)
     if device.type == 'cuda':
         model = model.to(memory_format=torch.channels_last)
     model.eval()
@@ -88,7 +114,11 @@ def _load_worker_model_state(model, model_state, rank):
     missing, unexpected = model.load_state_dict(model_state, strict=False)
     missing = [
         key for key in missing
-        if not (key.endswith('coord_x') or key.endswith('coord_y'))
+        if not (
+            key.endswith('coord_x')
+            or key.endswith('coord_y')
+            or key in {'search_q_fc.weight', 'search_q_fc.bias'}
+        )
     ]
     unexpected = [
         key for key in unexpected
@@ -99,6 +129,278 @@ def _load_worker_model_state(model, model_state, rank):
             f"Worker {rank}: incompatible state_dict. "
             f"Missing={missing}, Unexpected={unexpected}"
         )
+
+
+def _validate_central_model_input_contract(
+    config,
+    label,
+    checkpoint,
+    expected_model_spec=None,
+):
+    """Resolve and validate one label's checkpoint contract.
+
+    Central inference can host different architectures at once. Each request is
+    routed by label and carries inputs encoded for that label, so comparing a
+    checkpoint against the server's single active profile incorrectly rejects
+    valid mixed-version play.
+    """
+    from src.models.contracts import validate_model_spec
+    from src.models.data import validate_data_contract
+    from src.models.registry import resolve_model_spec
+
+    is_raw_state_dict = bool(
+        isinstance(checkpoint, dict)
+        and checkpoint
+        and "model_spec" not in checkpoint
+        and "model_architecture" not in checkpoint
+        and "model_state_dict" not in checkpoint
+        and "state_dict" not in checkpoint
+        and all(torch.is_tensor(value) for value in checkpoint.values())
+    )
+    if expected_model_spec is not None and is_raw_state_dict:
+        # In-memory state_dict snapshots need the caller's actual per-label
+        # metadata; inferring a new architecture from tensor shapes here would
+        # make mixed-version routing ambiguous.
+        checkpoint_spec = dict(expected_model_spec)
+        validate_model_spec(checkpoint_spec)
+        validate_data_contract(checkpoint_spec)
+    else:
+        checkpoint_spec = resolve_model_spec(config, checkpoint)
+    policy_spec = checkpoint_spec.get("policy_spec", {}) or {}
+    value_spec = checkpoint_spec.get("value_spec", {}) or {}
+    if (
+        int(policy_spec.get("action_size", 0) or 0) != 1858
+        or int(policy_spec.get("policy_planes", 0) or 0) != 73
+    ):
+        raise ValueError(
+            f"Central inference model {str(label or 'learner')!r} has unsupported "
+            f"policy output contract: {policy_spec!r}. Expected the 1858-action, "
+            "73-plane chess policy."
+        )
+    if int(value_spec.get("wdl_size", 0) or 0) != 3:
+        raise ValueError(
+            f"Central inference model {str(label or 'learner')!r} has unsupported "
+            f"value output contract: {value_spec!r}. Expected WDL size 3."
+        )
+    if expected_model_spec is not None and expected_model_spec != checkpoint_spec:
+        raise ValueError(
+            f"Central inference model {str(label or 'learner')!r} has a checkpoint "
+            "contract that differs from the per-label model_spec sent by its client. "
+            f"Client={expected_model_spec!r}; checkpoint={checkpoint_spec!r}."
+        )
+    return checkpoint_spec
+
+
+def _central_eval_cache_key(
+    model_label,
+    board_row,
+    legal_row,
+    legal_count,
+    native_hash_pair=None,
+):
+    """Build a compact cache key with a second independent input fingerprint.
+
+    The native 128-bit hash is the fast primary index when available. A
+    second 128 bits of an independent BLAKE2b-256 fingerprint make a native
+    hash collision a cache miss; without the native backend, the same digest
+    supplies both key halves. This remains probabilistic, but avoids storing a
+    full 10 KiB V9 input tensor per LRU entry.
+    """
+    board = np.asarray(board_row)
+    legal_count = int(legal_count)
+    legal = np.asarray(legal_row, dtype=np.int16).reshape(-1)[:legal_count]
+    fingerprint = hashlib.blake2b(digest_size=32, person=b'chess-nn-cache2')
+    fingerprint.update(board.dtype.str.encode('ascii'))
+    fingerprint.update(np.asarray(board.shape, dtype=np.int32).tobytes())
+    fingerprint.update(memoryview(board).cast('B'))
+    fingerprint.update(legal_count.to_bytes(2, 'little', signed=False))
+    if legal_count > 0:
+        fingerprint.update(memoryview(legal).cast('B'))
+    fingerprint = fingerprint.digest()
+    if native_hash_pair is not None:
+        primary = (
+            str(model_label),
+            int(native_hash_pair[0]),
+            int(native_hash_pair[1]),
+        )
+        verifier = fingerprint[16:]
+    else:
+        primary = (str(model_label), fingerprint[:16])
+        verifier = fingerprint[16:]
+    return primary, verifier
+
+
+class _SharedInputReservation:
+    """One locked input slot reserved by a remote MCTS worker."""
+
+    __slots__ = (
+        "client",
+        "slot",
+        "batch_size",
+        "input_planes",
+        "legal_cols",
+        "boards",
+        "legal_indices",
+        "legal_counts",
+        "thread_id",
+        "active",
+    )
+
+    def __init__(self, client, slot, batch_size, input_planes, legal_cols):
+        self.client = client
+        self.slot = int(slot)
+        self.batch_size = int(batch_size)
+        self.input_planes = int(input_planes)
+        self.legal_cols = int(legal_cols)
+        self.boards = client._shared_arrays["boards"][
+            self.slot, :self.batch_size, :self.input_planes
+        ]
+        self.legal_indices = client._shared_arrays["legal_indices"][
+            self.slot, :self.batch_size, :self.legal_cols
+        ]
+        self.legal_counts = client._shared_arrays["legal_counts"][
+            self.slot, :self.batch_size
+        ]
+        self.thread_id = threading.get_ident()
+        self.active = True
+
+
+class RemoteInferenceResponseBroker:
+    """Route one worker's response channel to concurrent inference callers.
+
+    A broker owns only its reader thread; the Pipe or queue remains owned by
+    its caller. Requests must register their response mailbox before they are
+    submitted so a fast server reply cannot race registration.
+    """
+
+    def __init__(self, response_queue):
+        self.response_queue = response_queue
+        self._lock = threading.Lock()
+        self._pending = {}
+        self._peak_pending_count = 0
+        self._failure = None
+        self._closed = False
+        self._stop_event = threading.Event()
+        self._reader = threading.Thread(
+            target=self._read_responses,
+            name="central-inference-response-broker",
+            daemon=True,
+        )
+        self._reader.start()
+
+    @property
+    def pending_count(self):
+        """Number of requests still waiting for a response."""
+        with self._lock:
+            return len(self._pending)
+
+    @property
+    def peak_pending_count(self):
+        """Highest number of simultaneously registered outstanding requests."""
+        with self._lock:
+            return self._peak_pending_count
+
+    def register(self, request_id):
+        """Create the response mailbox before putting the request on its queue."""
+        request_id = str(request_id)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Central inference response broker is unavailable.") from self._failure
+            if request_id in self._pending:
+                raise ValueError(f"Duplicate central inference request ID: {request_id}")
+            mailbox = Future()
+            self._pending[request_id] = mailbox
+            self._peak_pending_count = max(
+                self._peak_pending_count, len(self._pending)
+            )
+            return mailbox
+
+    def poison(self, error):
+        """Fail closed after an ambiguous request or response-channel failure."""
+        if not isinstance(error, BaseException):
+            error = RuntimeError(str(error))
+        self._fail(error)
+
+    def _fail(self, error):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._failure = error
+            pending = list(self._pending.values())
+            self._pending.clear()
+            self._stop_event.set()
+        for mailbox in pending:
+            if not mailbox.done():
+                try:
+                    mailbox.set_exception(error)
+                except Exception:
+                    # A caller may have cancelled its mailbox concurrently.
+                    pass
+
+    def close(self):
+        """Stop the reader and fail outstanding callers without closing its channel."""
+        self._fail(RuntimeError("Central inference response broker was closed."))
+        if self._reader is not threading.current_thread():
+            self._reader.join(timeout=1.0)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+    def _route_response(self, response):
+        if not isinstance(response, dict):
+            self._fail(
+                RuntimeError(
+                    "Central inference response channel returned a malformed response."
+                )
+            )
+            return
+        request_id = response.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            self._fail(
+                RuntimeError(
+                    "Central inference response channel returned a response without "
+                    "a valid request ID."
+                )
+            )
+            return
+        with self._lock:
+            mailbox = self._pending.pop(request_id, None)
+        # Unknown and late IDs can arrive after a timeout or on a reused channel;
+        # they are intentionally ignored instead of being delivered to another
+        # caller.
+        if mailbox is not None and not mailbox.done():
+            try:
+                mailbox.set_result(response)
+            except Exception:
+                pass
+
+    def _read_one(self):
+        channel = self.response_queue
+        if hasattr(channel, "poll") and hasattr(channel, "recv"):
+            if not channel.poll(0.1):
+                raise queue.Empty()
+            return channel.recv()
+        return channel.get(timeout=0.1)
+
+    def _read_responses(self):
+        while not self._stop_event.is_set():
+            try:
+                response = self._read_one()
+            except queue.Empty:
+                continue
+            except Exception as exc:
+                self._fail(
+                    RuntimeError(
+                        f"Central inference response channel failed: {exc}"
+                    )
+                )
+                return
+            self._route_response(response)
 
 
 class RemoteInferenceClient:
@@ -116,8 +418,26 @@ class RemoteInferenceClient:
         transport_dtype="float16",
         shared_buffer=None,
         shared_call_lock=None,
+        model_spec=None,
+        response_broker=None,
+        shared_slot_index=None,
     ):
         self.model_label = str(model_label or "learner")
+        self.model_spec = dict(model_spec) if isinstance(model_spec, dict) else None
+        input_spec = (self.model_spec or {}).get("input_spec", {}) or {}
+        policy_spec = (self.model_spec or {}).get("policy_spec", {}) or {}
+        # Older callers construct a single-model v9 proxy without model_spec.
+        # Keep that API working, while mixed-version callers pass explicit
+        # per-label metadata and never infer v10 from an untagged payload.
+        self.input_encoder_id = str(
+            input_spec.get("encoder_id", "planes_history_v1")
+        )
+        self.input_planes = (
+            int(input_spec["input_planes"])
+            if input_spec.get("input_planes") is not None
+            else None
+        )
+        self.action_size = int(policy_spec.get("action_size", 1858))
         self.request_queue = request_queue
         self.response_queue = response_queue
         self.worker_rank = int(worker_rank)
@@ -160,6 +480,7 @@ class RemoteInferenceClient:
         self.last_cache_suspensions = 0
         self.last_cache_reactivations = 0
         self.last_nn_evaluated_positions = 0
+        self._prediction_provenance_state = threading.local()
         self.last_server_cache_lookup_s = 0.0
         self.last_server_staging_copy_s = 0.0
         self.last_gpu_batch_fill = 0.0
@@ -168,8 +489,29 @@ class RemoteInferenceClient:
         self.transport_dtype = "float32" if transport_dtype in {"float32", "fp32"} else "float16"
         self._transport_np_dtype = np.float32 if self.transport_dtype == "float32" else np.float16
         self.shared_buffer = shared_buffer
+        self.response_broker = response_broker
+        if shared_slot_index is None:
+            self.shared_slot_index = None
+        else:
+            if shared_buffer is None:
+                raise ValueError("A fixed shared slot requires a shared inference buffer.")
+            slots = max(1, int(shared_buffer.get("slots", 1) or 1))
+            shared_slot_index = int(shared_slot_index)
+            if shared_slot_index < 0 or shared_slot_index >= slots:
+                raise ValueError(
+                    f"Shared slot index {shared_slot_index} is outside the buffer's "
+                    f"{slots} slots."
+                )
+            self.shared_slot_index = shared_slot_index
         self._shared_arrays = None
+        self._evaluation_generation_views = shared_inference_generation_arrays(shared_buffer)
         self._shared_call_lock = shared_call_lock or threading.Lock()
+        self._shared_input_state = threading.local()
+        # A CentralInferenceSession may expose several label-specific proxies
+        # over the same response queue. Serialize those proxies even when the
+        # transport uses ordinary queues (without a shared-memory slot), so a
+        # concurrent caller cannot consume another model's response.
+        self._serialize_calls = shared_call_lock is not None or shared_buffer is not None
         if shared_buffer is not None:
             self._shared_arrays = {
                 name: shared_inference_array(shared_buffer, name)
@@ -181,8 +523,35 @@ class RemoteInferenceClient:
             }
 
     @property
+    def _is_remote_inference_client(self):
+        return True
+
+    @property
+    def last_prediction_provenance(self):
+        """Per-calling-thread attribution for the most recent remote request."""
+        return getattr(self._prediction_provenance_state, "value", None)
+
+    @last_prediction_provenance.setter
+    def last_prediction_provenance(self, value):
+        self._prediction_provenance_state.value = value
+
+    @property
     def training(self):
         return self._training
+
+    def get_evaluation_generation(self):
+        """Return a stable ``(server UUID, model label, epoch)`` or ``None``.
+
+        Persistent NN-result/tree reuse must fail closed when the server is
+        loading weights, the shared descriptor is old, or generation metadata
+        is otherwise unavailable. This is a local shared-memory read, never an
+        inference RPC.
+        """
+        return read_shared_evaluation_generation(
+            self.shared_buffer,
+            self.model_label,
+            views=self._evaluation_generation_views,
+        )
 
     def eval(self):
         self._training = False
@@ -202,11 +571,119 @@ class RemoteInferenceClient:
             return self.response_queue.recv()
         return self.response_queue.get(timeout=wait_s)
 
+    def can_reserve_shared_inputs(
+        self, batch_size, legal_cols, *, input_dtype=None, input_planes=None
+    ):
+        """Whether this request fits the worker's FP16 shared input slots."""
+        if self._shared_arrays is None or self.transport_dtype != "float16":
+            return False
+        if (
+            input_dtype is not None
+            and np.dtype(input_dtype) != self._shared_arrays["boards"].dtype
+        ):
+            return False
+        buffer = self.shared_buffer
+        buffer_input_planes = int(buffer.get("input_planes", 0) or 0)
+        requested_input_planes = (
+            self.input_planes if input_planes is None else int(input_planes)
+        )
+        if requested_input_planes is None:
+            requested_input_planes = buffer_input_planes
+        return bool(
+            int(batch_size) > 0
+            and int(legal_cols) > 0
+            and int(batch_size) <= int(buffer.get("capacity", 0) or 0)
+            and int(legal_cols) <= int(buffer.get("max_legal_moves", 0) or 0)
+            and int(requested_input_planes) > 0
+            and int(requested_input_planes) <= buffer_input_planes
+            and (
+                self.input_planes is None
+                or int(requested_input_planes) == int(self.input_planes)
+            )
+        )
+
+    @contextmanager
+    def shared_input_buffers(
+        self, batch_size, legal_cols, *, input_dtype=None, input_planes=None
+    ):
+        """Reserve a shared slot while MCTS fills it and submits that request.
+
+        The reservation serializes model-label proxies that share the worker's
+        response channel and slot arena. It is intentionally explicit: ordinary
+        calls retain their existing copy-in behavior and output ownership.
+        """
+        batch_size = int(batch_size)
+        legal_cols = int(legal_cols)
+        if not self.can_reserve_shared_inputs(
+            batch_size,
+            legal_cols,
+            input_dtype=input_dtype,
+            input_planes=input_planes,
+        ):
+            yield None
+            return
+
+        wait_t0 = time.perf_counter()
+        lock_key = id(self._shared_call_lock)
+        if _thread_holds_shared_input_lock(self._shared_call_lock):
+            raise RuntimeError(
+                "Nested central shared-input reservations on one worker are unsupported."
+            )
+        self._shared_call_lock.acquire()
+        held_locks = getattr(_SHARED_INPUT_LOCK_STATE, "held_locks", None)
+        if held_locks is None:
+            held_locks = set()
+            _SHARED_INPUT_LOCK_STATE.held_locks = held_locks
+        held_locks.add(lock_key)
+        reservation = None
+        try:
+            self.last_shared_slot_wait_s = time.perf_counter() - wait_t0
+            if getattr(self._shared_input_state, "reservation", None) is not None:
+                raise RuntimeError("Nested central shared-input reservations are unsupported.")
+            slots = max(1, int(self.shared_buffer.get("slots", 1) or 1))
+            slot = (
+                self.shared_slot_index
+                if self.shared_slot_index is not None
+                else self._request_counter % slots
+            )
+            reservation_input_planes = (
+                self.input_planes if input_planes is None else int(input_planes)
+            )
+            if reservation_input_planes is None:
+                reservation_input_planes = int(
+                    self.shared_buffer.get("input_planes", 0) or 0
+                )
+            reservation = _SharedInputReservation(
+                self, slot, batch_size, reservation_input_planes, legal_cols
+            )
+            self._shared_input_state.reservation = reservation
+            yield reservation
+        finally:
+            if reservation is not None:
+                reservation.active = False
+                if getattr(self._shared_input_state, "reservation", None) is reservation:
+                    self._shared_input_state.reservation = None
+            held_locks.discard(lock_key)
+            self._shared_call_lock.release()
+
     def _ts(self):
         return time.strftime("%H:%M:%S")
 
     def __call__(self, board_tensors, apply_log_softmax=False, legal_index_matrix=None, **kwargs):
-        if self._shared_arrays is None:
+        reservation = getattr(self._shared_input_state, "reservation", None)
+        if reservation is not None and reservation.active and reservation.client is self:
+            return self._call_impl(
+                board_tensors,
+                apply_log_softmax=apply_log_softmax,
+                legal_index_matrix=legal_index_matrix,
+                _shared_input_reservation=reservation,
+                **kwargs,
+            )
+        if self._serialize_calls and _thread_holds_shared_input_lock(self._shared_call_lock):
+            raise RuntimeError(
+                "A different central model proxy cannot be called inside a shared-input reservation."
+            )
+        if not self._serialize_calls:
             return self._call_impl(
                 board_tensors,
                 apply_log_softmax=apply_log_softmax,
@@ -223,7 +700,14 @@ class RemoteInferenceClient:
                 **kwargs,
             )
 
-    def _call_impl(self, board_tensors, apply_log_softmax=False, legal_index_matrix=None, **kwargs):
+    def _call_impl(
+        self,
+        board_tensors,
+        apply_log_softmax=False,
+        legal_index_matrix=None,
+        _shared_input_reservation=None,
+        **kwargs,
+    ):
         if apply_log_softmax:
             raise ValueError("Remote inference proxy only supports raw policy logits.")
         self._request_counter += 1
@@ -232,6 +716,17 @@ class RemoteInferenceClient:
             boards_source = board_tensors.detach().to('cpu').contiguous().numpy()
         else:
             boards_source = np.asarray(board_tensors)
+        if boards_source.ndim != 4 or tuple(boards_source.shape[-2:]) != (8, 8):
+            raise ValueError(
+                "Central inference expects board tensors shaped [batch, planes, 8, 8]; "
+                f"received {tuple(boards_source.shape)} for model '{self.model_label}'."
+            )
+        if self.input_planes is not None and int(boards_source.shape[1]) != self.input_planes:
+            raise ValueError(
+                f"Central inference model '{self.model_label}' expects "
+                f"{self.input_planes} input planes from {self.input_encoder_id}, "
+                f"received {int(boards_source.shape[1])}."
+            )
         batch_size = int(boards_source.shape[0])
         legal_source = None
         legal_cols = 0
@@ -250,8 +745,10 @@ class RemoteInferenceClient:
             and legal_source is not None
             and batch_size <= int(self.shared_buffer.get("capacity", 0))
             and legal_cols <= int(self.shared_buffer.get("max_legal_moves", 0))
-            and int(boards_source.shape[1]) == int(self.shared_buffer.get("input_planes", -1))
+            and int(boards_source.shape[1]) <= int(self.shared_buffer.get("input_planes", -1))
         )
+        if _shared_input_reservation is not None and not shared_eligible:
+            raise RuntimeError("Reserved central inputs no longer match shared transport limits.")
         request = {
             "cmd": "infer",
             "rank": self.worker_rank,
@@ -263,14 +760,38 @@ class RemoteInferenceClient:
         }
         shared_slot = None
         if shared_eligible:
-            shared_slot = int((self._request_counter - 1) % int(self.shared_buffer.get("slots", 1)))
-            np.copyto(
-                self._shared_arrays["boards"][shared_slot, :batch_size],
-                boards_source,
-                casting="unsafe",
+            slots = max(1, int(self.shared_buffer.get("slots", 1) or 1))
+            shared_slot = int(
+                self.shared_slot_index
+                if self.shared_slot_index is not None
+                else (self._request_counter - 1) % slots
             )
-            self._shared_arrays["legal_indices"][shared_slot, :batch_size, :legal_cols] = legal_source
-            self._shared_arrays["legal_counts"][shared_slot, :batch_size] = legal_counts_source
+            if _shared_input_reservation is not None:
+                reservation = _shared_input_reservation
+                if (
+                    not isinstance(reservation, _SharedInputReservation)
+                    or reservation.client is not self
+                    or not reservation.active
+                    or reservation.thread_id != threading.get_ident()
+                    or reservation.slot != shared_slot
+                    or reservation.batch_size != batch_size
+                    or reservation.input_planes != int(boards_source.shape[1])
+                    or reservation.legal_cols != legal_cols
+                    or board_tensors is not reservation.boards
+                    or legal_index_matrix is not reservation.legal_indices
+                    or legal_counts is not reservation.legal_counts
+                ):
+                    raise RuntimeError("Invalid central shared-input reservation.")
+            else:
+                np.copyto(
+                    self._shared_arrays["boards"][
+                        shared_slot, :batch_size, :int(boards_source.shape[1])
+                    ],
+                    boards_source,
+                    casting="unsafe",
+                )
+                self._shared_arrays["legal_indices"][shared_slot, :batch_size, :legal_cols] = legal_source
+                self._shared_arrays["legal_counts"][shared_slot, :batch_size] = legal_counts_source
             shared_token = (
                 ((int(os.getpid()) & 0x7FFFFFFF) << 32)
                 | (int(self._request_counter) & 0xFFFFFFFF)
@@ -280,6 +801,7 @@ class RemoteInferenceClient:
                 "shared_memory": True,
                 "shared_slot": shared_slot,
                 "batch_size": batch_size,
+                "input_planes": int(boards_source.shape[1]),
                 "legal_cols": legal_cols,
                 "input_bytes": int(batch_size * np.prod(boards_source.shape[1:]) * np.dtype(np.float16).itemsize),
                 "shared_token": int(shared_token),
@@ -288,6 +810,7 @@ class RemoteInferenceClient:
         else:
             boards_np = np.ascontiguousarray(boards_source, dtype=self._transport_np_dtype)
             request["boards"] = boards_np
+            request["input_planes"] = int(boards_np.shape[1])
             if legal_source is not None:
                 request["legal_index_matrix"] = np.ascontiguousarray(legal_source, dtype=np.int16)
                 request["legal_counts"] = np.ascontiguousarray(legal_counts_source, dtype=np.int16)
@@ -297,7 +820,19 @@ class RemoteInferenceClient:
         request_started_perf = time.perf_counter()
         request["queued_at_perf"] = request_started_perf
         put_t0 = request_started_perf
-        self.request_queue.put(request)
+        response_mailbox = None
+        if self.response_broker is not None:
+            # Register before queue.put so an immediate server response cannot
+            # be consumed before its destination exists.
+            response_mailbox = self.response_broker.register(request_id)
+        try:
+            self.request_queue.put(request)
+        except Exception as exc:
+            if self.response_broker is not None:
+                self.response_broker.poison(
+                    RuntimeError(f"Central inference request submission failed: {exc}")
+                )
+            raise
         self.last_request_put_s = time.perf_counter() - put_t0
         if self.debug_enabled and not self._printed_first_request:
             self._printed_first_request = True
@@ -307,128 +842,363 @@ class RemoteInferenceClient:
                 f"transport={'shared' if shared_eligible else 'queue'}).",
                 flush=True,
             )
-        started_at = time.time()
-        deadline = None if self.timeout_s is None else started_at + self.timeout_s
-        next_warning_at = (
-            started_at + self.stall_warning_s
-            if self.stall_warning_s > 0.0
-            else None
-        )
-        while True:
-            now = time.time()
-            if deadline is not None:
-                remaining = deadline - now
-                if remaining <= 0:
-                    raise TimeoutError(f"Central inference timed out for model '{self.model_label}'.")
-                wait_s = min(max(remaining, 0.01), 1.0)
-            else:
-                wait_s = 1.0
-            if self.debug_enabled and next_warning_at is not None and now >= next_warning_at:
-                waited_s = now - started_at
-                print(
-                    f"[{self._ts()}] Central inference: worker {self.worker_rank} still waiting "
-                    f"{waited_s:.0f}s for model '{self.model_label}'.",
-                    flush=True,
-                )
-                next_warning_at = now + self.stall_warning_s
-            try:
-                response = self._receive_response(wait_s)
-            except queue.Empty:
-                continue
-            if response.get("request_id") != request_id:
-                response_request_id = str(response.get("request_id") or "")
-                if not response_request_id.startswith(f"{os.getpid()}_"):
-                    continue
-                raise RuntimeError(
-                    "Central inference response routing failed: "
-                    f"worker {self.worker_rank} received response for another request."
-                )
-            if not response.get("ok", False):
-                raise RuntimeError(response.get("error", "central inference failed"))
-            self.last_remote_wait_s = time.perf_counter() - request_started_perf
-            self.last_server_batch_size = int(response.get("server_batch_size", 0) or 0)
-            self.last_server_batch_target = int(response.get("server_batch_target", 0) or 0)
-            self.last_server_batch_auto = bool(response.get("server_batch_auto", False))
-            self.last_server_batch_auto_calibrated = bool(
-                response.get("server_batch_auto_calibrated", False)
+        if response_mailbox is not None:
+            started_at = time.time()
+            deadline = None if self.timeout_s is None else started_at + self.timeout_s
+            next_warning_at = (
+                started_at + self.stall_warning_s
+                if self.stall_warning_s > 0.0
+                else None
             )
-            self.last_response_compact_policy = bool(response.get("compact_policy", False))
-            self.last_server_queue_wait_s = float(response.get("server_queue_wait_s", 0.0) or 0.0)
-            self.last_server_descriptor_queue_wait_s = float(
-                response.get("server_descriptor_queue_wait_s", 0.0) or 0.0
+            while True:
+                now = time.time()
+                if deadline is not None:
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        timeout_error = TimeoutError(
+                            f"Central inference timed out for model '{self.model_label}'."
+                        )
+                        # The GPU may still write a shared slot after this caller
+                        # has stopped waiting, so no later request may reuse it.
+                        self.response_broker.poison(timeout_error)
+                        raise timeout_error
+                    wait_s = min(max(remaining, 0.01), 1.0)
+                else:
+                    wait_s = 1.0
+                try:
+                    response = response_mailbox.result(timeout=wait_s)
+                    break
+                except FutureTimeoutError as exc:
+                    now = time.time()
+                    if deadline is not None and now >= deadline:
+                        timeout_error = TimeoutError(
+                            f"Central inference timed out for model '{self.model_label}'."
+                        )
+                        # The GPU may still write a shared slot after this caller
+                        # has stopped waiting, so no later request may reuse it.
+                        self.response_broker.poison(timeout_error)
+                        raise timeout_error from exc
+                    if (
+                        self.debug_enabled
+                        and next_warning_at is not None
+                        and now >= next_warning_at
+                    ):
+                        waited_s = now - started_at
+                        print(
+                            f"[{self._ts()}] Central inference: worker {self.worker_rank} still waiting "
+                            f"{waited_s:.0f}s for model '{self.model_label}'.",
+                            flush=True,
+                        )
+                        next_warning_at = now + self.stall_warning_s
+        else:
+            started_at = time.time()
+            deadline = None if self.timeout_s is None else started_at + self.timeout_s
+            next_warning_at = (
+                started_at + self.stall_warning_s
+                if self.stall_warning_s > 0.0
+                else None
             )
-            self.last_server_batch_coalesce_wait_s = float(
-                response.get("server_batch_coalesce_wait_s", 0.0) or 0.0
-            )
-            self.last_server_pipeline_wait_s = float(
-                response.get("server_pipeline_wait_s", 0.0) or 0.0
-            )
-            self.last_server_output_finalize_wait_s = float(
-                response.get("server_output_finalize_wait_s", 0.0) or 0.0
-            )
-            self.last_server_output_pipeline_used = bool(
-                response.get("server_output_pipeline_used", False)
-            )
-            self.last_server_output_ready_checked = bool(
-                response.get("server_output_ready_checked", False)
-            )
-            self.last_server_output_early_published = bool(
-                response.get("server_output_early_published", False)
-            )
-            self.last_server_total_s = float(response.get("server_total_time_s", 0.0) or 0.0)
-            self.last_server_concat_s = float(response.get("server_concat_time_s", 0.0) or 0.0)
-            self.last_server_h2d_s = float(response.get("server_h2d_time_s", 0.0) or 0.0)
-            self.last_server_forward_s = float(response.get("server_forward_time_s", 0.0) or 0.0)
-            self.last_server_d2h_s = float(response.get("server_d2h_time_s", 0.0) or 0.0)
-            self.last_server_send_s = float(response.get("server_send_time_s", 0.0) or 0.0)
-            self.last_shared_bytes_avoided = int(response.get("shared_bytes_avoided", 0) or 0)
-            self.last_cache_queries = int(response.get("cache_queries", 0) or 0)
-            self.last_cache_bypassed_positions = int(
-                response.get("cache_bypassed_positions", 0) or 0
-            )
-            self.last_cache_hits = int(response.get("cache_hits", 0) or 0)
-            self.last_dedup_hits = int(response.get("dedup_hits", 0) or 0)
-            self.last_cache_suspensions = int(response.get("cache_suspensions", 0) or 0)
-            self.last_cache_reactivations = int(response.get("cache_reactivations", 0) or 0)
-            self.last_nn_evaluated_positions = int(response.get("nn_evaluated_positions", 0) or 0)
-            self.last_server_cache_lookup_s = float(response.get("server_cache_lookup_s", 0.0) or 0.0)
-            self.last_server_staging_copy_s = float(response.get("server_staging_copy_s", 0.0) or 0.0)
-            self.last_gpu_batch_fill = float(response.get("gpu_batch_fill", 0.0) or 0.0)
-            if self.debug_enabled and not self._printed_first_response:
-                self._printed_first_response = True
-                print(
-                    f"[{self._ts()}] Central inference: worker {self.worker_rank} received first "
-                    f"{self.model_label} response (server_batch={self.last_server_batch_size}).",
-                    flush=True,
-                )
-            if bool(response.get("shared_memory", False)):
-                response_slot = int(response.get("shared_slot", shared_slot if shared_slot is not None else 0))
-                expected_token = int(response.get("shared_token", 0) or 0)
-                actual_token = int(self._shared_arrays["response_tokens"][response_slot])
-                if expected_token <= 0 or actual_token != expected_token:
-                    raise RuntimeError(
-                        "Central inference shared-memory response token mismatch."
+            while True:
+                now = time.time()
+                if deadline is not None:
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        raise TimeoutError(f"Central inference timed out for model '{self.model_label}'.")
+                    wait_s = min(max(remaining, 0.01), 1.0)
+                else:
+                    wait_s = 1.0
+                if self.debug_enabled and next_warning_at is not None and now >= next_warning_at:
+                    waited_s = now - started_at
+                    print(
+                        f"[{self._ts()}] Central inference: worker {self.worker_rank} still waiting "
+                        f"{waited_s:.0f}s for model '{self.model_label}'.",
+                        flush=True,
                     )
-                response_batch = int(response.get("batch_size", batch_size))
-                policy_cols = int(response.get("policy_cols", legal_cols))
-                policy_np = self._shared_arrays[
-                    "policy_logits"
-                ][response_slot, :response_batch, :policy_cols].copy()
-                value_np = self._shared_arrays[
-                    "value_logits"
-                ][response_slot, :response_batch, :3].copy()
-                policy = torch.from_numpy(policy_np)
-                value = torch.from_numpy(value_np)
-            else:
-                policy_dtype = np.float16 if self.last_response_compact_policy else np.float32
-                policy = torch.from_numpy(np.asarray(response["policy_logits"], dtype=policy_dtype))
-                value = torch.from_numpy(np.asarray(response["value_logits"], dtype=np.float32))
-            return policy, value
+                    next_warning_at = now + self.stall_warning_s
+                try:
+                    response = self._receive_response(wait_s)
+                except queue.Empty:
+                    continue
+                if response.get("request_id") != request_id:
+                    response_request_id = str(response.get("request_id") or "")
+                    if not response_request_id.startswith(f"{os.getpid()}_"):
+                        continue
+                    raise RuntimeError(
+                        "Central inference response routing failed: "
+                        f"worker {self.worker_rank} received response for another request."
+                    )
+                break
+        if not response.get("ok", False):
+            raise RuntimeError(response.get("error", "central inference failed"))
+        response_provenance = response.get("prediction_provenance")
+        if (
+            isinstance(response_provenance, dict)
+            and type(response_provenance.get("schema_version")) is int
+            and response_provenance.get("schema_version")
+            == _PREDICTION_PROVENANCE_SCHEMA_VERSION
+        ):
+            row_sources = response_provenance.get("row_sources")
+        else:
+            row_sources = None
+        self.last_prediction_provenance = _prediction_provenance_for_sources(
+            row_sources, batch_size
+        )
+        self.last_remote_wait_s = time.perf_counter() - request_started_perf
+        self.last_server_batch_size = int(response.get("server_batch_size", 0) or 0)
+        self.last_server_batch_target = int(response.get("server_batch_target", 0) or 0)
+        self.last_server_batch_auto = bool(response.get("server_batch_auto", False))
+        self.last_server_batch_auto_calibrated = bool(
+            response.get("server_batch_auto_calibrated", False)
+        )
+        self.last_response_compact_policy = bool(response.get("compact_policy", False))
+        self.last_server_queue_wait_s = float(response.get("server_queue_wait_s", 0.0) or 0.0)
+        self.last_server_descriptor_queue_wait_s = float(
+            response.get("server_descriptor_queue_wait_s", 0.0) or 0.0
+        )
+        self.last_server_batch_coalesce_wait_s = float(
+            response.get("server_batch_coalesce_wait_s", 0.0) or 0.0
+        )
+        self.last_server_pipeline_wait_s = float(
+            response.get("server_pipeline_wait_s", 0.0) or 0.0
+        )
+        self.last_server_output_finalize_wait_s = float(
+            response.get("server_output_finalize_wait_s", 0.0) or 0.0
+        )
+        self.last_server_output_pipeline_used = bool(
+            response.get("server_output_pipeline_used", False)
+        )
+        self.last_server_output_ready_checked = bool(
+            response.get("server_output_ready_checked", False)
+        )
+        self.last_server_output_early_published = bool(
+            response.get("server_output_early_published", False)
+        )
+        self.last_server_total_s = float(response.get("server_total_time_s", 0.0) or 0.0)
+        self.last_server_concat_s = float(response.get("server_concat_time_s", 0.0) or 0.0)
+        self.last_server_h2d_s = float(response.get("server_h2d_time_s", 0.0) or 0.0)
+        self.last_server_forward_s = float(response.get("server_forward_time_s", 0.0) or 0.0)
+        self.last_server_d2h_s = float(response.get("server_d2h_time_s", 0.0) or 0.0)
+        self.last_server_send_s = float(response.get("server_send_time_s", 0.0) or 0.0)
+        self.last_shared_bytes_avoided = int(response.get("shared_bytes_avoided", 0) or 0)
+        self.last_cache_queries = int(response.get("cache_queries", 0) or 0)
+        self.last_cache_bypassed_positions = int(
+            response.get("cache_bypassed_positions", 0) or 0
+        )
+        self.last_cache_hits = int(response.get("cache_hits", 0) or 0)
+        self.last_dedup_hits = int(response.get("dedup_hits", 0) or 0)
+        self.last_cache_suspensions = int(response.get("cache_suspensions", 0) or 0)
+        self.last_cache_reactivations = int(response.get("cache_reactivations", 0) or 0)
+        self.last_nn_evaluated_positions = int(response.get("nn_evaluated_positions", 0) or 0)
+        self.last_server_cache_lookup_s = float(response.get("server_cache_lookup_s", 0.0) or 0.0)
+        self.last_server_staging_copy_s = float(response.get("server_staging_copy_s", 0.0) or 0.0)
+        self.last_gpu_batch_fill = float(response.get("gpu_batch_fill", 0.0) or 0.0)
+        if self.debug_enabled and not self._printed_first_response:
+            self._printed_first_response = True
+            print(
+                f"[{self._ts()}] Central inference: worker {self.worker_rank} received first "
+                f"{self.model_label} response (server_batch={self.last_server_batch_size}).",
+                flush=True,
+            )
+        if bool(response.get("shared_memory", False)):
+            response_slot = int(response.get("shared_slot", shared_slot if shared_slot is not None else 0))
+            expected_token = int(response.get("shared_token", 0) or 0)
+            actual_token = int(self._shared_arrays["response_tokens"][response_slot])
+            if expected_token <= 0 or actual_token != expected_token:
+                raise RuntimeError(
+                    "Central inference shared-memory response token mismatch."
+                )
+            response_batch = int(response.get("batch_size", batch_size))
+            policy_cols = int(response.get("policy_cols", legal_cols))
+            policy_np = self._shared_arrays[
+                "policy_logits"
+            ][response_slot, :response_batch, :policy_cols].copy()
+            value_np = self._shared_arrays[
+                "value_logits"
+            ][response_slot, :response_batch, :3].copy()
+            policy = torch.from_numpy(policy_np)
+            value = torch.from_numpy(value_np)
+        else:
+            policy_dtype = np.float16 if self.last_response_compact_policy else np.float32
+            policy = torch.from_numpy(np.asarray(response["policy_logits"], dtype=policy_dtype))
+            value = torch.from_numpy(np.asarray(response["value_logits"], dtype=np.float32))
+        return policy, value
 
 
 def _central_inference_option(config, key, default=None):
     shared_cfg = (config or {}).get('central_inference', {}) or {}
     return shared_cfg.get(key, default)
+
+
+def _central_pinned_staging_active(config_enabled, device_type):
+    """Pinned input staging is a CUDA-only optimization."""
+    return bool(config_enabled and str(device_type) == 'cuda')
+
+
+class _DeferredCentralOutput:
+    """Own one async D2H result until its response is safely published."""
+
+    def __init__(self, record_stage_stats):
+        self._record_stage_stats = record_stage_stats
+        self._stage = None
+        self._next_slot = 0
+
+    @property
+    def pending(self):
+        return self._stage is not None
+
+    @property
+    def stage(self):
+        return self._stage
+
+    def next_slot(self):
+        slot = self._next_slot
+        self._next_slot ^= 1
+        return slot
+
+    def finalize(self):
+        if self._stage is None:
+            return None
+        stage = self._stage
+        try:
+            stats = stage['finalize']()
+            self._record_stage_stats(
+                stats,
+                time.perf_counter() - stage['started_at'],
+            )
+            return stats
+        finally:
+            self._stage = None
+
+    def take_queued_request(self, request_queue):
+        """Use existing queue work to hide output latency; never block for it."""
+        if self._stage is None:
+            return False, None
+        if not self._stage.get('early_publish_safe', False):
+            self.finalize()
+            return False, None
+        try:
+            return True, request_queue.get_nowait()
+        except queue.Empty:
+            self.finalize()
+            return False, None
+
+    def finish_before_request(self, request):
+        """Enforce output ownership and model control barriers."""
+        if self._stage is not None and (
+            not self._stage.get('early_publish_safe', False)
+            or str(request.get('cmd', '')) != 'infer'
+        ):
+            self.finalize()
+
+    def finalize_if_ready(self):
+        """Publish an already-completed event without stalling the GPU stream."""
+        if self._stage is None or not self._stage.get('early_publish_safe', False):
+            return False
+        try:
+            ready = bool(self._stage['ready']())
+        except Exception:
+            # Retain the synchronize-and-publish fallback when event query is
+            # unavailable on a CUDA runtime.
+            ready = False
+        self._stage['mark_ready'](ready)
+        if ready:
+            self.finalize()
+        return ready
+
+    def complete_launch(self, launched, started_at):
+        """Release the prior slot after launch, then retain the new output."""
+        if self._stage is not None:
+            self.finalize()
+        finalize = launched.get('deferred_finalize')
+        if finalize is None:
+            self._record_stage_stats(
+                launched,
+                time.perf_counter() - started_at,
+            )
+            return
+        self._stage = {
+            'finalize': finalize,
+            'ready': launched['deferred_ready'],
+            'mark_ready': launched['mark_deferred_ready'],
+            'early_publish_safe': bool(launched.get('early_publish_safe', False)),
+            'started_at': started_at,
+        }
+
+
+class _PinnedInputTransferLease:
+    """Keep pinned host inputs alive and immutable until their H2D copy ends."""
+
+    @staticmethod
+    def _storage_key(tensor):
+        if tensor is None or not bool(getattr(tensor, 'is_pinned', lambda: False)()):
+            return None
+        try:
+            return int(tensor.untyped_storage().data_ptr())
+        except Exception:
+            return int(tensor.data_ptr())
+
+    def __init__(self):
+        self._events = {}
+
+    def wait_before_overwrite(self, tensor):
+        key = self._storage_key(tensor)
+        if key is None:
+            return False
+        event = self._events.get(key)
+        if event is None:
+            return False
+        event.synchronize()
+        return True
+
+    def release(self, tensor):
+        key = self._storage_key(tensor)
+        if key is None:
+            return False
+        event = self._events.pop(key, None)
+        if event is None:
+            return False
+        event.synchronize()
+        return True
+
+    def record_transfer(self, tensor, stream, event_factory):
+        key = self._storage_key(tensor)
+        if key is None:
+            return False
+        event = self._events.get(key)
+        if event is None:
+            event = event_factory()
+        try:
+            event.record(stream)
+        except Exception:
+            # If the completion fence cannot be recorded, wait on the stream
+            # before allowing the caller to reuse the pinned allocation.
+            stream.synchronize()
+            raise
+        self._events[key] = event
+        return True
+
+    def synchronize_all(self):
+        events, self._events = self._events, {}
+        first_error = None
+        for event in events.values():
+            try:
+                event.synchronize()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+
+def _resolve_inference_cache_settings(config):
+    """Resolve the shared inference cache's generic enable and capacity settings."""
+    return (
+        bool(_central_inference_option(config, 'cache_enabled', True)),
+        max(
+            0,
+            int(_central_inference_option(config, 'cache_max_entries', 50000) or 0),
+        ),
+    )
 
 
 class _AdaptiveInferenceCacheGate:
@@ -511,12 +1281,7 @@ def _prioritize_central_inference_process():
 
 
 def _central_compile_batch_buckets(max_batch):
-    """Return a small fixed shape set for compiled central inference.
-
-    CUDAGraph records one graph per observed batch shape. Keeping at most eight
-    shapes avoids graph proliferation while retaining dense buckets around the
-    measured self-play operating range (roughly 250-320 positions).
-    """
+    """Return the production fixed shape set for compiled central inference."""
     max_batch = max(1, int(max_batch))
     if max_batch <= 64:
         # Elo/eval servers run much smaller groups; retaining 1/8/16 avoids
@@ -525,7 +1290,12 @@ def _central_compile_batch_buckets(max_batch):
     elif max_batch <= 128:
         candidates = (1, 8, 16, 32, 64, 96, max_batch)
     else:
+        # Preserve small requests at their real shape even when this server
+        # also handles large batches. Padding B=1/8 to 32 adds unnecessary
+        # forward work for the common interactive path.
         candidates = (
+            1,
+            8,
             32,
             64,
             128,
@@ -674,6 +1444,8 @@ def central_inference_server(
     control_queue=None,
     server_rank=None,
     shared_buffers=None,
+    *,
+    _compile_batch_buckets_override=None,
 ):
     """Own GPU inference and batch requests coming from self-play workers."""
     rl_cfg = config.get('reinforcement_learning', {})
@@ -692,11 +1464,27 @@ def central_inference_server(
     )
     quiet_startup = True
     central_use_compile = bool(_central_inference_option(config, 'use_compile', False))
-    compile_batch_buckets = (
-        _central_compile_batch_buckets(max_batch)
-        if central_use_compile
-        else ()
+    eager_warmup_on_load = bool(
+        _central_inference_option(config, 'eager_warmup_on_load', False)
     )
+    if central_use_compile:
+        if _compile_batch_buckets_override is None:
+            compile_batch_buckets = _central_compile_batch_buckets(max_batch)
+        else:
+            compile_batch_buckets = tuple(sorted({
+                int(batch_size)
+                for batch_size in _compile_batch_buckets_override
+            }))
+            if not compile_batch_buckets or any(
+                batch_size < 1 or batch_size > max_batch
+                for batch_size in compile_batch_buckets
+            ):
+                raise ValueError(
+                    "Central inference compile bucket override must contain sizes "
+                    f"between 1 and max_batch_size={max_batch}."
+                )
+    else:
+        compile_batch_buckets = ()
     auto_batch_enabled = bool(
         _central_inference_option(config, 'auto_batch_size', True)
     )
@@ -704,6 +1492,22 @@ def central_inference_server(
         _central_inference_option(config, 'output_pipeline_enabled', True)
     )
     sync_timing = bool(_central_inference_option(config, 'sync_timing', debug_enabled))
+    profile_forward_shapes = bool(
+        _central_inference_option(config, 'profile_forward_shapes', False)
+    )
+    profile_cuda_graphs = bool(
+        _central_inference_option(config, 'profile_cuda_graphs', False)
+    )
+    cuda_graph_forward_enabled = bool(
+        _central_inference_option(config, 'cuda_graph_forward_enabled', False)
+    ) and not central_use_compile
+    cuda_graph_hot_shapes = _central_inference_option(
+        config, 'cuda_graph_forward_hot_shapes', {}
+    ) or {}
+    cuda_graph_min_observations = max(
+        1,
+        int(_central_inference_option(config, 'cuda_graph_forward_min_observations', 4) or 4),
+    )
     transport_dtype = str(_central_inference_option(config, 'transport_dtype', 'float16') or 'float16').lower()
     transport_np_dtype = np.float32 if transport_dtype in {'float32', 'fp32'} else np.float16
     shared_buffers = {
@@ -722,20 +1526,21 @@ def central_inference_server(
         }
         for rank, spec in shared_buffers.items()
     }
+    evaluation_generation_publisher = SharedInferenceGenerationPublisher(
+        shared_buffers.values()
+    )
+    server_incarnation = uuid.uuid4().hex
+    evaluation_generation_publisher.initialize(server_incarnation)
     batch_controller = _AdaptiveBatchController(
         max_batch=max_batch,
-        compile_buckets=_central_compile_batch_buckets(max_batch),
+        compile_buckets=compile_batch_buckets,
         worker_count=(
             len(shared_arrays_by_rank)
             or (len(response_queues) if response_queues is not None else 1)
         ),
         enabled=auto_batch_enabled,
     )
-    cache_enabled = bool(_central_inference_option(config, 'cache_enabled', True))
-    cache_max_entries = max(
-        0,
-        int(_central_inference_option(config, 'cache_max_entries', 50000) or 0),
-    )
+    cache_enabled, cache_max_entries = _resolve_inference_cache_settings(config)
     cache = OrderedDict()
     native_server_kernels = get_native_mcts()
     native_hash_scratch = np.empty((max_batch, 2), dtype=np.uint64)
@@ -755,10 +1560,12 @@ def central_inference_server(
         min_saved_rate=cache_min_saved_rate,
         cooldown_positions=cache_reprobe_cooldown_positions,
     )
-    pinned_staging_enabled = bool(
+    pinned_staging_requested = bool(
         _central_inference_option(config, 'pinned_staging_enabled', False)
     )
+    pinned_staging_enabled = False
     pinned_staging = {}
+    pinned_input_lease = _PinnedInputTransferLease()
     gpu_input_buffers = {}
     prepare_executor = None
     central_use_bfloat16 = bool(_central_inference_option(
@@ -767,10 +1574,18 @@ def central_inference_server(
         config.get('hardware', {}).get('use_bfloat16', False),
     ))
     central_amp_dtype = torch.bfloat16 if central_use_bfloat16 else torch.float16
+    deferred_output = None
 
     try:
         _prioritize_central_inference_process()
         device = _configure_selfplay_worker_runtime(config, device_id)
+        pinned_staging_enabled = _central_pinned_staging_active(
+            pinned_staging_requested,
+            device.type,
+        )
+        cuda_graph_forward_enabled = (
+            cuda_graph_forward_enabled and device.type == 'cuda'
+        )
         output_copy_stream = torch.cuda.Stream(device=device) if device.type == 'cuda' else None
         fused_legal_output = None
         if device.type == 'cuda':
@@ -839,6 +1654,10 @@ def central_inference_server(
                 _central_inference_option(config, 'cudnn_benchmark', False)
             )
         models = {}
+        model_specs = {}
+        forward_shape_histogram = {}
+        forward_graph_runners = {}
+        forward_graph_hot_shapes = {}
         compiled_base_models = {}
         compiled_wrappers = {}
 
@@ -855,14 +1674,44 @@ def central_inference_server(
                 flush=True,
             )
 
-        def _warmup_central_model(model, label):
-            if not central_use_compile or device.type != 'cuda':
+        def _warmup_central_model(model, label, *, eager_only=False):
+            if device.type != 'cuda':
                 return None
-            warmup_batches = list(compile_batch_buckets)
+            if eager_only:
+                if not eager_warmup_on_load:
+                    return None
+                warmup_batches = [1]
+            else:
+                if not central_use_compile:
+                    return None
+                warmup_batches = list(compile_batch_buckets)
             if not warmup_batches:
                 return None
-            history_positions = int(config.get('model', {}).get('history_positions', 0) or 0)
-            input_planes = 16 * (1 + history_positions)
+            model_spec = getattr(model, 'model_spec', {}) or {}
+            input_spec = model_spec.get('input_spec', {}) or {}
+            history_positions = int(
+                input_spec.get(
+                    'history_positions',
+                    (config.get('model', {}) or {}).get('history_positions', 0),
+                )
+                or 0
+            )
+            encoder_id = str(
+                input_spec.get(
+                    'encoder_id',
+                    (config.get('model', {}) or {}).get(
+                        'input_encoder_id',
+                        'planes_history_v1',
+                    ),
+                )
+            )
+            encoder = get_input_encoder(encoder_id)
+            input_planes = int(
+                input_spec.get(
+                    'input_planes',
+                    encoder.input_planes(history_positions),
+                )
+            )
             use_amp = bool(config.get('hardware', {}).get('use_amp', False))
             dummy_dtype = torch.float16 if use_amp and transport_np_dtype == np.float16 else torch.float32
             if debug_enabled:
@@ -883,10 +1732,12 @@ def central_inference_server(
                         device=device,
                         dtype=dummy_dtype,
                     ).to(memory_format=torch.channels_last)
-                    with torch.autocast(device_type='cuda', enabled=use_amp, dtype=central_amp_dtype):
-                        policy_logits, value_logits = model(
-                            dummy_input, apply_log_softmax=False
-                        )
+                    policy_logits, value_logits = predict_raw(
+                        model,
+                        dummy_input,
+                        use_amp=use_amp,
+                        amp_dtype=central_amp_dtype,
+                    )
                     if fused_legal_output is not None and not fused_warmup_done:
                         # Warm any actual model output dtype before serving.
                         # Width/strides stay runtime scalars in the Triton
@@ -910,20 +1761,42 @@ def central_inference_server(
                 )
             return warmup_s
 
-        def _load_model(label, state):
+        def _load_model(label, state, model_spec):
             nonlocal central_use_compile
+            from src.models.registry import config_for_model_spec
+
             label = str(label or "learner")
+            forward_graph_hot_shapes.pop(label, None)
+            previous_runner = forward_graph_runners.pop(label, None)
+            if previous_runner is not None:
+                previous_runner.clear()
+            model_spec = _validate_central_model_input_contract(
+                config,
+                label,
+                state,
+                expected_model_spec=model_spec,
+            )
+            model_config = config_for_model_spec(config, model_spec)
             load_info = {
                 "label": label,
                 "compiled": bool(central_use_compile),
                 "reused": False,
                 "warmup_s": None,
+                "folded_conv_bn_pairs": 0,
+                "fvi_inference_copy": False,
+                "fvi_scale_modules_folded": 0,
+                "fvi_runtime_scale_modules": 0,
             }
             if debug_enabled:
                 print(f"[{_ts()}] Central inference: loading model '{label}' on {device}...", flush=True)
             if central_use_compile:
                 if label in compiled_wrappers and label in compiled_base_models:
                     base_model = compiled_base_models[label]
+                    if getattr(base_model, 'model_spec', None) != model_spec:
+                        raise RuntimeError(
+                            f"Central inference label '{label}' changed model_spec while its "
+                            "compiled runtime was resident"
+                        )
                     _load_worker_model_state(base_model, state, rank=-1)
                     base_model.eval()
                     model = compiled_wrappers[label]
@@ -931,12 +1804,16 @@ def central_inference_server(
                     if debug_enabled:
                         print(f"[{_ts()}] Central inference: reused compiled model '{label}'.", flush=True)
                 else:
-                    base_model = _build_selfplay_worker_model(config, device)
+                    base_model = _build_selfplay_worker_model(
+                        model_config,
+                        device,
+                        model_spec=model_spec,
+                    )
                     _load_worker_model_state(base_model, state, rank=-1)
                     base_model.eval()
                     model = _maybe_compile_selfplay_model(
                         base_model,
-                        config,
+                        model_config,
                         device,
                         rank=compile_rank,
                         model_label=f"central:{label}",
@@ -974,13 +1851,128 @@ def central_inference_server(
                     else:
                         load_info["compiled"] = False
             else:
-                model = _build_selfplay_worker_model(config, device)
+                model = _build_selfplay_worker_model(
+                    model_config,
+                    device,
+                    model_spec=model_spec,
+                )
                 _load_worker_model_state(model, state, rank=-1)
                 model.eval()
+            # v10 keeps fixed variance scales explicit in the trainable
+            # module. Fold adjacent scales only on a fresh eval copy, after
+            # checkpoint weights are loaded and before CUDA graphs are built.
+            # Compiled models retain the explicit scales for compiler fusion.
+            if (
+                not load_info["compiled"]
+                and str(model_spec.get("architecture_id", "")) == "nested_cnn_v10"
+            ):
+                try:
+                    autocast_dtype = (
+                        central_amp_dtype
+                        if bool(config.get("hardware", {}).get("use_amp", False))
+                        and device.type == "cuda"
+                        else None
+                    )
+                    model = model.make_inference_copy(
+                        autocast_dtype=autocast_dtype
+                    )
+                    load_info["fvi_inference_copy"] = True
+                    load_info["fvi_prepacked_dtype"] = (
+                        str(autocast_dtype)
+                        if autocast_dtype is not None
+                        else None
+                    )
+                    load_info["fvi_scale_modules_folded"] = int(
+                        getattr(model, "_fvi_folded_scale_count", 0)
+                    )
+                    load_info["fvi_runtime_scale_modules"] = int(
+                        getattr(model, "_fvi_runtime_scale_count", 0)
+                    )
+                except Exception as exc:
+                    print(
+                        f"WARNING: Central inference: v10 FVI scale folding skipped "
+                        f"for '{label}' ({type(exc).__name__}: {exc}); using the "
+                        "correct explicit-scale eval model.",
+                        flush=True,
+                    )
+            elif (
+                not load_info["compiled"]
+                and bool(_central_inference_option(config, 'fold_eval_conv_bn', False))
+            ):
+                try:
+                    from src.inference.conv_bn_folding import fold_eval_conv_bn_copy
+
+                    model, folded_pairs = fold_eval_conv_bn_copy(model)
+                    load_info["folded_conv_bn_pairs"] = int(folded_pairs)
+                except Exception as exc:
+                    # Folding is an optional inference optimization. Keep
+                    # the original, checkpoint-loaded model if its topology
+                    # or frozen BN state is not one of the validated cases.
+                    print(
+                        f"WARNING: Central inference: Conv-BN folding skipped for '{label}' "
+                        f"({type(exc).__name__}: {exc}); using the original model.",
+                        flush=True,
+                    )
+            if not load_info["compiled"] and eager_warmup_on_load:
+                try:
+                    load_info["warmup_s"] = _warmup_central_model(
+                        model,
+                        label,
+                        eager_only=True,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Central inference requested eager warmup for model "
+                        f"'{label}', but its batch-1 forward failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
             models[label] = model
+            model_specs[label] = model_spec
             if debug_enabled:
                 print(f"[{_ts()}] Central inference: model '{label}' ready.", flush=True)
             return load_info
+
+        def _graph_forward_hot_sizes(model_label):
+            if not cuda_graph_forward_enabled:
+                return ()
+            model_label = str(model_label)
+            if model_label in forward_graph_hot_shapes:
+                return forward_graph_hot_shapes[model_label]
+            spec = model_specs.get(str(model_label), {}) or {}
+            architecture_id = str(spec.get('architecture_id', '') or '')
+            if architecture_id not in {'se_cnn_v9', 'nested_cnn_v10'}:
+                forward_graph_hot_shapes[model_label] = ()
+                return ()
+            hot_shapes = cuda_graph_hot_shapes.get(architecture_id, ())
+            try:
+                hot_shapes = tuple(sorted({int(size) for size in hot_shapes if 0 < int(size) <= max_batch}))
+            except (TypeError, ValueError):
+                hot_shapes = ()
+            forward_graph_hot_shapes[model_label] = hot_shapes
+            return hot_shapes
+
+        def _graph_forward_runner(model_label, model):
+            hot_shapes = _graph_forward_hot_sizes(model_label)
+            if not hot_shapes:
+                return None
+            runner = forward_graph_runners.get(str(model_label))
+            if runner is None:
+                from src.inference.cuda_graph_forward import CUDAGraphForwardRunner
+
+                runner = CUDAGraphForwardRunner(
+                    model,
+                    device,
+                    use_amp=bool(config.get('hardware', {}).get('use_amp', False)),
+                    amp_dtype=central_amp_dtype,
+                    exact_batch_sizes=hot_shapes,
+                    min_capture_observations=cuda_graph_min_observations,
+                    max_entries=min(8, len(hot_shapes)),
+                    max_graph_memory_fraction=0.04,
+                    min_free_memory_bytes=512 * 1024 * 1024,
+                    warmup_iterations=3,
+                )
+                forward_graph_runners[str(model_label)] = runner
+            return runner
 
         def _response_queue_for(req):
             if isinstance(response_queues, dict):
@@ -1002,7 +1994,59 @@ def central_inference_server(
                 return np.asarray(req['boards'], dtype=transport_np_dtype)
             slot = int(req.get('shared_slot', 0))
             batch_size = int(req.get('batch_size', 0))
-            return arrays['boards'][slot, :batch_size]
+            input_planes = int(req.get('input_planes', 0) or 0)
+            return arrays['boards'][slot, :batch_size, :input_planes]
+
+        def _validate_infer_request(req):
+            label = str(req.get("model_label", "learner"))
+            model_spec = model_specs.get(label)
+            if model_spec is None:
+                raise ValueError(f"Central inference has no model loaded for label '{label}'.")
+            expected_planes = int(model_spec["input_spec"]["input_planes"])
+            if bool(req.get("shared_memory", False)):
+                arrays = _shared_request_arrays(req)
+                if arrays is None:
+                    raise ValueError(
+                        "Central inference shared-memory request has no buffer for "
+                        f"worker {int(req.get('rank', -1))}."
+                    )
+                slot = int(req.get("shared_slot", -1))
+                batch_size = int(req.get("batch_size", 0) or 0)
+                logical_planes = int(req.get("input_planes", 0) or 0)
+                physical = arrays["boards"]
+                if not 0 <= slot < int(physical.shape[0]):
+                    raise ValueError(f"Invalid shared-memory slot {slot}.")
+                if not 0 < batch_size <= int(physical.shape[1]):
+                    raise ValueError(f"Invalid shared-memory batch size {batch_size}.")
+                if logical_planes != expected_planes:
+                    raise ValueError(
+                        f"Central inference model '{label}' expects {expected_planes} "
+                        f"input planes, shared request declares {logical_planes}."
+                    )
+                if logical_planes > int(physical.shape[2]):
+                    raise ValueError(
+                        f"Central inference shared buffer holds {physical.shape[2]} planes, "
+                        f"but model '{label}' requires {logical_planes}."
+                    )
+                legal_cols = int(req.get("legal_cols", 0) or 0)
+                if legal_cols < 0 or legal_cols > int(arrays["legal_indices"].shape[2]):
+                    raise ValueError(f"Invalid shared-memory legal-move width {legal_cols}.")
+                return
+
+            boards = np.asarray(req.get("boards"))
+            if boards.ndim != 4 or tuple(boards.shape[-2:]) != (8, 8):
+                raise ValueError(
+                    "Central inference expects board tensors shaped [batch, planes, 8, 8]; "
+                    f"received {tuple(boards.shape)} for model '{label}'."
+                )
+            actual_planes = int(boards.shape[1])
+            declared_planes = int(req.get("input_planes", actual_planes) or 0)
+            if actual_planes != expected_planes or declared_planes != expected_planes:
+                raise ValueError(
+                    f"Central inference model '{label}' expects {expected_planes} input "
+                    f"planes, queue request has shape {actual_planes} and declares "
+                    f"{declared_planes}."
+                )
 
         def _request_legal_indices(req):
             arrays = _shared_request_arrays(req)
@@ -1045,6 +2089,11 @@ def central_inference_server(
             torch_dtype = torch.float16 if np_dtype == np.float16 else torch.float32
             key = (str(name), np_dtype.str, tuple(trailing_shape))
             tensor = pinned_staging.get(key)
+            if tensor is not None:
+                if int(tensor.shape[0]) < int(rows):
+                    pinned_input_lease.release(tensor)
+                else:
+                    pinned_input_lease.wait_before_overwrite(tensor)
             if tensor is None or int(tensor.shape[0]) < int(rows):
                 capacity = max(max_batch, int(rows))
                 try:
@@ -1057,6 +2106,20 @@ def central_inference_server(
                     return None
                 pinned_staging[key] = tensor
             return tensor
+
+        def _record_pinned_input_transfer(source_tensor):
+            if not (pinned_staging_enabled and device.type == 'cuda'):
+                return
+            if getattr(source_tensor, 'device', None) is None:
+                return
+            if source_tensor.device.type != 'cpu' or not source_tensor.is_pinned():
+                return
+            stream = torch.cuda.current_stream(device)
+            pinned_input_lease.record_transfer(
+                source_tensor,
+                stream,
+                torch.cuda.Event,
+            )
 
         def _prepare_group_inputs(requests, compute_hashes=False):
             """Assemble one server batch without touching the model or cache."""
@@ -1158,10 +2221,19 @@ def central_inference_server(
                 legal_counts = None
 
             native_hashes = None
+            requested_label = str(
+                requests[0].get('model_label', 'learner')
+                if requests
+                else 'learner'
+            )
+            requested_model = models.get(requested_label)
+            path_dependent_input = str(
+                getattr(requested_model, 'input_encoder_id', '')
+            ) == 'planes_history_v2'
             if (
                 compute_hashes
                 and compact_policy
-                and native_server_kernels is not None
+                and not path_dependent_input
             ):
                 native_hashes = np.empty((total_n, 2), dtype=np.uint64)
                 native_server_kernels.hash_positions(
@@ -1284,8 +2356,17 @@ def central_inference_server(
                 if group_cache_active:
                     cache_hits = int(np.count_nonzero(ctx['cache_hit_flags'][cursor:req_end]))
                     dedup_hits = int(np.count_nonzero(ctx['dedup_hit_flags'][cursor:req_end]))
+                    row_sources = [
+                        "cache_hit"
+                        if ctx['cache_hit_flags'][row_idx]
+                        else "deduplicated"
+                        if ctx['dedup_hit_flags'][row_idx]
+                        else "fresh_nn"
+                        for row_idx in range(cursor, req_end)
+                    ]
                 else:
                     cache_hits = dedup_hits = 0
+                    row_sources = ["fresh_nn"] * batch_size
                 nn_evaluated = (
                     max(0, cache_queries - cache_hits - dedup_hits)
                     if cache_queries else batch_size
@@ -1323,6 +2404,9 @@ def central_inference_server(
                     'cache_hits': int(cache_hits),
                     'dedup_hits': int(dedup_hits),
                     'nn_evaluated_positions': int(nn_evaluated),
+                    'prediction_provenance': _prediction_provenance_for_sources(
+                        row_sources
+                    ),
                     'cache_entries': int(len(cache)),
                     'cache_active': bool(cache_gate.active),
                     'cache_suspensions': int(cache_suspended and req_idx == 0),
@@ -1465,7 +2549,13 @@ def central_inference_server(
             if group_cache_active:
                 pending_representatives = {}
                 native_hashes = prepared.get('native_hashes')
-                if native_hashes is None and native_server_kernels is not None:
+                path_dependent_input = str(
+                    getattr(model, 'input_encoder_id', '')
+                ) == 'planes_history_v2'
+                if (
+                    native_hashes is None
+                    and not path_dependent_input
+                ):
                     native_hashes = native_hash_scratch[:total_n]
                     native_server_kernels.hash_positions(
                         boards,
@@ -1475,19 +2565,16 @@ def central_inference_server(
                     )
                 for idx in range(total_n):
                     legal_count = int(legal_counts[idx])
-                    if native_hashes is not None:
-                        key = (
-                            model_label,
-                            int(native_hashes[idx, 0]),
-                            int(native_hashes[idx, 1]),
-                        )
-                    else:
-                        digest = hashlib.blake2b(digest_size=16, person=b'chess-nn-cache')
-                        digest.update(memoryview(boards[idx]).cast('B'))
-                        digest.update(legal_count.to_bytes(2, 'little', signed=False))
-                        if legal_count > 0:
-                            digest.update(memoryview(legal_indices[idx, :legal_count]).cast('B'))
-                        key = (model_label, digest.digest())
+                    native_hash_pair = None
+                    if native_hashes is not None and not path_dependent_input:
+                        native_hash_pair = native_hashes[idx]
+                    key = _central_eval_cache_key(
+                        model_label,
+                        boards[idx],
+                        legal_indices[idx],
+                        legal_count,
+                        native_hash_pair=native_hash_pair,
+                    )
                     cache_keys[idx] = key
                     cached = cache.get(key)
                     if cached is not None:
@@ -1583,12 +2670,16 @@ def central_inference_server(
                         source_tensor,
                         non_blocking=True,
                     )
+                    if pinned_staging_enabled:
+                        _record_pinned_input_transfer(source_tensor)
                 else:
                     tensor = source_tensor.to(
                         device,
                         memory_format=torch.channels_last,
                         non_blocking=True,
                     )
+                    if pinned_staging_enabled:
+                        _record_pinned_input_transfer(source_tensor)
                 legal_index_tensor = None
                 if compact_policy:
                     legal_index_tensor = torch.from_numpy(
@@ -1600,15 +2691,18 @@ def central_inference_server(
                 with torch.inference_mode():
                     forward_t0 = time.perf_counter()
                     try:
-                        if use_amp and device.type == 'cuda':
-                            with torch.autocast(device_type='cuda', dtype=central_amp_dtype):
-                                policy_logits, value_logits = model(
-                                    tensor, apply_log_softmax=False
-                                )
-                        else:
-                            policy_logits, value_logits = model(
-                                tensor, apply_log_softmax=False
-                            )
+                        graph_runner = (
+                            _graph_forward_runner(model_label, model)
+                            if actual_batch_size in _graph_forward_hot_sizes(model_label)
+                            else None
+                        )
+                        policy_logits, value_logits = predict_raw(
+                            model,
+                            tensor,
+                            use_amp=use_amp,
+                            amp_dtype=central_amp_dtype,
+                            graph_runner=graph_runner,
+                        )
                     except Exception as exc:
                         eager_model = compiled_base_models.get(model_label)
                         if eager_model is None or eager_model is model:
@@ -1629,18 +2723,19 @@ def central_inference_server(
                         central_use_compile = False
                         eager_model.eval()
                         model = eager_model
-                        if use_amp and device.type == 'cuda':
-                            with torch.autocast(device_type='cuda', dtype=central_amp_dtype):
-                                policy_logits, value_logits = eager_model(
-                                    tensor, apply_log_softmax=False
-                                )
-                        else:
-                            policy_logits, value_logits = eager_model(
-                                tensor, apply_log_softmax=False
-                            )
+                        policy_logits, value_logits = predict_raw(
+                            eager_model,
+                            tensor,
+                            use_amp=use_amp,
+                            amp_dtype=central_amp_dtype,
+                        )
                     if int(policy_logits.shape[0]) != actual_batch_size:
                         policy_logits = policy_logits[:actual_batch_size]
                         value_logits = value_logits[:actual_batch_size]
+                    if profile_forward_shapes:
+                        per_model_shapes = forward_shape_histogram.setdefault(model_label, {})
+                        shape_key = str(actual_batch_size)
+                        per_model_shapes[shape_key] = int(per_model_shapes.get(shape_key, 0)) + 1
                     if sync_timing and device.type == 'cuda':
                         torch.cuda.synchronize(device)
                     forward_time += time.perf_counter() - forward_t0
@@ -1868,29 +2963,96 @@ def central_inference_server(
                 return "stop"
             if cmd == "load_models":
                 task_id = item.get("task_id")
+                load_t0 = time.perf_counter()
+                # Invalidate every label before preflight/loading. A failed or
+                # partial transaction remains odd, so persistent reuse and
+                # inference both fail closed until a later successful model
+                # set is committed.
+                evaluation_generation_publisher.begin_update()
+                prepared_models = []
+                try:
+                    # Preflight every selected checkpoint before clearing or
+                    # loading any model. The pool waits for this acknowledgement
+                    # before it releases game tasks to workers.
+                    for entry in list(item.get("models", []) or []):
+                        state = entry.get("state")
+                        state_path = entry.get("state_path")
+                        if state is None and state_path:
+                            state = torch.load(state_path, map_location='cpu')
+                        if state is not None:
+                            label = entry.get("label", "learner")
+                            expected_model_spec = entry.get("model_spec")
+                            model_spec = _validate_central_model_input_contract(
+                                config,
+                                label,
+                                state,
+                                expected_model_spec=expected_model_spec,
+                            )
+                            prepared_models.append((label, state, model_spec))
+                except Exception as exc:
+                    if control_queue is not None:
+                        control_queue.put({
+                            "type": "models_load_failed",
+                            "task_id": task_id,
+                            "server_rank": int(compile_rank),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        })
+                        return "control"
+                    raise
+
                 if bool(item.get("clear", False)):
+                    for runner in list(forward_graph_runners.values()):
+                        runner.clear()
+                    forward_graph_runners.clear()
+                    forward_graph_hot_shapes.clear()
                     models.clear()
+                    model_specs.clear()
                     cache.clear()
                     cache_gate.reset()
                 loaded_models = []
-                load_t0 = time.perf_counter()
-                for entry in list(item.get("models", []) or []):
-                    state = entry.get("state")
-                    state_path = entry.get("state_path")
-                    if state is None and state_path:
-                        state = torch.load(state_path, map_location='cpu')
-                    if state is not None:
-                        loaded_models.append(_load_model(entry.get("label", "learner"), state))
-                if loaded_models:
-                    # A label may have received new weights. Never reuse outputs
-                    # computed by a previous model generation.
-                    cache.clear()
-                    cache_gate.reset()
+                try:
+                    for label, state, model_spec in prepared_models:
+                        loaded_models.append(_load_model(label, state, model_spec))
+                except Exception as exc:
+                    if control_queue is not None:
+                        control_queue.put({
+                            "type": "models_load_failed",
+                            "task_id": task_id,
+                            "server_rank": int(compile_rank),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        })
+                        return "control"
+                    raise
+                # The cache is part of the model generation. Clear it after
+                # every successful load transaction, including a clear-only
+                # transaction, before publishing the next stable epoch.
+                cache.clear()
+                cache_gate.reset()
                 if loaded_models:
                     def _format_loaded_model(info):
                         label = str(info.get("label", "model"))
                         if info.get("reused"):
                             return f"{label}(reused)"
+                        folded_pairs = int(info.get("folded_conv_bn_pairs", 0) or 0)
+                        if folded_pairs:
+                            summary = f"{label}(folded {folded_pairs} Conv-BN"
+                            warmup_s = info.get("warmup_s")
+                            if warmup_s is not None:
+                                summary += f", warmup {float(warmup_s):.2f}s"
+                            return summary + ")"
+                        if info.get("fvi_inference_copy"):
+                            summary = (
+                                f"{label}(FVI scales folded "
+                                f"{info.get('fvi_scale_modules_folded', 0)}, "
+                                f"runtime {info.get('fvi_runtime_scale_modules', 0)}"
+                            )
+                            warmup_s = info.get("warmup_s")
+                            if warmup_s is not None:
+                                summary += f", warmup {float(warmup_s):.2f}s"
+                            prepacked_dtype = info.get("fvi_prepacked_dtype")
+                            if prepacked_dtype:
+                                summary += f", {prepacked_dtype} weights prepacked"
+                            return summary + ")"
                         warmup_s = info.get("warmup_s")
                         if warmup_s is not None:
                             return f"{label}(warmup {float(warmup_s):.2f}s)"
@@ -1905,6 +3067,7 @@ def central_inference_server(
                             f"{model_summary} ({time.perf_counter() - load_t0:.2f}s).",
                             flush=True,
                         )
+                committed_generation = evaluation_generation_publisher.commit()
                 if control_queue is not None:
                     control_queue.put({
                         "type": "models_loaded",
@@ -1926,11 +3089,42 @@ def central_inference_server(
                         "compile": bool(central_use_compile),
                         "cudnn_benchmark": bool(torch.backends.cudnn.benchmark) if device.type == 'cuda' else None,
                         "model_summary": model_summary if loaded_models else "",
+                        "model_load_info": [
+                            {
+                                "label": str(info.get("label", "model")),
+                                "fvi_inference_copy": bool(
+                                    info.get("fvi_inference_copy", False)
+                                ),
+                                "fvi_prepacked_dtype": info.get(
+                                    "fvi_prepacked_dtype"
+                                ),
+                            }
+                            for info in loaded_models
+                        ],
                         "load_s": float(time.perf_counter() - load_t0),
+                        "evaluation_generation": int(committed_generation),
+                        "server_incarnation": server_incarnation,
                     })
                 return "control"
             if cmd == "infer":
                 item["server_dequeued_at_perf"] = time.perf_counter()
+                if not evaluation_generation_publisher.stable:
+                    _put_response(item, {
+                        "ok": False,
+                        "error": (
+                            "Central inference model generation is invalid after an "
+                            "incomplete or failed model-load transaction."
+                        ),
+                    })
+                    return "ignored"
+                try:
+                    _validate_infer_request(item)
+                except Exception as exc:
+                    _put_response(item, {
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                    return "ignored"
                 arrays = _shared_request_arrays(item)
                 if arrays is not None:
                     slot = int(item.get('shared_slot', 0))
@@ -1945,6 +3139,13 @@ def central_inference_server(
                             ),
                         })
                         return "ignored"
+                # Tag requests when accepted so a queue item that was waiting
+                # across a later model reload cannot be evaluated by the new
+                # weights under the old caller's transaction.
+                item["_central_evaluation_generation"] = int(
+                    evaluation_generation_publisher.epoch
+                )
+                item["_central_server_incarnation"] = server_incarnation
                 if pending_started_at is None:
                     pending_started_at = time.perf_counter()
                 item_positions = _request_positions(item)
@@ -1981,20 +3182,33 @@ def central_inference_server(
                 last_batch_positions,
             )
 
+        deferred_output = _DeferredCentralOutput(_record_stage_stats)
+
         while True:
+            # A completed shared/Pipe response may still be waiting for its
+            # CUDA D2H event. Reuse otherwise idle server time only when a
+            # descriptor is already queued; never wait for future work here.
+            # Queue-backed NumPy results are finalized before their reusable
+            # pinned buffers can outlive the response serialization.
+            got_deferred_request, deferred_request = deferred_output.take_queued_request(
+                request_queue
+            )
+            item = deferred_request if got_deferred_request else None
+
             get_t0 = time.perf_counter()
-            if pending_started_at is None:
-                item = request_queue.get()
-            else:
-                elapsed_s = time.perf_counter() - pending_started_at
-                remaining_s = (flush_ms / 1000.0) - elapsed_s
-                if remaining_s <= 0.0:
-                    item = None
+            if item is None:
+                if pending_started_at is None:
+                    item = request_queue.get()
                 else:
-                    try:
-                        item = request_queue.get(timeout=remaining_s)
-                    except queue.Empty:
+                    elapsed_s = time.perf_counter() - pending_started_at
+                    remaining_s = (flush_ms / 1000.0) - elapsed_s
+                    if remaining_s <= 0.0:
                         item = None
+                    else:
+                        try:
+                            item = request_queue.get(timeout=remaining_s)
+                        except queue.Empty:
+                            item = None
             get_wait_s = time.perf_counter() - get_t0
             if pending_started_at is None:
                 interval_idle_wait_time += get_wait_s
@@ -2002,6 +3216,7 @@ def central_inference_server(
                 interval_batch_wait_time += get_wait_s
 
             if item is not None:
+                deferred_output.finish_before_request(item)
                 item_status = _handle_request_item(item)
                 if item_status == "stop":
                     break
@@ -2025,6 +3240,7 @@ def central_inference_server(
                     drained_item = request_queue.get_nowait()
                 except queue.Empty:
                     break
+                deferred_output.finish_before_request(drained_item)
                 item_status = _handle_request_item(drained_item)
                 if item_status == "stop":
                     return
@@ -2046,6 +3262,44 @@ def central_inference_server(
                 )
             )
             if not should_flush:
+                # Do not hold a response while entering the timed coalescing
+                # wait at the top of the next request-collection pass.
+                if deferred_output.pending:
+                    deferred_output.finalize()
+                continue
+
+            # A load command can be processed while requests are already
+            # pending but have not reached a batch boundary. Reject those
+            # stale requests instead of silently scoring them with new weights.
+            current_generation = int(evaluation_generation_publisher.epoch)
+            current_incarnation = server_incarnation
+            current_pending = []
+            for req in pending:
+                if (
+                    not evaluation_generation_publisher.stable
+                    or int(req.get("_central_evaluation_generation", -1)) != current_generation
+                    or req.get("_central_server_incarnation") != current_incarnation
+                ):
+                    _put_response(req, {
+                        "ok": False,
+                        "error": (
+                            "Central inference request crossed a model-generation "
+                            "reload; retry the search under the current weights."
+                        ),
+                    })
+                else:
+                    current_pending.append(req)
+            pending = current_pending
+            pending_positions = sum(_request_positions(req) for req in pending)
+            pending_positions_by_model.clear()
+            for req in pending:
+                model_label = str(req.get("model_label", "learner"))
+                pending_positions_by_model[model_label] = (
+                    int(pending_positions_by_model.get(model_label, 0))
+                    + _request_positions(req)
+                )
+            if not pending:
+                pending_started_at = None
                 continue
 
             grouped = {}
@@ -2089,10 +3343,21 @@ def central_inference_server(
                     bool(cache_gate.active),
                 )
 
-            deferred_stage = None
+            singleton_shared_pipe_output = bool(
+                len(inference_tasks) == 1
+                and all(
+                    _shared_request_arrays(req) is not None
+                    and hasattr(_response_queue_for(req), 'send')
+                    for req in inference_tasks[0][1]
+                )
+            )
             pipeline_outputs = bool(
                 output_pipeline_enabled and output_copy_stream is not None
-                and len(inference_tasks) > 1
+                and inference_tasks
+                and (
+                    len(inference_tasks) > 1
+                    or singleton_shared_pipe_output
+                )
                 and not cache_gate.active
             )
             for task_idx, (model_label, request_batch) in enumerate(inference_tasks):
@@ -2118,83 +3383,38 @@ def central_inference_server(
                     # launch-then-finalize overlap.  Restrict the optimization
                     # to shared outputs with synchronous Pipe metadata sends;
                     # Queue-backed NumPy response ownership remains unchanged.
-                    if (
-                        deferred_stage is not None
-                        and deferred_stage.get('early_publish_safe', False)
-                    ):
-                        try:
-                            output_ready = bool(deferred_stage['ready']())
-                        except Exception:
-                            # Preserve the existing synchronize-and-publish
-                            # path if a nonblocking event query is unavailable.
-                            output_ready = False
-                        deferred_stage['mark_ready'](output_ready)
-                        if output_ready:
-                            previous_stats = deferred_stage['finalize']()
-                            _record_stage_stats(
-                                previous_stats,
-                                time.perf_counter() - deferred_stage['started_at'],
-                            )
-                            deferred_stage = None
+                    deferred_output.finalize_if_ready()
                     try:
                         infer_t0 = time.perf_counter()
+                        output_slot = deferred_output.next_slot()
                         launched = _infer_group(
                             model_label,
                             request_batch,
                             prepared=prepared_inputs,
                             defer_output=pipeline_outputs,
-                            output_slot=task_idx & 1,
+                            output_slot=output_slot,
                             batch_target=batch_target,
                         )
-                        # Launch batch N first, then wait for and publish N-1.
-                        # Its D2H/output copy therefore overlaps this forward.
-                        if deferred_stage is not None:
-                            previous_stats = deferred_stage['finalize']()
-                            _record_stage_stats(
-                                previous_stats,
-                                time.perf_counter() - deferred_stage['started_at'],
-                            )
-                            deferred_stage = None
-                        finalize = launched.get('deferred_finalize')
-                        if finalize is not None:
-                            deferred_stage = {
-                                'finalize': finalize,
-                                'ready': launched['deferred_ready'],
-                                'mark_ready': launched['mark_deferred_ready'],
-                                'early_publish_safe': bool(
-                                    launched.get('early_publish_safe', False)
-                                ),
-                                'started_at': infer_t0,
-                            }
-                        else:
-                            _record_stage_stats(
-                                launched,
-                                time.perf_counter() - infer_t0,
-                            )
+                        # Launch batch N first, then publish the previous
+                        # result. Alternating slots keep both pinned buffers
+                        # distinct until the previous event has been finalized.
+                        deferred_output.complete_launch(launched, infer_t0)
                     finally:
                         prepared_future = next_future
                 except Exception as exc:
                     prepared_future = next_future
-                    if deferred_stage is not None:
-                        try:
-                            previous_stats = deferred_stage['finalize']()
-                            _record_stage_stats(
-                                previous_stats,
-                                time.perf_counter() - deferred_stage['started_at'],
-                            )
-                        finally:
-                            deferred_stage = None
+                    if deferred_output.pending:
+                        deferred_output.finalize()
                     for req in request_batch:
                         _put_response(req, {
                             "ok": False,
                             "error": str(exc),
                         })
-            if deferred_stage is not None:
-                final_stats = deferred_stage['finalize']()
-                _record_stage_stats(
-                    final_stats,
-                    time.perf_counter() - deferred_stage['started_at'],
-                )
+            if (
+                deferred_output.pending
+                and not deferred_output.stage.get('early_publish_safe', False)
+            ):
+                deferred_output.finalize()
             if debug_enabled and (time.perf_counter() - last_debug_print) >= 5.0:
                 interval_s = max(1e-9, time.perf_counter() - last_debug_print)
                 last_debug_print = time.perf_counter()
@@ -2232,5 +3452,51 @@ def central_inference_server(
         import traceback
         traceback.print_exc()
     finally:
+        if deferred_output is not None and deferred_output.pending:
+            try:
+                deferred_output.finalize()
+            except Exception as deferred_error:
+                # Preserve the original server failure while making a final
+                # best effort to release worker requests before GPU teardown.
+                print(
+                    "Central inference could not finalize a deferred output "
+                    f"during shutdown: {deferred_error}"
+                )
+        try:
+            pinned_input_lease.synchronize_all()
+        except Exception as pinned_error:
+            # Fall back to a device-wide drain before releasing pinned memory,
+            # while preserving any earlier inference failure.
+            try:
+                if 'device' not in locals() or device.type != 'cuda':
+                    raise pinned_error
+                torch.cuda.synchronize(device)
+            except Exception as sync_error:
+                print(
+                    "Central inference could not drain pinned input DMA: "
+                    f"{pinned_error}; device fallback: {sync_error}"
+                )
+        graph_stats = {
+            label: runner.stats
+            for label, runner in sorted(forward_graph_runners.items())
+        }
+        for runner in list(forward_graph_runners.values()):
+            runner.clear()
+        forward_graph_runners.clear()
+        if profile_forward_shapes or profile_cuda_graphs:
+            histogram = {
+                label: {
+                    int(size): int(count)
+                    for size, count in sorted(shapes.items(), key=lambda item: int(item[0]))
+                }
+                for label, shapes in sorted(forward_shape_histogram.items())
+            } if profile_forward_shapes else {}
+            if control_queue is not None:
+                control_queue.put({
+                    "type": "forward_shape_diagnostics",
+                    "server_rank": int(compile_rank),
+                    "histogram": histogram,
+                    "cuda_graph_stats": graph_stats if profile_cuda_graphs else {},
+                })
         if prepare_executor is not None:
             prepare_executor.shutdown(wait=True, cancel_futures=True)

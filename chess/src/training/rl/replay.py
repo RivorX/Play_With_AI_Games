@@ -5,7 +5,17 @@ Replay buffer for RL training.
 import numpy as np
 import torch
 
-from src.models.data.se_cnn_v9.helpers import MAX_LEGAL_MOVES
+from src.mcts.policy_budget import teacher_policy_weight_from_effective_simulations
+from src.models.data.se_cnn_v9.helpers import ACTION_SIZE, MAX_LEGAL_MOVES
+from src.models.data.nested_cnn_v10.encoder import (
+    CURRENT_METADATA_START,
+    HALFMOVE_CLOCK_OFFSET,
+    MATERIAL_BALANCE_OFFSET,
+    MATERIAL_BALANCE_PLANES,
+    PLANES_PER_POSITION,
+    REPETITION_PLANE_OFFSET,
+    history_positions_from_input_planes,
+)
 from src.mcts.q_delta import (
     RELIABLE_POLICY_TARGET_GAP_MIN,
     RELIABLE_POLICY_TARGET_TOP1_MIN,
@@ -14,9 +24,11 @@ from src.mcts.q_delta import (
 
 
 _DEFAULT_MAX_POLICY_TARGETS = 256
-_REPLAY_STATE_VERSION = 3
+_REPLAY_STATE_VERSION = 4
 _UNKNOWN_SEARCH_COUNT = -1
 _MAX_SEARCH_COUNT = (1 << 31) - 1
+_COMPACT_BOARD_CODEC_V1 = "planes_history_v1"
+_COMPACT_BOARD_CODEC_V2 = "planes_history_v2"
 _REPLAY_TENSOR_FIELDS = (
     "_boards",
     "_values",
@@ -50,6 +62,8 @@ _REPLAY_TENSOR_FIELDS = (
     "_policy_target_iterations",
     "_last_reanalysis_iterations",
     "_reanalysis_counts",
+    "_reply_action_indices",
+    "_reply_targets",
 )
 REPLAY_SOURCE_UNKNOWN = 0
 REPLAY_SOURCE_LEARNER = 1
@@ -90,6 +104,54 @@ def _fen_resets_repetition_history(fen):
         return False
 
 
+def _reanalysis_priority_weights(
+    regret,
+    q_delta,
+    changed_top,
+    target_age,
+    policy_kld,
+    *,
+    min_staleness,
+):
+    """Bound replay refresh priority by regret, target age, and actor surprise.
+
+    ``policy_kld`` is stored KL(MCTS target || self-play actor prior), not a
+    current-learner difficulty estimate. Missing KL receives a neutral factor.
+    """
+    regret = np.asarray(regret, dtype=np.float64).reshape(-1)
+    q_delta = np.asarray(q_delta, dtype=np.float64).reshape(-1)
+    changed_top = np.asarray(changed_top, dtype=bool).reshape(-1)
+    target_age = np.asarray(target_age, dtype=np.float64).reshape(-1)
+    policy_kld = np.asarray(policy_kld, dtype=np.float64).reshape(-1)
+    if not (
+        regret.shape == q_delta.shape == changed_top.shape
+        == target_age.shape == policy_kld.shape
+    ):
+        raise ValueError("Reanalysis priority inputs must have matching row counts")
+
+    safe_regret = np.nan_to_num(regret, nan=0.0, posinf=0.0, neginf=0.0)
+    priority = 0.25 + np.sqrt(np.maximum(0.0, safe_regret))
+    priority *= 1.0 + np.where(
+        changed_top & np.isfinite(q_delta) & (q_delta > USEFUL_SEARCH_Q_DELTA_MIN),
+        np.clip(q_delta, 0.0, 0.50) / 0.20,
+        0.0,
+    )
+
+    safe_age = np.nan_to_num(target_age, nan=float(min_staleness))
+    age_excess = np.maximum(0.0, safe_age - float(min_staleness))
+    age_factor = 1.0 + 0.5 * np.clip(age_excess / 4.0, 0.0, 1.0)
+
+    valid_kl = np.isfinite(policy_kld) & (policy_kld >= 0.0)
+    surprise_factor = np.ones_like(priority)
+    log_surprise = np.log1p(np.maximum(policy_kld[valid_kl], 0.0))
+    reference_surprise = float(np.median(log_surprise)) if log_surprise.size else 0.0
+    if reference_surprise > 1e-8:
+        ratio = np.log1p(np.maximum(policy_kld[valid_kl], 0.0)) / reference_surprise
+        surprise_factor[valid_kl] = 0.5 + 0.5 * np.clip(ratio, 0.0, 2.0)
+
+    return priority * age_factor * surprise_factor
+
+
 class ReplayBuffer:
     """
     Replay buffer backed by preallocated tensors.
@@ -101,12 +163,14 @@ class ReplayBuffer:
         max_policy_targets=_DEFAULT_MAX_POLICY_TARGETS,
         use_fp16=False,
         compact_boards=False,
+        compact_board_codec=_COMPACT_BOARD_CODEC_V1,
         store_hard_positions=True,
     ):
         self.max_size = int(max_size)
         self.max_policy_targets = max(1, int(max_policy_targets))
         self.use_fp16 = bool(use_fp16)
         self.compact_boards = bool(compact_boards)
+        self.compact_board_codec = str(compact_board_codec or _COMPACT_BOARD_CODEC_V1)
         self.store_hard_positions = bool(store_hard_positions)
         self.decisive_value_epsilon = 0.05
         self.value_balance_epsilon = 0.05
@@ -146,12 +210,21 @@ class ReplayBuffer:
         self._policy_target_iterations = None
         self._last_reanalysis_iterations = None
         self._reanalysis_counts = None
+        self._reply_action_indices = None
+        self._reply_targets = None
         self._fens = []
         self._history_fens = []
         self._scratch = {}
         self.current_iteration = 0
         self.last_sample_age_stats = {}
         self.last_sample_ages = np.empty(0, dtype=np.float32)
+        self.last_reanalysis_selection_stats = {
+            "eligible_rows": 0,
+            "selected_rows": 0,
+            "selected_target_age_mean": 0.0,
+            "selected_actor_kl_mean": 0.0,
+            "selected_actor_kl_coverage": 0.0,
+        }
         self.total_overwritten_positions = 0
         self.total_resize_dropped_positions = 0
 
@@ -175,13 +248,28 @@ class ReplayBuffer:
             board = torch.as_tensor(board)
 
         board_shape = tuple(board.shape)
-        if self.compact_boards and (
-            len(board_shape) != 3 or int(board_shape[0]) % 16 != 0
-        ):
-            raise ValueError(
-                "Compact replay boards require [16*k, 8, 8] encoder planes, "
-                f"got {board_shape}."
-            )
+        if self.compact_boards:
+            if len(board_shape) != 3:
+                raise ValueError(
+                    "Compact replay boards require [planes, 8, 8] tensors, "
+                    f"got {board_shape}."
+                )
+            channels = int(board_shape[0])
+            if self.compact_board_codec == _COMPACT_BOARD_CODEC_V1:
+                supported = channels >= 16 and channels % 16 == 0
+            elif self.compact_board_codec == _COMPACT_BOARD_CODEC_V2:
+                try:
+                    history_positions_from_input_planes(channels)
+                    supported = True
+                except ValueError:
+                    supported = False
+            else:
+                supported = False
+            if not supported:
+                raise ValueError(
+                    f"Compact replay codec {self.compact_board_codec!r} does not "
+                    f"support board shape {board_shape}."
+                )
         board_dtype = torch.uint8 if self.compact_boards else (
             torch.float16 if self.use_fp16 else torch.float32
         )
@@ -236,6 +324,8 @@ class ReplayBuffer:
         self._game_ply_indices = torch.full((self.max_size,), -1, dtype=torch.int16)
         self._regret_targets = torch.full((self.max_size,), float("nan"), dtype=torch.float32)
         self._archive_ids = torch.full((self.max_size,), -1, dtype=torch.int64)
+        self._reply_action_indices = torch.full((self.max_size,), -1, dtype=torch.int16)
+        self._reply_targets = torch.full((self.max_size,), -1, dtype=torch.int16)
         self._policy_target_iterations = torch.zeros((self.max_size,), dtype=torch.int32)
         self._last_reanalysis_iterations = torch.zeros((self.max_size,), dtype=torch.int32)
         self._reanalysis_counts = torch.zeros((self.max_size,), dtype=torch.uint8)
@@ -246,10 +336,9 @@ class ReplayBuffer:
     def _copy_boards_to_storage(self, destination, source):
         """Store exact encoder planes using half the memory of FP16.
 
-        Piece/castling/en-passant planes are binary.  In every 16-plane history
-        block the remaining two planes originate from integer clocks divided by
-        50 and 100, so storing those integers in uint8 is lossless for tensors
-        produced by the project encoder.
+        Piece/castling/en-passant/attack/occupancy/checker planes are binary.
+        Repetition, halfmove clock and current material differences use exact
+        uint8 codes; the latter encode signed counts in [-16, 16] with offset 16.
         """
         if not self.compact_boards:
             destination.copy_(source.to(dtype=destination.dtype))
@@ -259,6 +348,79 @@ class ReplayBuffer:
             return
         destination.copy_(source)
         channels = int(destination.shape[-3])
+        if self.compact_board_codec == _COMPACT_BOARD_CODEC_V2:
+            history_positions = history_positions_from_input_planes(channels)
+            for frame in range(history_positions + 1):
+                repetition_channel = (
+                    frame * PLANES_PER_POSITION + REPETITION_PLANE_OFFSET
+                )
+                repetitions = source[..., repetition_channel, :, :].float()
+                valid_repetitions = (
+                    (repetitions == -1.0)
+                    | (repetitions == 0.0)
+                    | (repetitions == 0.5)
+                    | (repetitions == 1.0)
+                )
+                if not bool(valid_repetitions.all().item()):
+                    raise ValueError(
+                        "Compact planes_history_v2 replay requires repetition "
+                        "planes encoded as -1, 0, 0.5, or 1."
+                    )
+                codes = torch.where(
+                    repetitions < 0.0,
+                    torch.zeros_like(repetitions),
+                    torch.round(repetitions * 2.0) + 2.0,
+                )
+                destination[..., repetition_channel, :, :].copy_(
+                    codes.to(dtype=torch.uint8)
+                )
+
+            halfmove_channel = (
+                CURRENT_METADATA_START(history_positions)
+                + HALFMOVE_CLOCK_OFFSET
+            )
+            halfmove = source[..., halfmove_channel, :, :].float()
+            scaled_halfmove = halfmove * 150.0
+            rounded_halfmove = torch.round(scaled_halfmove)
+            valid_halfmove = (
+                torch.isfinite(scaled_halfmove)
+                & (scaled_halfmove >= 0.0)
+                & (scaled_halfmove <= 150.0)
+                & ((scaled_halfmove - rounded_halfmove).abs() <= 0.05)
+            )
+            if not bool(valid_halfmove.all().item()):
+                raise ValueError(
+                    "Compact planes_history_v2 replay requires halfmove-clock "
+                    "metadata normalized from integer clocks in [0, 150]."
+                )
+            destination[..., halfmove_channel, :, :].copy_(
+                rounded_halfmove.clamp_(0.0, 150.0).to(dtype=torch.uint8)
+            )
+            current_start = history_positions * PLANES_PER_POSITION
+            material_start = current_start + MATERIAL_BALANCE_OFFSET
+            material_end = material_start + MATERIAL_BALANCE_PLANES
+            scaled_material = source[..., material_start:material_end, :, :].float() * 16.0
+            rounded_material = torch.round(scaled_material)
+            material_constant = (
+                scaled_material - scaled_material[..., :1, :1]
+            ).abs() <= 0.05
+            valid_material = (
+                torch.isfinite(scaled_material)
+                & (scaled_material >= -16.0)
+                & (scaled_material <= 16.0)
+                & ((scaled_material - rounded_material).abs() <= 0.05)
+                & material_constant
+            )
+            if not bool(valid_material.all().item()):
+                raise ValueError(
+                    "Compact planes_history_v2 replay requires constant material "
+                    "difference planes containing signed integer counts normalized by 16."
+                )
+            destination[..., material_start:material_end, :, :].copy_(
+                (rounded_material + 16.0).to(dtype=torch.uint8)
+            )
+            return
+
         for offset in range(0, channels, 16):
             destination[..., offset + 14, :, :].copy_(
                 torch.round(source[..., offset + 14, :, :].float() * 50.0)
@@ -282,6 +444,29 @@ class ReplayBuffer:
         if not self.compact_boards:
             return
         channels = int(destination.shape[-3])
+        if self.compact_board_codec == _COMPACT_BOARD_CODEC_V2:
+            history_positions = history_positions_from_input_planes(channels)
+            for frame in range(history_positions + 1):
+                repetition_channel = (
+                    frame * PLANES_PER_POSITION + REPETITION_PLANE_OFFSET
+                )
+                destination[..., repetition_channel, :, :].mul_(0.5).sub_(1.0)
+            halfmove_channel = (
+                CURRENT_METADATA_START(history_positions)
+                + HALFMOVE_CLOCK_OFFSET
+            )
+            destination[..., halfmove_channel, :, :].div_(150.0)
+            current_start = history_positions * PLANES_PER_POSITION
+            material_start = current_start + MATERIAL_BALANCE_OFFSET
+            material_end = material_start + MATERIAL_BALANCE_PLANES
+            material_codes = destination[..., material_start:material_end, :, :]
+            if bool((material_codes > 32).any().item()):
+                raise ValueError(
+                    "Compact planes_history_v2 replay contains an invalid "
+                    "material-difference code."
+                )
+            material_codes.sub_(16.0).div_(16.0)
+            return
         for offset in range(0, channels, 16):
             destination[..., offset + 14, :, :].div_(50.0)
             destination[..., offset + 15, :, :].div_(100.0)
@@ -305,6 +490,7 @@ class ReplayBuffer:
             "max_policy_targets": int(self.max_policy_targets),
             "use_fp16": bool(self.use_fp16),
             "compact_boards": bool(self.compact_boards),
+            "compact_board_codec": self.compact_board_codec,
             "store_hard_positions": bool(self.store_hard_positions),
             "size": int(self.size),
             "position": int(self.position),
@@ -329,10 +515,10 @@ class ReplayBuffer:
         if not isinstance(state, dict):
             raise TypeError("Replay checkpoint state must be a mapping.")
         version = int(state.get("format_version", 0) or 0)
-        if version not in (1, 2, _REPLAY_STATE_VERSION):
+        if version not in (1, 2, 3, _REPLAY_STATE_VERSION):
             raise ValueError(
                 f"Unsupported replay checkpoint version {version}; "
-                f"expected 1, 2, or {_REPLAY_STATE_VERSION}."
+                f"expected 1, 2, 3, or {_REPLAY_STATE_VERSION}."
             )
 
         storage = state.get("storage")
@@ -343,6 +529,20 @@ class ReplayBuffer:
         size = max(0, min(int(state.get("size", 0) or 0), stored_max_size))
         if size > 0 and not torch.is_tensor(boards):
             raise ValueError("Non-empty replay checkpoint is missing board storage.")
+        compact_board_codec = str(
+            state.get("compact_board_codec", self.compact_board_codec)
+            or _COMPACT_BOARD_CODEC_V1
+        )
+        if compact_board_codec == _COMPACT_BOARD_CODEC_V2 and torch.is_tensor(boards):
+            try:
+                history_positions_from_input_planes(int(boards.shape[-3]))
+            except (IndexError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Replay checkpoint uses the previous planes_history_v2 input "
+                    "layout (including the old 128-plane H8 profile). Current v10 "
+                    "requires 32 current planes plus 13 planes per history position; "
+                    "start a fresh v10 replay buffer."
+                ) from exc
 
         if torch.is_tensor(boards):
             if boards.ndim < 2 or int(boards.shape[0]) != stored_max_size:
@@ -359,8 +559,16 @@ class ReplayBuffer:
                 "_search_simulations_fresh",
                 "_search_visits_inherited_credit",
             }
+            reply_fields = {"_reply_action_indices", "_reply_targets"}
             for field in _REPLAY_TENSOR_FIELDS:
                 tensor = storage.get(field)
+                if version < _REPLAY_STATE_VERSION and field in reply_fields and not torch.is_tensor(tensor):
+                    setattr(
+                        self,
+                        field,
+                        torch.full((stored_max_size,), -1, dtype=torch.int16),
+                    )
+                    continue
                 if version < _REPLAY_STATE_VERSION and field in provenance_fields and not torch.is_tensor(tensor):
                     setattr(
                         self,
@@ -400,6 +608,7 @@ class ReplayBuffer:
         )
         self.use_fp16 = bool(state.get("use_fp16", self.use_fp16))
         self.compact_boards = bool(state.get("compact_boards", self.compact_boards))
+        self.compact_board_codec = compact_board_codec
         self.size = size
         self.position = int(state.get("position", 0) or 0) % self.max_size
         self.current_iteration = max(0, int(state.get("current_iteration", 0) or 0))
@@ -490,6 +699,10 @@ class ReplayBuffer:
             "search_visits_inherited_credit": torch.full(
                 (batch_size,), _UNKNOWN_SEARCH_COUNT, dtype=torch.int32
             ),
+            "reply_action_indices": torch.full(
+                (batch_size,), -1, dtype=torch.int16
+            ),
+            "reply_targets": torch.full((batch_size,), -1, dtype=torch.int16),
             "arange": torch.arange(max_len, dtype=torch.int16),
             "legal_arange": torch.arange(max_legal_len, dtype=torch.int16),
         }
@@ -524,6 +737,8 @@ class ReplayBuffer:
         search_simulations_effective = _search_count_or_unknown(position[25]) if len(position) > 25 else _UNKNOWN_SEARCH_COUNT
         search_simulations_fresh = _search_count_or_unknown(position[26]) if len(position) > 26 else _UNKNOWN_SEARCH_COUNT
         search_visits_inherited_credit = _search_count_or_unknown(position[27]) if len(position) > 27 else _UNKNOWN_SEARCH_COUNT
+        reply_action_index = int(position[28]) if len(position) > 28 and position[28] is not None else -1
+        reply_target = int(position[29]) if len(position) > 29 and position[29] is not None else -1
         if self.use_fp16:
             board = board.half().contiguous()
             policy_values = policy_values.half().contiguous()
@@ -547,6 +762,7 @@ class ReplayBuffer:
             regret_target, archive_id,
             search_budget_assigned, search_simulations_effective,
             search_simulations_fresh, search_visits_inherited_credit,
+            reply_action_index, reply_target,
         )
 
     def _store_at_slot(self, slot, position):
@@ -579,6 +795,8 @@ class ReplayBuffer:
             search_simulations_effective,
             search_simulations_fresh,
             search_visits_inherited_credit,
+            reply_action_index,
+            reply_target,
         ) = self._normalize_position(position)
 
         count = int(policy_indices.numel())
@@ -625,6 +843,8 @@ class ReplayBuffer:
         self._search_simulations_effective[slot] = int(search_simulations_effective)
         self._search_simulations_fresh[slot] = int(search_simulations_fresh)
         self._search_visits_inherited_credit[slot] = int(search_visits_inherited_credit)
+        self._reply_action_indices[slot] = int(reply_action_index)
+        self._reply_targets[slot] = int(reply_target)
         self._policy_target_iterations[slot] = int(self.current_iteration)
         self._last_reanalysis_iterations[slot] = 0
         self._reanalysis_counts[slot] = 0
@@ -658,6 +878,8 @@ class ReplayBuffer:
         search_simulations_effective = scratch["search_simulations_effective"]
         search_simulations_fresh = scratch["search_simulations_fresh"]
         search_visits_inherited_credit = scratch["search_visits_inherited_credit"]
+        reply_action_indices = scratch["reply_action_indices"]
+        reply_targets = scratch["reply_targets"]
         self._decode_boards_from_storage(boards, self._boards, indices=idx)
 
         def gather_into(destination, source):
@@ -681,6 +903,8 @@ class ReplayBuffer:
         gather_into(search_simulations_effective, self._search_simulations_effective)
         gather_into(search_simulations_fresh, self._search_simulations_fresh)
         gather_into(search_visits_inherited_credit, self._search_visits_inherited_credit)
+        gather_into(reply_action_indices, self._reply_action_indices)
+        gather_into(reply_targets, self._reply_targets)
 
         if max_len <= 0:
             policy_indices = scratch["policy_indices"][:, :0]
@@ -699,6 +923,7 @@ class ReplayBuffer:
                 orig_q_targets, policy_kld_targets, search_visits,
                 search_budget_assigned, search_simulations_effective,
                 search_simulations_fresh, search_visits_inherited_credit,
+                reply_action_indices, reply_targets,
             )
 
         policy_indices = scratch["policy_indices"]
@@ -721,6 +946,7 @@ class ReplayBuffer:
             policy_kld_targets, search_visits, search_budget_assigned,
             search_simulations_effective, search_simulations_fresh,
             search_visits_inherited_credit,
+            reply_action_indices, reply_targets,
         )
 
     def add(self, position):
@@ -764,6 +990,8 @@ class ReplayBuffer:
         search_simulations_effective=None,
         search_simulations_fresh=None,
         search_visits_inherited_credit=None,
+        reply_action_indices=None,
+        reply_targets=None,
     ):
         if boards is None or int(boards.shape[0]) <= 0:
             return
@@ -864,6 +1092,10 @@ class ReplayBuffer:
         search_visits_inherited_credit = self._normalize_search_count_batch(
             search_visits_inherited_credit, batch_size
         )
+        reply_action_indices = self._normalize_action_index_batch(
+            reply_action_indices, batch_size
+        )
+        reply_targets = self._normalize_action_index_batch(reply_targets, batch_size)
         fens = list(fens or [None] * batch_size)
         history_fens = list(history_fens or [()] * batch_size)
         max_len = int(policy_indices.shape[1]) if policy_indices.dim() == 2 else 0
@@ -928,6 +1160,8 @@ class ReplayBuffer:
             self._search_simulations_effective[dst_slice].copy_(search_simulations_effective[src_slice])
             self._search_simulations_fresh[dst_slice].copy_(search_simulations_fresh[src_slice])
             self._search_visits_inherited_credit[dst_slice].copy_(search_visits_inherited_credit[src_slice])
+            self._reply_action_indices[dst_slice].copy_(reply_action_indices[src_slice])
+            self._reply_targets[dst_slice].copy_(reply_targets[src_slice])
             self._policy_target_iterations[dst_slice].fill_(int(self.current_iteration))
             self._last_reanalysis_iterations[dst_slice].zero_()
             self._reanalysis_counts[dst_slice].zero_()
@@ -967,6 +1201,16 @@ class ReplayBuffer:
         return torch.where(
             valid, tensor, torch.full_like(tensor, _UNKNOWN_SEARCH_COUNT)
         ).to(dtype=torch.int32)
+
+    @staticmethod
+    def _normalize_action_index_batch(values, batch_size):
+        if values is None:
+            return torch.full((int(batch_size),), -1, dtype=torch.int16)
+        tensor = torch.as_tensor(values, device="cpu").reshape(-1).to(dtype=torch.int64)
+        if int(tensor.numel()) != int(batch_size):
+            raise ValueError("Reply action batch length does not match replay rows.")
+        valid = (tensor >= 0) & (tensor < int(ACTION_SIZE))
+        return torch.where(valid, tensor, torch.full_like(tensor, -1)).to(dtype=torch.int16)
 
     def _sample_indices_uniform(self, batch_size):
         return np.random.choice(self.size, batch_size, replace=False)
@@ -1182,7 +1426,10 @@ class ReplayBuffer:
             chunk = indices[start:start + chunk_size]
             idx = torch.as_tensor(chunk, dtype=torch.long)
             copied_boards = self._boards[idx]
-            if self.compact_boards and not target.compact_boards:
+            if self.compact_boards and (
+                not target.compact_boards
+                or self.compact_board_codec != target.compact_board_codec
+            ):
                 copied_boards = torch.empty(
                     copied_boards.shape,
                     dtype=torch.float16 if self.use_fp16 else torch.float32,
@@ -1230,6 +1477,8 @@ class ReplayBuffer:
                 search_simulations_effective=self._search_simulations_effective[idx],
                 search_simulations_fresh=self._search_simulations_fresh[idx],
                 search_visits_inherited_credit=self._search_visits_inherited_credit[idx],
+                reply_action_indices=self._reply_action_indices[idx],
+                reply_targets=self._reply_targets[idx],
             )
             copied += int(idx.numel())
         return copied
@@ -1340,11 +1589,68 @@ class ReplayBuffer:
             return []
         result = []
         for idx in np.asarray(indices, dtype=np.int64).tolist():
-            result.append({
+            item = {
                 "fen": self._fens[int(idx)],
                 "history_fens": list(self._history_fens[int(idx)] or ()),
                 "importance": float(self._importance[int(idx)].item()),
-            })
+                "search_visits": int(self._search_visits[int(idx)].item()),
+                "search_budget_assigned": int(
+                    self._search_budget_assigned[int(idx)].item()
+                ),
+                "search_simulations_effective": int(
+                    self._search_simulations_effective[int(idx)].item()
+                ),
+                "search_simulations_fresh": int(
+                    self._search_simulations_fresh[int(idx)].item()
+                ),
+            }
+            if (
+                self.compact_board_codec == _COMPACT_BOARD_CODEC_V2
+                and self._boards is not None
+            ):
+                channels = int(self._boards.shape[-3])
+                history_positions = history_positions_from_input_planes(channels)
+                history_count = min(
+                    history_positions,
+                    len(item["history_fens"]),
+                )
+                first_frame = history_positions - history_count
+
+                def repetition_count_for_frame(frame):
+                    channel = (
+                        frame * PLANES_PER_POSITION + REPETITION_PLANE_OFFSET
+                    )
+                    value = self._boards[int(idx), channel, 0, 0]
+                    if self.compact_boards:
+                        code = int(value.item())
+                        if code == 0:
+                            return None
+                        if code in (2, 3, 4):
+                            return code - 2
+                        raise ValueError(
+                            f"Invalid compact v2 repetition code {code} in replay row {idx}."
+                        )
+                    normalized = float(value.item())
+                    if normalized < 0.0:
+                        return None
+                    repetitions = int(round(normalized * 2.0))
+                    if (
+                        repetitions not in (0, 1, 2)
+                        or abs(normalized * 2.0 - repetitions) > 1e-3
+                    ):
+                        raise ValueError(
+                            f"Invalid v2 repetition plane value {normalized} in replay row {idx}."
+                        )
+                    return repetitions
+
+                item["history_repetition_counts"] = [
+                    repetition_count_for_frame(frame)
+                    for frame in range(first_frame, history_positions)
+                ]
+                item["repetition_count"] = repetition_count_for_frame(
+                    history_positions
+                )
+            result.append(item)
         return result
 
     def search_control_candidates(self, iteration):
@@ -1411,6 +1717,13 @@ class ReplayBuffer:
     ):
         """Select old, reconstructable targets once per generation."""
         if self.size <= 0 or not self.store_hard_positions or not self._fens:
+            self.last_reanalysis_selection_stats = {
+                "eligible_rows": 0,
+                "selected_rows": 0,
+                "selected_target_age_mean": 0.0,
+                "selected_actor_kl_mean": 0.0,
+                "selected_actor_kl_coverage": 0.0,
+            }
             return np.empty(0, dtype=np.int64)
         current = int(self.current_iteration)
         eligible = []
@@ -1428,25 +1741,162 @@ class ReplayBuffer:
             eligible.append(idx)
         eligible = np.asarray(eligible, dtype=np.int64)
         if eligible.size <= 0:
+            self.last_reanalysis_selection_stats = {
+                "eligible_rows": 0,
+                "selected_rows": 0,
+                "selected_target_age_mean": 0.0,
+                "selected_actor_kl_mean": 0.0,
+                "selected_actor_kl_coverage": 0.0,
+            }
             return eligible
         count = min(max(0, int(sample_size)), int(eligible.size))
         if count <= 0:
+            self.last_reanalysis_selection_stats = {
+                "eligible_rows": int(eligible.size),
+                "selected_rows": 0,
+                "selected_target_age_mean": 0.0,
+                "selected_actor_kl_mean": 0.0,
+                "selected_actor_kl_coverage": 0.0,
+            }
             return np.empty(0, dtype=np.int64)
         idx = torch.as_tensor(eligible, dtype=torch.long)
         regret = self._regret_targets[idx].float().cpu().numpy()
         q_delta = self._search_q_deltas[idx].float().cpu().numpy()
         changed = self._search_changed_top[idx].cpu().numpy()
-        priority = 0.25 + np.sqrt(np.maximum(0.0, np.nan_to_num(regret, nan=0.0)))
-        priority *= 1.0 + np.where(
-            changed & np.isfinite(q_delta) & (q_delta > USEFUL_SEARCH_Q_DELTA_MIN),
-            np.clip(q_delta, 0.0, 0.50) / 0.20,
-            0.0,
+        target_age = current - self._policy_target_iterations[idx].cpu().numpy()
+        policy_kld = self._policy_kld_targets[idx].float().cpu().numpy()
+        priority = _reanalysis_priority_weights(
+            regret,
+            q_delta,
+            changed,
+            target_age,
+            policy_kld,
+            min_staleness=min_staleness,
         )
         priority /= max(1e-12, float(priority.sum()))
         rng = np.random.default_rng(int(seed))
-        return np.sort(rng.choice(eligible, count, replace=False, p=priority)).astype(np.int64)
+        selected = np.sort(
+            rng.choice(eligible, count, replace=False, p=priority)
+        ).astype(np.int64)
+        selected_age = current - self._policy_target_iterations[
+            torch.as_tensor(selected, dtype=torch.long)
+        ].cpu().numpy()
+        selected_kl = self._policy_kld_targets[
+            torch.as_tensor(selected, dtype=torch.long)
+        ].float().cpu().numpy()
+        finite_kl = np.isfinite(selected_kl) & (selected_kl >= 0.0)
+        self.last_reanalysis_selection_stats = {
+            "eligible_rows": int(eligible.size),
+            "selected_rows": int(selected.size),
+            "selected_target_age_mean": float(np.mean(selected_age)) if selected_age.size else 0.0,
+            "selected_actor_kl_mean": (
+                float(np.mean(selected_kl[finite_kl])) if finite_kl.any() else 0.0
+            ),
+            "selected_actor_kl_coverage": (
+                float(np.count_nonzero(finite_kl)) / float(selected.size)
+                if selected.size else 0.0
+            ),
+        }
+        return selected
 
-    def apply_reanalysis(self, indices, policy_targets, metadata_rows, *, target_iteration):
+    def reweight_policy_targets_from_budget(
+        self,
+        *,
+        nominal_simulations,
+        min_budget_ratio,
+    ):
+        """Idempotently apply completed-search policy weights to replay rows.
+
+        Rows already ineligible for policy learning stay at zero until a valid
+        reanalysis replaces their target. Unknown budget provenance preserves
+        the current weight. Value/outcome weights are never changed here.
+        """
+        size = int(self.size)
+        if size <= 0 or self._policy_sample_weights is None:
+            return {
+                'reweighted': 0,
+                'masked': 0,
+                'q_masked': 0,
+                'unknown': 0,
+            }
+
+        policy_weights = self._policy_sample_weights[:size]
+        current_weights = policy_weights.tolist()
+        effective = self._search_simulations_effective[:size].tolist()
+        fresh = self._search_simulations_fresh[:size].tolist()
+        visits = self._search_visits[:size].tolist()
+        reweighted = masked = q_masked = unknown = 0
+        for idx, current_weight in enumerate(current_weights):
+            if not np.isfinite(float(current_weight)):
+                continue
+            actual = None
+            for candidate in (effective[idx], fresh[idx]):
+                try:
+                    candidate = int(candidate)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if candidate >= 0:
+                    actual = candidate
+                    break
+            if actual is None:
+                try:
+                    legacy_visits = int(visits[idx])
+                except (TypeError, ValueError, OverflowError):
+                    legacy_visits = 0
+                if legacy_visits > 0:
+                    actual = legacy_visits
+            new_weight = teacher_policy_weight_from_effective_simulations(
+                actual,
+                nominal_simulations=nominal_simulations,
+                min_budget_ratio=min_budget_ratio,
+            )
+            if new_weight is None:
+                unknown += 1
+                continue
+            if new_weight <= 0.0:
+                if current_weight > 0.0:
+                    policy_weights[idx] = 0.0
+                    masked += 1
+                has_searched_q = any(
+                    bool(torch.isfinite(values[idx]).any())
+                    for values in (
+                        self._root_q_targets,
+                        self._best_q_targets,
+                        self._played_q_targets,
+                        self._orig_q_targets,
+                        self._search_q_deltas,
+                    )
+                ) or bool(self._search_changed_top[idx])
+                if has_searched_q:
+                    self._root_q_targets[idx].fill_(float('nan'))
+                    self._best_q_targets[idx].fill_(float('nan'))
+                    self._played_q_targets[idx].fill_(float('nan'))
+                    self._orig_q_targets[idx].fill_(float('nan'))
+                    self._search_q_deltas[idx] = float('nan')
+                    self._search_changed_top[idx] = False
+                    q_masked += 1
+            elif current_weight > 0.0:
+                policy_weights[idx] = float(new_weight)
+                reweighted += 1
+
+        return {
+            'reweighted': int(reweighted),
+            'masked': int(masked),
+            'q_masked': int(q_masked),
+            'unknown': int(unknown),
+        }
+
+    def apply_reanalysis(
+        self,
+        indices,
+        policy_targets,
+        metadata_rows,
+        *,
+        target_iteration,
+        policy_budget_weighting_enabled=False,
+        nominal_simulations=192,
+        min_budget_ratio=0.60,
+    ):
         """Atomically replace search-derived fields while preserving game outcomes."""
         indices = np.asarray(indices, dtype=np.int64).reshape(-1)
         if len(set(indices.tolist())) != int(indices.size):
@@ -1474,23 +1924,62 @@ class ReplayBuffer:
             legal = set(int(value) for value in self._legal_indices[idx, :legal_count].tolist())
             if any(int(value) not in legal for value in policy_indices.tolist()):
                 raise ValueError("Reanalysis policy contains an illegal action index.")
-            prepared.append((idx, policy_indices, policy_values / mass, dict(metadata or {})))
+            metadata = dict(metadata or {})
+            prior_policy_weight = float(self._policy_sample_weights[idx].item())
+            if policy_budget_weighting_enabled:
+                actual_simulations = metadata.get('simulations_used')
+                if actual_simulations is None:
+                    actual_simulations = metadata.get('fresh_simulations_used')
+                if actual_simulations is None:
+                    actual_simulations = metadata.get('search_visits')
+                policy_weight = teacher_policy_weight_from_effective_simulations(
+                    actual_simulations,
+                    nominal_simulations=nominal_simulations,
+                    min_budget_ratio=min_budget_ratio,
+                )
+                if policy_weight is None:
+                    policy_weight = prior_policy_weight
+            else:
+                policy_weight = 1.0
+            prepared.append((
+                idx,
+                policy_indices,
+                policy_values / mass,
+                metadata,
+                float(policy_weight),
+            ))
 
-        for idx, policy_indices, policy_values, metadata in prepared:
+        for idx, policy_indices, policy_values, metadata, policy_weight in prepared:
             count = int(policy_indices.numel())
             self._policy_indices[idx].fill_(-1)
             self._policy_values[idx].zero_()
             self._policy_indices[idx, :count].copy_(policy_indices)
             self._policy_values[idx, :count].copy_(policy_values.to(self._policy_values.dtype))
             self._policy_lengths[idx] = count
-            self._policy_sample_weights[idx] = 1.0
-            self._root_q_targets[idx] = float(metadata.get("root_q", float("nan")))
-            self._best_q_targets[idx] = float(metadata.get("best_q", float("nan")))
+            self._policy_sample_weights[idx] = float(policy_weight)
+            weak_teacher_target = float(policy_weight) <= 0.0
+            self._root_q_targets[idx] = (
+                float("nan") if weak_teacher_target
+                else float(metadata.get("root_q", float("nan")))
+            )
+            self._best_q_targets[idx] = (
+                float("nan") if weak_teacher_target
+                else float(metadata.get("best_q", float("nan")))
+            )
             self._played_q_targets[idx] = float("nan")
-            self._orig_q_targets[idx] = float(metadata.get("orig_q", float("nan")))
+            self._orig_q_targets[idx] = (
+                float("nan") if weak_teacher_target
+                else float(metadata.get("orig_q", float("nan")))
+            )
             self._policy_kld_targets[idx] = float(metadata.get("policy_kld", float("nan")))
-            self._search_changed_top[idx] = bool(metadata.get("search_changed_top", False))
-            self._search_q_deltas[idx] = float(metadata.get("search_q_delta", float("nan")))
+            self._search_changed_top[idx] = (
+                False if weak_teacher_target
+                else bool(metadata.get("search_changed_top", False))
+            )
+            self._search_q_deltas[idx] = (
+                float("nan") if weak_teacher_target
+                else float(metadata.get("search_q_delta", float("nan")))
+            )
             self._search_visits[idx] = max(0, int(metadata.get("search_visits", 0)))
             # A reanalyzed policy supersedes the old search target. When the
             # producer lacks explicit accounting, clear provenance to unknown
@@ -1546,6 +2035,12 @@ class ReplayBuffer:
             self._scratch = {}
             return True
 
+        # Sample batches are disposable views into this buffer's reusable
+        # scratch storage. Drop cached shapes before allocating replacement
+        # replay tensors, so a resize does not retain old training batches for
+        # the duration of the copy.
+        self._scratch = {}
+
         old_size = int(self.size)
         keep_size = min(old_size, new_max_size)
         self.total_resize_dropped_positions += max(0, old_size - keep_size)
@@ -1584,6 +2079,8 @@ class ReplayBuffer:
         old_policy_target_iterations = self._policy_target_iterations
         old_last_reanalysis_iterations = self._last_reanalysis_iterations
         old_reanalysis_counts = self._reanalysis_counts
+        old_reply_action_indices = self._reply_action_indices
+        old_reply_targets = self._reply_targets
         old_fens = self._fens
         old_history_fens = self._history_fens
 
@@ -1643,45 +2140,61 @@ class ReplayBuffer:
         self._policy_target_iterations = torch.zeros((self.max_size,), dtype=torch.int32)
         self._last_reanalysis_iterations = torch.zeros((self.max_size,), dtype=torch.int32)
         self._reanalysis_counts = torch.zeros((self.max_size,), dtype=torch.uint8)
+        self._reply_action_indices = torch.full((self.max_size,), -1, dtype=torch.int16)
+        self._reply_targets = torch.full((self.max_size,), -1, dtype=torch.int16)
         self._fens = [None] * self.max_size if self.store_hard_positions else []
         self._history_fens = [None] * self.max_size if self.store_hard_positions else []
 
         if keep_size > 0:
             idx = torch.as_tensor(keep_indices, dtype=torch.long)
-            self._boards[:keep_size].copy_(old_boards[idx])
-            self._values[:keep_size].copy_(old_values[idx])
-            self._policy_indices[:keep_size].copy_(old_policy_indices[idx])
-            self._policy_values[:keep_size].copy_(old_policy_values[idx])
-            self._policy_lengths[:keep_size].copy_(old_policy_lengths[idx])
-            self._legal_indices[:keep_size].copy_(old_legal_indices[idx])
-            self._legal_lengths[:keep_size].copy_(old_legal_lengths[idx])
-            self._importance[:keep_size].copy_(old_importance[idx])
-            self._policy_sample_weights[:keep_size].copy_(old_policy_sample_weights[idx])
-            self._value_sample_weights[:keep_size].copy_(old_value_sample_weights[idx])
-            self._moves_left[:keep_size].copy_(old_moves_left[idx])
-            self._insertion_iterations[:keep_size].copy_(old_insertion_iterations[idx])
-            self._source_codes[:keep_size].copy_(old_source_codes[idx])
-            self._root_q_targets[:keep_size].copy_(old_root_q_targets[idx])
-            self._search_changed_top[:keep_size].copy_(old_search_changed_top[idx])
-            self._search_q_deltas[:keep_size].copy_(old_search_q_deltas[idx])
-            self._best_q_targets[:keep_size].copy_(old_best_q_targets[idx])
-            self._played_q_targets[:keep_size].copy_(old_played_q_targets[idx])
-            self._orig_q_targets[:keep_size].copy_(old_orig_q_targets[idx])
-            self._policy_kld_targets[:keep_size].copy_(old_policy_kld_targets[idx])
-            self._search_visits[:keep_size].copy_(old_search_visits[idx])
-            self._search_budget_assigned[:keep_size].copy_(old_search_budget_assigned[idx])
-            self._search_simulations_effective[:keep_size].copy_(old_search_simulations_effective[idx])
-            self._search_simulations_fresh[:keep_size].copy_(old_search_simulations_fresh[idx])
-            self._search_visits_inherited_credit[:keep_size].copy_(old_search_visits_inherited_credit[idx])
-            self._game_ids[:keep_size].copy_(old_game_ids[idx])
-            self._game_ply_indices[:keep_size].copy_(old_game_ply_indices[idx])
-            self._regret_targets[:keep_size].copy_(old_regret_targets[idx])
-            self._archive_ids[:keep_size].copy_(old_archive_ids[idx])
-            self._policy_target_iterations[:keep_size].copy_(old_policy_target_iterations[idx])
-            self._last_reanalysis_iterations[:keep_size].copy_(old_last_reanalysis_iterations[idx])
-            self._reanalysis_counts[:keep_size].copy_(old_reanalysis_counts[idx])
+
+            def gather_into(destination, source):
+                # Advanced indexing (`source[idx]`) allocates another full
+                # selected tensor. Write the gather straight into the new
+                # storage instead to avoid that resize-time memory spike.
+                torch.index_select(
+                    source,
+                    0,
+                    idx,
+                    out=destination[:keep_size],
+                )
+
+            gather_into(self._boards, old_boards)
+            gather_into(self._values, old_values)
+            gather_into(self._policy_indices, old_policy_indices)
+            gather_into(self._policy_values, old_policy_values)
+            gather_into(self._policy_lengths, old_policy_lengths)
+            gather_into(self._legal_indices, old_legal_indices)
+            gather_into(self._legal_lengths, old_legal_lengths)
+            gather_into(self._importance, old_importance)
+            gather_into(self._policy_sample_weights, old_policy_sample_weights)
+            gather_into(self._value_sample_weights, old_value_sample_weights)
+            gather_into(self._moves_left, old_moves_left)
+            gather_into(self._insertion_iterations, old_insertion_iterations)
+            gather_into(self._source_codes, old_source_codes)
+            gather_into(self._root_q_targets, old_root_q_targets)
+            gather_into(self._search_changed_top, old_search_changed_top)
+            gather_into(self._search_q_deltas, old_search_q_deltas)
+            gather_into(self._best_q_targets, old_best_q_targets)
+            gather_into(self._played_q_targets, old_played_q_targets)
+            gather_into(self._orig_q_targets, old_orig_q_targets)
+            gather_into(self._policy_kld_targets, old_policy_kld_targets)
+            gather_into(self._search_visits, old_search_visits)
+            gather_into(self._search_budget_assigned, old_search_budget_assigned)
+            gather_into(self._search_simulations_effective, old_search_simulations_effective)
+            gather_into(self._search_simulations_fresh, old_search_simulations_fresh)
+            gather_into(self._search_visits_inherited_credit, old_search_visits_inherited_credit)
+            gather_into(self._game_ids, old_game_ids)
+            gather_into(self._game_ply_indices, old_game_ply_indices)
+            gather_into(self._regret_targets, old_regret_targets)
+            gather_into(self._archive_ids, old_archive_ids)
+            gather_into(self._policy_target_iterations, old_policy_target_iterations)
+            gather_into(self._last_reanalysis_iterations, old_last_reanalysis_iterations)
+            gather_into(self._reanalysis_counts, old_reanalysis_counts)
+            gather_into(self._reply_action_indices, old_reply_action_indices)
+            gather_into(self._reply_targets, old_reply_targets)
             if self.store_hard_positions:
-                for dst_idx, src_idx in enumerate(keep_indices.tolist()):
+                for dst_idx, src_idx in enumerate(keep_indices):
                     self._fens[dst_idx] = old_fens[int(src_idx)]
                     self._history_fens[dst_idx] = old_history_fens[int(src_idx)]
 

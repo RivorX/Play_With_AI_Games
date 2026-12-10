@@ -5,22 +5,34 @@ used below the root and for replay targets.
 """
 
 import errno
+import hashlib
 import logging
 import math
 import os
 import shutil
 import struct
 import tempfile
+import threading
 import time
 import weakref
+import zlib
 from collections import OrderedDict
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from functools import lru_cache
+from itertools import chain
+from operator import itemgetter
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from src.common.syzygy import resolve_syzygy_paths, syzygy_piece_counts
+from src.inference.prediction import (
+    copy_compact_policy_value_to_cpu,
+    predict_raw,
+    value_logits_to_scalar,
+)
 from src.game import backend as chess
 from src.common.torch_cache import configure_torch_compile_cache, torch_compile_cache_paths
 from src.models.data.se_cnn_v9.helpers import (
@@ -31,8 +43,10 @@ from src.models.data.se_cnn_v9.helpers import (
     board_to_tensor_pair,
     move_to_index,
 )
+from src.models.data.registry import get_input_encoder
 from src.mcts.native import get_native_mcts
 from src.mcts.result import SearchResult
+from src.mcts.gumbel_scaling import gumbel_q_scale
 from src.mcts.q_delta import USEFUL_SEARCH_Q_DELTA_MIN
 
 
@@ -49,6 +63,74 @@ _INPUT_PIECE_SPECS = tuple(
         chess.KING,
     )
 )
+# bulletchess accepts a Piece object directly in Board.__getitem__. Reuse
+# these objects in hot board-plane packing instead of constructing a
+# ``(color, piece_type)`` key tuple for each piece of every board.
+_INPUT_PIECES = tuple(
+    chess.Piece(color, piece_type)
+    for color, piece_type in _INPUT_PIECE_SPECS
+)
+_INPUT_PIECE_GETTERS = tuple(itemgetter(piece) for piece in _INPUT_PIECES)
+_VECTOR_CURRENT_MASK_MIN_BOARDS = 32
+_VECTOR_HISTORY_MASK_MIN_BOARDS = 16
+
+
+def _fill_native_piece_masks(boards, piece_masks, *, paired_rows=False):
+    """Fill one uint64 piece-mask row per board using C-level map iteration."""
+    board_count = len(boards)
+    if not board_count:
+        return
+    expected_rows = board_count * (2 if paired_rows else 1)
+    if piece_masks.shape != (expected_rows, len(_INPUT_PIECES)):
+        raise ValueError(
+            f"piece-mask buffer shape {piece_masks.shape} does not match "
+            f"{expected_rows} rows and {len(_INPUT_PIECES)} piece planes"
+        )
+    min_vector_boards = (
+        _VECTOR_HISTORY_MASK_MIN_BOARDS
+        if paired_rows
+        else _VECTOR_CURRENT_MASK_MIN_BOARDS
+    )
+    if board_count < min_vector_boards:
+        for board_idx, board in enumerate(boards):
+            for plane_idx, piece in enumerate(_INPUT_PIECES):
+                mask = int(board[piece]) if paired_rows else board[piece]
+                if paired_rows:
+                    piece_masks[board_idx * 2, plane_idx] = mask
+                    piece_masks[board_idx * 2 + 1, plane_idx] = mask
+                else:
+                    piece_masks[board_idx, plane_idx] = mask
+        return
+    for plane_idx, getter in enumerate(_INPUT_PIECE_GETTERS):
+        masks = np.fromiter(
+            map(getter, boards),
+            dtype=np.uint64,
+            count=board_count,
+        )
+        if paired_rows:
+            paired_column = piece_masks[:, plane_idx].reshape(board_count, 2)
+            paired_column[:] = masks[:, None]
+        else:
+            piece_masks[:, plane_idx] = masks
+
+
+# Empty edge vectors carry no per-node state. Sharing the zero-length
+# allocations avoids creating a dozen tiny NumPy objects for every new leaf;
+# reset and root setup replace them with node-owned arrays before any writes.
+_EMPTY_FLOAT32 = np.empty(0, dtype=np.float32)
+_EMPTY_FLOAT64 = np.empty(0, dtype=np.float64)
+_EMPTY_INT16 = np.empty(0, dtype=np.int16)
+_EMPTY_INT32 = np.empty(0, dtype=np.int32)
+_EMPTY_BOOL = np.empty(0, dtype=np.bool_)
+for _empty_array in (
+    _EMPTY_FLOAT32,
+    _EMPTY_FLOAT64,
+    _EMPTY_INT16,
+    _EMPTY_INT32,
+    _EMPTY_BOOL,
+):
+    _empty_array.setflags(write=False)
+del _empty_array
 _PIECE_VALUES = {
     chess.PAWN: 1.0,
     chess.KNIGHT: 3.0,
@@ -68,6 +150,8 @@ _DEFAULT_REPLAY_MAX_POLICY_TARGETS = 256
 _REPLAY_SOURCE_UNKNOWN = 0
 _REPLAY_SOURCE_LEARNER = 1
 _REPLAY_SOURCE_FROZEN_BEST = 2
+_DEFAULT_LOCAL_CUDA_GRAPH_BATCH_SIZES = (1, 2, 3, 4, 5, 6, 8, 16)
+_FEEDBACK_MULTIROOT_LOCAL_CUDA_GRAPH_BATCH_SIZES = (1, 2, 4, 6, 8, 12, 14, 16)
 
 # Gumbel search is the policy-improvement operator. Target confidence controls
 # the regular policy CE weight, while useful top-move changes are handled by the
@@ -76,6 +160,10 @@ _REPLAY_SOURCE_FROZEN_BEST = 2
 # most of the policy gradient.
 _DYNAMIC_BUDGET_MARGINAL_PENALTY = 0.35
 _DYNAMIC_BUDGET_TARGET_CHUNKS = 12
+_DYNAMIC_BUDGET_MIN_FRESH_LEAVES_PER_FINALIST = 2
+_DYNAMIC_BUDGET_EARLY_STOP_Q_GAP = 0.12
+_DYNAMIC_BUDGET_REUSE_FRESH_FLOOR_BONUS = 32
+_DYNAMIC_BUDGET_CREDIT_KEYS = 4096
 _TREE_REUSE_MIN_FRESH_SIMULATIONS = 64
 _TREE_REUSE_CONSERVATIVE_FRESH_FRACTION = 0.50
 _TREE_REUSE_HIGH_QUALITY_FRESH_FRACTION = 1.0 / 3.0
@@ -92,6 +180,16 @@ _TREE_REUSE_SCOUT_MIN_FRESH_FRACTION = 1.0 / 6.0
 # the configured action count as a cap and narrow only when the *fresh* action
 # budget cannot fund two complete first-round passes.
 _GUMBEL_MIN_INITIAL_VISITS_PER_ACTION = 2
+
+
+def _record_adaptive_leaf_id(state, key, edge_count, edge_index, leaf_id):
+    """Record a unique leaf under its root edge without rebuilding edge sets."""
+    edge_leaf_ids = state.get(key)
+    if edge_leaf_ids is None:
+        edge_leaf_ids = [set() for _ in range(edge_count)]
+        state[key] = edge_leaf_ids
+    edge_leaf_ids[edge_index].add(leaf_id)
+    return edge_leaf_ids
 
 
 _POLICY_TARGET_MODES = frozenset({'baseline', 'challenge_delta'})
@@ -135,7 +233,9 @@ def _build_challenge_delta_policy_target(
 
     For normalized completed-Q target ``pi`` and prior ``p``, the treatment is
     ``q_i = max(pi_i - alpha * p_i, 0) / Z``. Invalid inputs, unchanged top
-    moves, or weak Q evidence return the original target unchanged.
+    moves, weak Q evidence, or a transformed winner that differs from the
+    completed-Q winner return the original target unchanged. The subtraction
+    can otherwise promote a third move without checking its Q evidence.
     """
     fallback = {'applied': False, 'removed_prior_mass': 0.0}
     if not changed_top:
@@ -198,6 +298,33 @@ def _build_challenge_delta_policy_target(
         for move, probability in transformed.items()
     }
     if any(not math.isfinite(value) or value < 0.0 for value in normalized.values()):
+        return policy_target, fallback
+    # The caller's Q-delta gate is measured for the original target
+    # winner against the prior winner. Require that winner to be unique before
+    # applying the treatment, then ensure subtracting prior mass does not
+    # replace it with another action. Either tie is ambiguous and falls back.
+    target_top_move = max(target_values, key=target_values.get)
+    target_top_probability = target_values[target_top_move] / target_total
+    target_runner_up = max(
+        (
+            value / target_total
+            for move, value in target_values.items()
+            if move != target_top_move
+        ),
+        default=0.0,
+    )
+    if target_top_probability <= target_runner_up + 1e-12:
+        return policy_target, fallback
+    target_top_probability = normalized.get(target_top_move, 0.0)
+    transformed_runner_up = max(
+        (
+            probability
+            for move, probability in normalized.items()
+            if move != target_top_move
+        ),
+        default=0.0,
+    )
+    if target_top_probability <= transformed_runner_up + 1e-12:
         return policy_target, fallback
     return normalized, {
         'applied': True,
@@ -327,6 +454,11 @@ def _resolve_tree_reuse_visit_credit(
     visit_discount = quality * _TREE_REUSE_MAX_VISIT_CREDIT_DISCOUNT
     discounted_visits = int(math.floor(inherited_visits * visit_discount))
     return min(discounted_visits, max(0, budget - fresh_floor))
+
+
+def _tree_reuse_credit_is_allowed(enabled, suppress_for_state=False):
+    """Whether this root may trade inherited visits for fewer fresh searches."""
+    return bool(enabled and not suppress_for_state)
 
 
 def _policy_jensen_shannon_divergence(before, after):
@@ -737,6 +869,417 @@ def _gumbel_initial_round_visits(considered_actions, num_simulations):
     return max(1, simulations // max(1, rounds * considered))
 
 
+def _gumbel_final_action_eligibility(visit_counts):
+    """Return the MCTX final-action mask and its maximum-visit cutoff."""
+    visits = np.asarray(visit_counts, dtype=np.float64)
+    if visits.size == 0:
+        return np.zeros(0, dtype=np.bool_), 0.0
+    threshold = float(np.max(visits))
+    return visits == threshold, threshold
+
+
+def _adaptive_challenger_index(scores, winner):
+    """Return the best-scoring legal challenger, independent of edge order."""
+    values = np.asarray(scores, dtype=np.float64)
+    winner = int(winner)
+    if values.size < 2 or not 0 <= winner < values.size:
+        return None
+    challenger_scores = values.copy()
+    challenger_scores[winner] = -np.inf
+    challenger = int(np.argmax(challenger_scores))
+    return challenger if np.isfinite(challenger_scores[challenger]) else None
+
+
+def _adaptive_gumbel_stop_decision(evidence, state, *, mode='current'):
+    """Evaluate one dynamic Gumbel early-stop rule from fresh evidence.
+
+    ``current`` preserves the existing stable-winner/Q-gap rule exactly;
+    ``disabled`` vetoes only that rule; ``cautious`` retains the legacy gates
+    and Q gap but also requires target-proportional fresh work, fresh coverage
+    of every monitored finalist, and repeated checkpoints with new evidence.
+    This pure helper is intentionally private so diagnostics can compare modes
+    without adding a user-facing configuration switch.
+    """
+    if mode == 'disabled':
+        return False
+    if not evidence.get('legacy_ready', False):
+        return False
+    if not (
+        float(evidence.get('q_gap', -math.inf))
+        >= _DYNAMIC_BUDGET_EARLY_STOP_Q_GAP
+    ):
+        return False
+    if mode == 'current':
+        return True
+    if mode != 'cautious':
+        raise ValueError(f"unknown adaptive Gumbel stop mode: {mode!r}")
+
+    target_budget = max(1, int(evidence['target_budget']))
+    fresh_visits = np.asarray(evidence['fresh_visits'], dtype=np.float64)
+    finalists = tuple(int(index) for index in evidence['monitor_indices'])
+    minimum_work = max(
+        int(evidence['legacy_fresh_floor']),
+        int(math.ceil(target_budget * 0.50)),
+    )
+    minimum_finalist_visits = max(4, int(math.ceil(target_budget * 0.025)))
+    if int(round(float(fresh_visits.sum()))) < minimum_work or not finalists:
+        return False
+    if any(
+        index < 0
+        or index >= fresh_visits.size
+        or fresh_visits[index] < minimum_finalist_visits
+        for index in finalists
+    ):
+        return False
+    return bool(
+        evidence.get('new_fresh_finalist_evidence', False)
+        and int(state.get('_adaptive_stop_evidence_checkpoints', 0)) >= 3
+    )
+
+
+def _adaptive_stop_monitor_indices(scores, final_counts, winner, challenger, limit=4):
+    """Monitor the winner, its score challenger, and active fresh finalists."""
+    scores = np.asarray(scores, dtype=np.float64)
+    counts = np.asarray(final_counts, dtype=np.float64)
+    if scores.size == 0 or counts.size != scores.size:
+        return ()
+    indices = []
+    for value in (winner, challenger):
+        if value is not None and 0 <= int(value) < scores.size and int(value) not in indices:
+            indices.append(int(value))
+    # Add the most visited finalists in the active SH pass, resolving visit
+    # ties by score. Low-scoring legal actions outside this bounded set do not
+    # block an early stop, while the best score challenger above always does.
+    order = np.lexsort((-scores, -counts))
+    for value in order:
+        value = int(value)
+        if counts[value] <= 0.0 or value in indices:
+            continue
+        indices.append(value)
+        if len(indices) >= max(1, int(limit)):
+            break
+    return tuple(indices[:max(1, int(limit))])
+
+
+def _adaptive_stop_checkpoint_evidence(
+    fresh_visits,
+    monitor_indices,
+    winner,
+    challenger,
+    state,
+):
+    """Summarize one checkpoint using only new visits to monitored finalists."""
+    fresh_visits = np.asarray(fresh_visits, dtype=np.float64)
+    monitor_indices = tuple(int(index) for index in monitor_indices)
+    previous_visits = state.get('_adaptive_stop_checkpoint_fresh_visits')
+    if previous_visits is None:
+        deltas = fresh_visits.copy()
+    else:
+        deltas = np.maximum(
+            0.0,
+            fresh_visits - np.asarray(previous_visits, dtype=np.float64),
+        )
+    signature = (
+        int(winner),
+        int(challenger),
+        tuple(sorted(monitor_indices)),
+    )
+    has_new_evidence = bool(monitor_indices) and all(
+        index >= 0
+        and index < deltas.size
+        and deltas[index] >= 1.0
+        for index in monitor_indices
+    )
+    previous_signature = state.get('_adaptive_stop_finalist_signature')
+    if has_new_evidence:
+        checkpoints = (
+            int(state.get('_adaptive_stop_evidence_checkpoints', 0)) + 1
+            if signature == previous_signature
+            else 1
+        )
+    else:
+        checkpoints = 0
+    return {
+        'fresh_visits_snapshot': fresh_visits.copy(),
+        'checkpoint_deltas': deltas.copy(),
+        'finalist_signature': signature,
+        'has_new_evidence': has_new_evidence,
+        'stable_checkpoints': checkpoints,
+    }
+
+
+def _dynamic_budget_uncertainty_score(
+    score_gap,
+    q_gap,
+    winner_switches,
+    finalist_support,
+    stable_checkpoints,
+    tree_reuse_quality,
+):
+    """Combine current decision margin, evidence, stability and retained quality."""
+    def margin_uncertainty(value, scale):
+        if value is None:
+            return 1.0
+        value = float(value)
+        if not math.isfinite(value):
+            return 1.0
+        return 1.0 - min(1.0, max(0.0, value) / scale)
+
+    quality = float(tree_reuse_quality)
+    if not math.isfinite(quality):
+        quality = 0.0
+    quality = min(1.0, max(0.0, quality))
+    signals = (
+        margin_uncertainty(score_gap, 0.5),
+        margin_uncertainty(
+            q_gap,
+            max(0.36, 3.0 * _DYNAMIC_BUDGET_EARLY_STOP_Q_GAP),
+        ),
+        min(1.0, max(0, int(winner_switches)) / 2.0),
+        1.0 - min(1.0, max(0, int(finalist_support)) / 4.0),
+        1.0 - min(1.0, max(0, int(stable_checkpoints) - 1) / 3.0),
+        1.0 - quality,
+    )
+    return float(sum(signals) / len(signals))
+
+
+def _allocate_search_efficiency_pass_grants(
+    candidates,
+    utilities,
+    pass_costs,
+    capacities,
+    pool,
+    *,
+    legacy_order=None,
+):
+    """Allocate only complete SH passes by current search-information utility.
+
+    A positive base weight gives every eligible root a proportional share;
+    utility boosts that share and decays after each funded pass. Each round uses
+    largest-remainder apportionment in whole pass units. Returning ``None``
+    signals incomplete provenance so callers can use the exact legacy
+    uncertainty-ranked allocation.
+    """
+    candidates = list(candidates)
+    if not candidates:
+        return {}
+    if not (
+        len(candidates) == len(utilities)
+        == len(pass_costs) == len(capacities)
+    ):
+        return None
+    parsed_utilities = []
+    parsed_costs = []
+    parsed_capacities = []
+    for utility, cost, capacity in zip(utilities, pass_costs, capacities):
+        if utility is None:
+            return None
+        try:
+            utility = float(utility)
+            cost = int(cost)
+            capacity = int(capacity)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(utility) or utility < 0.0 or cost <= 0:
+            return None
+        parsed_utilities.append(utility)
+        parsed_costs.append(cost)
+        parsed_capacities.append(max(0, capacity))
+
+    try:
+        available = max(0, int(pool))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    order = list(legacy_order or candidates)
+    legacy_rank = {candidate: rank for rank, candidate in enumerate(order)}
+    assigned_units = [0] * len(candidates)
+    used = 0
+    while True:
+        eligible = [
+            index for index, (cost, capacity) in enumerate(
+                zip(parsed_costs, parsed_capacities)
+            )
+            if (
+                assigned_units[index] * cost + cost <= capacity
+                and used + cost <= available
+            )
+        ]
+        if not eligible:
+            break
+        remaining_pool = available - used
+        cheapest_cost = min(parsed_costs[index] for index in eligible)
+        round_units = remaining_pool // cheapest_cost
+        if round_units <= 0:
+            break
+        weights = {
+            index: 1.0 + parsed_utilities[index]
+            / (1.0 + 0.5 * assigned_units[index])
+            for index in eligible
+        }
+        total_weight = sum(weights.values())
+        quotas = {
+            index: float(round_units) * weights[index] / total_weight
+            for index in eligible
+        }
+        fractional = {
+            index: quotas[index] - math.floor(quotas[index])
+            for index in eligible
+        }
+        round_grants = {
+            index: min(
+                max(0, parsed_capacities[index] // parsed_costs[index]
+                    - assigned_units[index]),
+                int(math.floor(quotas[index])),
+            )
+            for index in eligible
+        }
+        round_cost = sum(
+            round_grants[index] * parsed_costs[index]
+            for index in eligible
+        )
+        while round_cost > remaining_pool:
+            removable = [index for index in eligible if round_grants[index] > 0]
+            if not removable:
+                break
+            remove_index = min(
+                removable,
+                key=lambda index: (
+                    fractional[index],
+                    weights[index],
+                    -legacy_rank.get(candidates[index], index),
+                ),
+            )
+            round_grants[remove_index] -= 1
+            round_cost -= parsed_costs[remove_index]
+
+        remaining_slots = max(0, int(round_units) - sum(round_grants.values()))
+        remainder_order = sorted(
+            eligible,
+            key=lambda index: (
+                -fractional[index],
+                -weights[index],
+                legacy_rank.get(candidates[index], index),
+            ),
+        )
+        for index in remainder_order:
+            if remaining_slots <= 0:
+                break
+            unit_capacity = max(
+                0,
+                parsed_capacities[index] // parsed_costs[index]
+                - assigned_units[index]
+                - round_grants[index],
+            )
+            if (
+                unit_capacity <= 0
+                or round_cost + parsed_costs[index] > remaining_pool
+            ):
+                continue
+            round_grants[index] += 1
+            round_cost += parsed_costs[index]
+            remaining_slots -= 1
+
+        if round_cost <= 0:
+            break
+        for index, grant in round_grants.items():
+            assigned_units[index] += int(grant)
+        used += int(round_cost)
+    return {
+        candidate: assigned_units[index] * parsed_costs[index]
+        for index, candidate in enumerate(candidates)
+        if assigned_units[index]
+    }
+
+
+def _provenance_count_or_none(stats, key):
+    """Return an aggregate only when every inference row was attributed."""
+    if stats is None or not bool(stats.get('nn_provenance_complete', False)):
+        return None
+    return int(stats[key])
+
+
+def _gumbel_final_visit_counts(node, state):
+    """Return fresh counts in the active root schedule's visit scope."""
+    edges = node.edges
+    initial = np.asarray(state['initial_visits'], dtype=np.float64)
+    if state.get('root_schedule') == 'revisiting':
+        pass_initial = np.asarray(
+            state.get('pass_initial_visits', state['initial_visits']),
+            dtype=np.float64,
+        )
+        return np.maximum(
+            0.0,
+            edges.visit_counts.astype(np.float64) - pass_initial,
+        )
+    fresh = edges.fresh_count_scratch
+    np.subtract(edges.visit_counts, initial, out=fresh)
+    np.maximum(fresh, 0.0, out=fresh)
+    return fresh
+
+
+def _gumbel_revisiting_pass_budgets(action_budget, considered_actions, max_passes=3):
+    """Split a Gumbel root budget into bounded, complete re-ranking passes.
+
+    Each pass gets enough selections to complete one visit-count layer for
+    every Sequential-Halving stage at the resolved width. The candidate width
+    is resolved once from the full action budget; revisits do not silently
+    shrink the root shortlist. Any remainder is distributed across the first
+    passes, and the returned budgets sum exactly to ``action_budget``.
+    """
+    budget = max(0, int(action_budget))
+    width = max(1, int(considered_actions))
+    if budget <= 0:
+        return ()
+    if width <= 1:
+        return (budget,)
+
+    halving_stages = max(1, int(math.ceil(math.log2(width))))
+    minimum_pass_budget = max(1, width * halving_stages)
+    pass_count = min(
+        max(1, int(max_passes)),
+        max(1, budget // minimum_pass_budget),
+    )
+    base, remainder = divmod(budget, pass_count)
+    return tuple(
+        int(base + (1 if pass_index < remainder else 0))
+        for pass_index in range(pass_count)
+    )
+
+
+def _gumbel_revisiting_feedback_boundaries(considered_actions, num_simulations):
+    """Return visit offsets where Sequential Halving actually removes actions.
+
+    Batches may cross repeated visit-count layers while the candidate width is
+    fixed. They must end at each real width reduction so the next stage sees
+    the completed evidence. Once the schedule reaches two actions, it no
+    longer halves; the remaining pass can run in ordinary batches.
+    """
+    action_count = max(1, int(considered_actions))
+    simulation_count = max(0, int(num_simulations))
+    if action_count <= 2 or simulation_count <= 0:
+        return ()
+
+    log2_actions = int(math.ceil(math.log2(action_count)))
+    considered = action_count
+    scheduled = 0
+    boundaries = []
+    while scheduled < simulation_count:
+        extra_visits = max(
+            1,
+            int(simulation_count / (log2_actions * considered)),
+        )
+        stage_end = min(
+            simulation_count,
+            scheduled + extra_visits * considered,
+        )
+        next_considered = max(2, considered // 2)
+        if next_considered < considered and stage_end < simulation_count:
+            boundaries.append(int(stage_end))
+        scheduled = stage_end
+        considered = next_considered
+    return tuple(boundaries)
+
+
 def _replay_source_code(learner_turn, game_opponent_mcts, opponent_label):
     if learner_turn or game_opponent_mcts is None:
         return _REPLAY_SOURCE_LEARNER
@@ -866,6 +1409,17 @@ class _SyzygyOracle:
             # boundary only for a tablebase probe. Full FEN preserves the
             # side-to-move and fifty-move clock.
             return self._probe_wdl_fen(chess.board_fen(board))
+        except Exception:
+            return None
+
+    def probe_dtz(self, board):
+        """Return a local DTZ value when both WDL and DTZ tables cover it."""
+        if not self.can_probe(board):
+            return None
+        if chess.piece_count(board) not in self.dtz_piece_counts:
+            return None
+        try:
+            return self._probe_dtz_fen(chess.board_fen(board))
         except Exception:
             return None
 
@@ -1284,8 +1838,32 @@ def _maybe_compile_selfplay_model(
     timeout_s = float(rl_cfg.get('self_play_compile_lock_timeout_s', 900.0) or 900.0)
     use_compile_lock = _resolve_selfplay_compile_use_lock(config)
 
-    history_positions = int(config.get('model', {}).get('history_positions', 0) or 0)
-    expected_input_planes = 16 * (1 + history_positions)
+    model_cfg = config.get('model', {}) or {}
+    input_spec = (
+        (getattr(model, 'model_spec', {}) or {}).get('input_spec', {}) or {}
+    )
+    history_positions = int(
+        input_spec.get('history_positions', model_cfg.get('history_positions', 0))
+        or 0
+    )
+    encoder = get_input_encoder(
+        str(
+            input_spec.get(
+                'encoder_id',
+                getattr(
+                    model,
+                    'input_encoder_id',
+                    model_cfg.get('input_encoder_id', 'planes_history_v1'),
+                ),
+            )
+        )
+    )
+    expected_input_planes = int(
+        input_spec.get(
+            'input_planes',
+            encoder.input_planes(history_positions),
+        )
+    )
     use_amp = bool(config.get('hardware', {}).get('use_amp', False) and device.type == 'cuda')
     use_bfloat16 = bool(config.get('hardware', {}).get('use_bfloat16', False))
     amp_dtype = torch.bfloat16 if use_bfloat16 else torch.float16
@@ -1297,6 +1875,11 @@ def _maybe_compile_selfplay_model(
             pass
 
     def _compile_and_warmup(target_model):
+        prepare_compiled_inference = getattr(
+            target_model, "prepare_for_compiled_inference", None
+        )
+        if callable(prepare_compiled_inference):
+            prepare_compiled_inference()
         compiled_model = torch.compile(
             target_model,
             mode="reduce-overhead",
@@ -1395,6 +1978,151 @@ def _board_tree_reuse_key(board):
     return chess.position_key(board)
 
 
+def _board_tree_reuse_identity(board):
+    """Return exact board/rule identity for reuse validation, not a hash alone."""
+    return (
+        _board_position_key(board),
+        int(board.halfmove_clock),
+        int(board.fullmove_number),
+    )
+
+
+def _canonical_context_value(value):
+    """Freeze plain model/input metadata into deterministic comparable tuples."""
+    if value is None or isinstance(value, (str, int, bool, bytes)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else repr(value)
+    if isinstance(value, dict):
+        try:
+            return tuple(sorted(
+                (
+                    _canonical_context_value(key),
+                    _canonical_context_value(item),
+                )
+                for key, item in value.items()
+            ))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, (list, tuple)):
+        return tuple(_canonical_context_value(item) for item in value)
+    return (type(value).__module__, type(value).__qualname__, repr(value))
+
+
+def _canonical_position_counts(position_counts):
+    """Canonicalize exact repetition provenance for a single live root."""
+    if not isinstance(position_counts, dict):
+        return None
+    if len(position_counts) > 0xFFFFFFFF:
+        return None
+    items = []
+    for key, count in position_counts.items():
+        # Position keys are fixed-width exact encodings from
+        # ``_board_position_key``. Do not call ``bytes(int)`` here: Python
+        # interprets an integer as a requested allocation length, and native
+        # board hashes may be large enough to raise MemoryError.
+        if (
+            not isinstance(key, (bytes, bytearray, memoryview))
+            or isinstance(count, (bool, np.bool_))
+            or not isinstance(count, (int, np.integer))
+        ):
+            return None
+        try:
+            key_bytes = bytes(key)
+            count_value = int(count)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not key_bytes or count_value <= 0 or count_value > 0xFFFFFFFF:
+            return None
+        items.append((key_bytes, count_value))
+    items.sort(key=lambda item: item[0])
+    return tuple(items)
+
+
+def _history_tensor_context_digest(tensor):
+    """Digest an exact encoded history frame including shape and dtype."""
+    array = np.ascontiguousarray(np.asarray(tensor))
+    digest = hashlib.blake2b(digest_size=32)
+    digest.update(array.dtype.str.encode('ascii'))
+    digest.update(struct.pack('<I', array.ndim))
+    for dimension in array.shape:
+        digest.update(struct.pack('<Q', int(dimension)))
+    digest.update(array.tobytes(order='C'))
+    return digest.digest()
+
+
+@dataclass(frozen=True)
+class _RootReuseContext:
+    """Immutable provenance for one root's NN inputs and chess rule context.
+
+    ``history_frames`` stores both POVs for the exact encoded frames used by
+    the root.  It is one bounded root-level tuple, not a per-node history map.
+    ``current_frame`` lets a selected child derive its expected next-root
+    history before ``detach_as_root`` drops the parent link.  A derived child
+    leaves that field unset until its observed input context is validated.
+    """
+
+    board_identity: tuple
+    history_frames: tuple
+    current_frame: tuple | None
+    history_positions: int
+    position_counts: tuple
+    repetition_known: bool
+    input_contract: tuple
+    evaluation_generation: tuple
+
+    def matches(self, observed):
+        if not isinstance(observed, _RootReuseContext):
+            return False
+        if (
+            self.board_identity != observed.board_identity
+            or self.history_frames != observed.history_frames
+            or self.history_positions != observed.history_positions
+            or self.position_counts != observed.position_counts
+            or self.repetition_known != observed.repetition_known
+            or self.input_contract != observed.input_contract
+            or self.evaluation_generation != observed.evaluation_generation
+        ):
+            return False
+        # A just-promoted child has all of its expected input provenance, but
+        # its own frame is filled only after the caller-provided context agrees.
+        return self.current_frame is None or self.current_frame == observed.current_frame
+
+    def with_observed_frame(self, observed):
+        if not self.matches(observed):
+            return None
+        return observed
+
+    def advance_to_child(self, child_board):
+        """Derive the exact expected context after one actual tree edge."""
+        if (
+            not self.repetition_known
+            or not self.position_counts
+            or (self.history_positions > 0 and self.current_frame is None)
+        ):
+            return None
+
+        counts = dict(self.position_counts)
+        child_position_key = _board_position_key(child_board)
+        counts[child_position_key] = int(counts.get(child_position_key, 0)) + 1
+        next_history = self.history_frames
+        if self.history_positions:
+            next_history = (next_history + (self.current_frame,))[-self.history_positions:]
+            padding = self.history_positions - len(next_history)
+            if padding:
+                # The leading entries are already represented by the exact
+                # padding-frame digest stored in the prior root anchor.
+                next_history = self.history_frames[:padding] + next_history
+
+        return replace(
+            self,
+            board_identity=_board_tree_reuse_identity(child_board),
+            history_frames=next_history,
+            current_frame=None,
+            position_counts=tuple(sorted(counts.items(), key=lambda item: item[0])),
+        )
+
+
 def _position_counts_from_board(board):
     """Rebuild repetition counts when a caller supplies a board with a stack."""
     moves = list(chess.move_history(board))
@@ -1407,6 +2135,28 @@ def _position_counts_from_board(board):
         key = _board_position_key(replay)
         counts[key] = int(counts.get(key, 0)) + 1
     return counts
+
+
+def _repetition_count_before_node(node, root_position_counts, provenance_known=True):
+    """Return exact prior occurrences for a node, or None when history is partial."""
+    if not provenance_known:
+        return None
+    key = node.get_position_key()
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    occurrences = int((root_position_counts or {}).get(key, 0))
+    if node is root:
+        return max(0, min(2, occurrences - 1))
+
+    # root_position_counts already includes the real-game root. Count only
+    # simulated descendants strictly between root and the requested node.
+    cursor = node.parent
+    while cursor is not None and cursor is not root:
+        if cursor.get_position_key() == key:
+            occurrences += 1
+        cursor = cursor.parent
+    return max(0, min(2, occurrences))
 
 
 def _record_position_count(position_counts, board):
@@ -1631,22 +2381,22 @@ class MCTSEdgeStats:
     def __init__(self):
         self.moves = ()
         self.nodes = []
-        self.base_priors = np.empty(0, dtype=np.float32)
-        self.log_base_priors = np.empty(0, dtype=np.float64)
-        self.visit_counts = np.empty(0, dtype=np.int32)
-        self.total_counts = np.empty(0, dtype=np.float32)
-        self.value_sums = np.empty(0, dtype=np.float32)
-        self.virtual_losses = np.empty(0, dtype=np.int16)
+        self.base_priors = _EMPTY_FLOAT32
+        self.log_base_priors = _EMPTY_FLOAT64
+        self.visit_counts = _EMPTY_INT32
+        self.total_counts = _EMPTY_FLOAT32
+        self.value_sums = _EMPTY_FLOAT32
+        self.virtual_losses = _EMPTY_INT16
         self.total_count_sum = 0.0
         self.stats_version = 0
         self.completed_q_cache_version = -1
-        self.completed_q_cache = np.empty(0, dtype=np.float64)
+        self.completed_q_cache = _EMPTY_FLOAT64
         self.improved_policy_cache_version = -1
-        self.improved_policy_cache = np.empty(0, dtype=np.float32)
-        self.selection_score_scratch = np.empty(0, dtype=np.float64)
-        self.q_score_scratch = np.empty(0, dtype=np.float32)
-        self.fresh_count_scratch = np.empty(0, dtype=np.float64)
-        self.eligibility_scratch = np.empty(0, dtype=np.bool_)
+        self.improved_policy_cache = _EMPTY_FLOAT32
+        self.selection_score_scratch = _EMPTY_FLOAT64
+        self.q_score_scratch = _EMPTY_FLOAT32
+        self.fresh_count_scratch = _EMPTY_FLOAT64
+        self.eligibility_scratch = _EMPTY_BOOL
         self._move_to_child = None
 
     def reset(self, legal_moves, legal_priors):
@@ -1661,7 +2411,7 @@ class MCTSEdgeStats:
         # Gumbel scratch/cache arrays are used by root bookkeeping and by the
         # Python correctness fallback, so allocating them eagerly for every
         # expanded interior node wastes memory without helping the native path.
-        self.log_base_priors = np.empty(0, dtype=np.float64)
+        self.log_base_priors = _EMPTY_FLOAT64
         self.visit_counts = np.zeros(child_count, dtype=np.int32)
         self.total_counts = np.zeros(child_count, dtype=np.float32)
         self.value_sums = np.zeros(child_count, dtype=np.float32)
@@ -1669,13 +2419,13 @@ class MCTSEdgeStats:
         self.total_count_sum = 0.0
         self.stats_version = 0
         self.completed_q_cache_version = -1
-        self.completed_q_cache = np.empty(0, dtype=np.float64)
+        self.completed_q_cache = _EMPTY_FLOAT64
         self.improved_policy_cache_version = -1
-        self.improved_policy_cache = np.empty(0, dtype=np.float32)
-        self.selection_score_scratch = np.empty(0, dtype=np.float64)
-        self.q_score_scratch = np.empty(0, dtype=np.float32)
-        self.fresh_count_scratch = np.empty(0, dtype=np.float64)
-        self.eligibility_scratch = np.empty(0, dtype=np.bool_)
+        self.improved_policy_cache = _EMPTY_FLOAT32
+        self.selection_score_scratch = _EMPTY_FLOAT64
+        self.q_score_scratch = _EMPTY_FLOAT32
+        self.fresh_count_scratch = _EMPTY_FLOAT64
+        self.eligibility_scratch = _EMPTY_BOOL
         self._move_to_child = None
 
     def ensure_gumbel_workspace(self):
@@ -1767,6 +2517,7 @@ class MCTSNode:
         "_legal_indices",
         "terminal_value",
         "raw_value",
+        "_reuse_context_anchor",
         "__weakref__",
     )
 
@@ -1792,6 +2543,7 @@ class MCTSNode:
         self._legal_indices = None
         self.terminal_value = None
         self.raw_value = None
+        self._reuse_context_anchor = None
 
     @property
     def parent(self):
@@ -1820,8 +2572,15 @@ class MCTSNode:
         if self._board is None and self.parent is not None:
             _ = self.board
         if self._has_parent_edge():
+            parent = self.parent
+            parent_context = getattr(parent, "_reuse_context_anchor", None)
+            self._reuse_context_anchor = (
+                parent_context.advance_to_child(self.board)
+                if isinstance(parent_context, _RootReuseContext)
+                else None
+            )
             idx = int(self.parent_edge_index)
-            edges = self.parent.edges
+            edges = parent.edges
             self._root_visit_count = int(edges.visit_counts[idx])
             self._root_value_sum = float(edges.value_sums[idx])
             self._root_virtual_loss = 0
@@ -2035,38 +2794,50 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
     if max_policy_targets is not None:
         max_len = min(max_len, max(1, int(max_policy_targets)))
 
-    policy_indices = torch.full((batch_size, max_len), -1, dtype=torch.int16)
-    policy_values = torch.zeros((batch_size, max_len), dtype=torch.float32)
-    policy_lengths = torch.zeros((batch_size,), dtype=torch.int16)
+    policy_indices = np.full((batch_size, max_len), -1, dtype=np.int16)
+    policy_values = np.zeros((batch_size, max_len), dtype=np.float32)
+    policy_lengths = np.zeros((batch_size,), dtype=np.int16)
     max_legal_len = min(
         MAX_LEGAL_MOVES,
         max(int((pos[9] if len(pos) > 9 and pos[9] is not None else pos[1]).numel()) for pos in positions),
     )
-    legal_indices = torch.full((batch_size, max_legal_len), -1, dtype=torch.int16)
-    legal_lengths = torch.zeros((batch_size,), dtype=torch.int16)
-    importance_scores = torch.zeros((batch_size,), dtype=torch.float32)
-    policy_weights = torch.ones((batch_size,), dtype=torch.float32)
-    value_weights = torch.ones((batch_size,), dtype=torch.float32)
-    moves_left = torch.zeros((batch_size, 1), dtype=torch.float32)
-    source_codes = torch.zeros((batch_size,), dtype=torch.int8)
-    root_q_targets = torch.full((batch_size, 1), float('nan'), dtype=torch.float32)
-    search_changed_top = torch.zeros((batch_size,), dtype=torch.bool)
-    search_q_deltas = torch.full((batch_size,), float('nan'), dtype=torch.float32)
-    best_q_targets = torch.full((batch_size, 1), float('nan'), dtype=torch.float32)
-    played_q_targets = torch.full((batch_size, 1), float('nan'), dtype=torch.float32)
-    orig_q_targets = torch.full((batch_size, 1), float('nan'), dtype=torch.float32)
-    policy_kld_targets = torch.full((batch_size,), float('nan'), dtype=torch.float32)
-    search_visits = torch.zeros((batch_size,), dtype=torch.int32)
-    game_ids = torch.full((batch_size,), -1, dtype=torch.int64)
-    game_ply_indices = torch.full((batch_size,), -1, dtype=torch.int16)
-    regret_targets = torch.full((batch_size,), float('nan'), dtype=torch.float32)
-    archive_ids = torch.full((batch_size,), -1, dtype=torch.int64)
-    search_budget_assigned = torch.full((batch_size,), -1, dtype=torch.int32)
-    search_simulations_effective = torch.full((batch_size,), -1, dtype=torch.int32)
-    search_simulations_fresh = torch.full((batch_size,), -1, dtype=torch.int32)
-    search_visits_inherited_credit = torch.full((batch_size,), -1, dtype=torch.int32)
+    legal_indices = np.full((batch_size, max_legal_len), -1, dtype=np.int16)
+    legal_lengths = np.zeros((batch_size,), dtype=np.int16)
+    importance_scores = np.zeros((batch_size,), dtype=np.float32)
+    policy_weights = np.ones((batch_size,), dtype=np.float32)
+    value_weights = np.ones((batch_size,), dtype=np.float32)
+    moves_left = np.zeros((batch_size, 1), dtype=np.float32)
+    source_codes = np.zeros((batch_size,), dtype=np.int8)
+    root_q_targets = np.full((batch_size, 1), np.nan, dtype=np.float32)
+    search_changed_top = np.zeros((batch_size,), dtype=np.bool_)
+    search_q_deltas = np.full((batch_size,), np.nan, dtype=np.float32)
+    best_q_targets = np.full((batch_size, 1), np.nan, dtype=np.float32)
+    played_q_targets = np.full((batch_size, 1), np.nan, dtype=np.float32)
+    orig_q_targets = np.full((batch_size, 1), np.nan, dtype=np.float32)
+    policy_kld_targets = np.full((batch_size,), np.nan, dtype=np.float32)
+    search_visits = np.zeros((batch_size,), dtype=np.int32)
+    game_ids = np.full((batch_size,), -1, dtype=np.int64)
+    game_ply_indices = np.full((batch_size,), -1, dtype=np.int16)
+    regret_targets = np.full((batch_size,), np.nan, dtype=np.float32)
+    archive_ids = np.full((batch_size,), -1, dtype=np.int64)
+    search_budget_assigned = np.full((batch_size,), -1, dtype=np.int32)
+    search_simulations_effective = np.full((batch_size,), -1, dtype=np.int32)
+    search_simulations_fresh = np.full((batch_size,), -1, dtype=np.int32)
+    search_visits_inherited_credit = np.full((batch_size,), -1, dtype=np.int32)
+    reply_action_indices = np.full((batch_size,), -1, dtype=np.int16)
+    reply_targets = np.full((batch_size,), -1, dtype=np.int16)
     fens = []
     history_fens = []
+
+    def _tensor_to_numpy(tensor, numpy_dtype, torch_dtype):
+        if tensor.device.type == 'cpu' and tensor.dtype == torch_dtype:
+            converted = tensor.detach().numpy()
+        else:
+            converted = tensor.detach().to(
+                device='cpu',
+                dtype=torch_dtype,
+            ).numpy()
+        return converted.astype(numpy_dtype, copy=False)
 
     for row_idx, pos in enumerate(positions):
         _, indices, probs, _ = pos[:4]
@@ -2081,7 +2852,11 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
         legal_payload = pos[9] if len(pos) > 9 and pos[9] is not None else indices
         legal_count = min(int(legal_payload.numel()), max_legal_len)
         if legal_count > 0:
-            legal_indices[row_idx, :legal_count] = legal_payload[:legal_count].to(dtype=torch.int16)
+            legal_indices[row_idx, :legal_count] = _tensor_to_numpy(
+                legal_payload[:legal_count],
+                np.int16,
+                torch.int16,
+            )
         legal_lengths[row_idx] = legal_count
         fens.append(str(pos[10]) if len(pos) > 10 and pos[10] else None)
         if len(pos) > 11 and pos[11] is not None:
@@ -2116,43 +2891,57 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
             search_simulations_fresh[row_idx] = _optional_int32_search_count(pos[26])
         if len(pos) > 27:
             search_visits_inherited_credit[row_idx] = _optional_int32_search_count(pos[27])
+        if len(pos) > 28 and pos[28] is not None:
+            reply_action_indices[row_idx] = int(pos[28])
+        if len(pos) > 29 and pos[29] is not None:
+            reply_targets[row_idx] = int(pos[29])
         if count <= 0:
             continue
-        policy_indices[row_idx, :count] = indices.to(dtype=torch.int16)
-        policy_values[row_idx, :count] = probs.to(dtype=torch.float32)
+        policy_indices[row_idx, :count] = _tensor_to_numpy(
+            indices[:count],
+            np.int16,
+            torch.int16,
+        )
+        policy_values[row_idx, :count] = _tensor_to_numpy(
+            probs[:count],
+            np.float32,
+            torch.float32,
+        )
         policy_lengths[row_idx] = count
 
     return {
         'boards': boards,
-        'policy_indices': policy_indices,
-        'policy_values': policy_values,
-        'policy_lengths': policy_lengths,
-        'legal_indices': legal_indices,
-        'legal_lengths': legal_lengths,
+        'policy_indices': torch.from_numpy(policy_indices),
+        'policy_values': torch.from_numpy(policy_values),
+        'policy_lengths': torch.from_numpy(policy_lengths),
+        'legal_indices': torch.from_numpy(legal_indices),
+        'legal_lengths': torch.from_numpy(legal_lengths),
         'values': values,
-        'importance_scores': importance_scores,
-        'policy_weights': policy_weights,
-        'value_weights': value_weights,
-        'moves_left': moves_left,
-        'source_codes': source_codes,
+        'importance_scores': torch.from_numpy(importance_scores),
+        'policy_weights': torch.from_numpy(policy_weights),
+        'value_weights': torch.from_numpy(value_weights),
+        'moves_left': torch.from_numpy(moves_left),
+        'source_codes': torch.from_numpy(source_codes),
         'fens': fens,
-        'root_q_targets': root_q_targets,
+        'root_q_targets': torch.from_numpy(root_q_targets),
         'history_fens': history_fens,
-        'search_changed_top': search_changed_top,
-        'search_q_deltas': search_q_deltas,
-        'best_q_targets': best_q_targets,
-        'played_q_targets': played_q_targets,
-        'orig_q_targets': orig_q_targets,
-        'policy_kld_targets': policy_kld_targets,
-        'search_visits': search_visits,
-        'game_ids': game_ids,
-        'game_ply_indices': game_ply_indices,
-        'regret_targets': regret_targets,
-        'archive_ids': archive_ids,
-        'search_budget_assigned': search_budget_assigned,
-        'search_simulations_effective': search_simulations_effective,
-        'search_simulations_fresh': search_simulations_fresh,
-        'search_visits_inherited_credit': search_visits_inherited_credit,
+        'search_changed_top': torch.from_numpy(search_changed_top),
+        'search_q_deltas': torch.from_numpy(search_q_deltas),
+        'best_q_targets': torch.from_numpy(best_q_targets),
+        'played_q_targets': torch.from_numpy(played_q_targets),
+        'orig_q_targets': torch.from_numpy(orig_q_targets),
+        'policy_kld_targets': torch.from_numpy(policy_kld_targets),
+        'search_visits': torch.from_numpy(search_visits),
+        'game_ids': torch.from_numpy(game_ids),
+        'game_ply_indices': torch.from_numpy(game_ply_indices),
+        'regret_targets': torch.from_numpy(regret_targets),
+        'archive_ids': torch.from_numpy(archive_ids),
+        'search_budget_assigned': torch.from_numpy(search_budget_assigned),
+        'search_simulations_effective': torch.from_numpy(search_simulations_effective),
+        'search_simulations_fresh': torch.from_numpy(search_simulations_fresh),
+        'search_visits_inherited_credit': torch.from_numpy(search_visits_inherited_credit),
+        'reply_action_indices': torch.from_numpy(reply_action_indices),
+        'reply_targets': torch.from_numpy(reply_targets),
         'num_positions': batch_size,
     }
 
@@ -2249,11 +3038,101 @@ class MultiGameBatchMCTS:
     leaf evaluations across all games for higher GPU utilization.
     """
 
-    def __init__(self, model, config, device):
+    def __init__(
+        self,
+        model,
+        config,
+        device,
+        *,
+        search_context='inference',
+        local_cuda_graph_forward=None,
+        local_cuda_graph_exact_batch_sizes=None,
+    ):
+        if search_context not in {'inference', 'self_play'}:
+            raise ValueError("search_context must be 'inference' or 'self_play'")
         self.model = model
+        self.search_context = search_context
+        self._search_context_invalidation_epoch = 0
+        model_spec = getattr(model, 'model_spec', None)
+        if isinstance(model_spec, dict):
+            # Search inputs are part of the checkpoint contract. In matches
+            # between architectures, do not inherit the other player's
+            # encoder/history settings from the process-wide config.
+            from src.models.registry import config_for_model_spec
+
+            config = config_for_model_spec(config, model_spec)
         self.config = config
         self.device = device
+        if local_cuda_graph_forward is None:
+            local_cuda_graph_forward = (config.get('reinforcement_learning', {}) or {}).get(
+                'mcts_local_cuda_graph_forward'
+            )
+        if local_cuda_graph_forward is not None and type(local_cuda_graph_forward) is not bool:
+            raise ValueError('local_cuda_graph_forward must be null, false, or true')
+        # Auto changes only forward execution on benchmarked local paths.
+        # False is a shared config opt-out; True keeps explicit opt-in
+        # available for other local models and search modes.
+        self._local_cuda_graph_forward_configured = local_cuda_graph_forward
+        self._local_cuda_graph_forward_enabled = local_cuda_graph_forward is not False
+        self._local_cuda_graph_exact_batch_sizes_custom = (
+            local_cuda_graph_exact_batch_sizes is not None
+        )
+        if local_cuda_graph_exact_batch_sizes is None:
+            local_cuda_graph_exact_batch_sizes = _DEFAULT_LOCAL_CUDA_GRAPH_BATCH_SIZES
+        self._local_cuda_graph_exact_batch_sizes = tuple(sorted({
+            int(size)
+            for size in local_cuda_graph_exact_batch_sizes
+            if int(size) > 0
+        }))
+        self._local_cuda_graph_forward_runner = None
+        self._local_cuda_graph_forward_generation = None
+        self._local_cuda_graph_forward_runner_key = None
+        self._local_cuda_graph_forward_lock = threading.Lock()
+        self._local_cuda_graph_forward_context = threading.local()
+        model_cfg = config.get('model', {}) or {}
+        input_spec = (
+            (model_spec or {}).get('input_spec', {})
+            if isinstance(model_spec, dict)
+            else {}
+        ) or {}
+        self.input_encoder_id = str(
+            input_spec.get('encoder_id')
+            or getattr(model, 'input_encoder_id', None)
+            or model_cfg.get('input_encoder_id', 'planes_history_v1')
+        )
+        policy_spec = (
+            (model_spec or {}).get('policy_spec', {})
+            if isinstance(model_spec, dict)
+            else {}
+        ) or {}
+        self.policy_codec_id = str(
+            policy_spec.get('codec_id')
+            or getattr(model, 'policy_codec_id', None)
+            or model_cfg.get('policy_codec_id', 'lc0_1858_v1')
+        )
+        self.input_encoder = get_input_encoder(self.input_encoder_id)
+        # V10 always has a path-sensitive history layout. Whether the
+        # repetition plane itself was supervised is a separate checkpoint
+        # contract: legacy V10 checkpoints were trained with it unknown (-1),
+        # even though MCTS still knows exact repetition counts for draw rules.
+        self._path_dependent_repetition = self.input_encoder_id == 'planes_history_v2'
+        self.repetition_plane_mode = 'unknown'
+        if self._path_dependent_repetition:
+            self.repetition_plane_mode = self.input_encoder.resolve_repetition_plane_mode(
+                model_spec=model_spec if isinstance(model_spec, dict) else None,
+                model_config=model_cfg,
+            )
+        self._encode_exact_repetition = (
+            self._path_dependent_repetition
+            and self.repetition_plane_mode == 'exact'
+        )
         rl_cfg = config['reinforcement_learning']
+        algorithm = str(rl_cfg.get('mcts_algorithm', 'gumbel')).strip().lower()
+        if algorithm != 'gumbel':
+            raise ValueError(
+                "reinforcement_learning.search.algorithm must be 'gumbel'"
+            )
+        self.mcts_algorithm = 'gumbel'
         (
             self.policy_target_mode,
             self.challenge_delta_prior_fraction,
@@ -2263,10 +3142,34 @@ class MultiGameBatchMCTS:
             1,
             int(rl_cfg.get('mcts_gumbel_max_considered_actions', 16)),
         )
+        self.gumbel_root_schedule = str(
+            rl_cfg.get('mcts_gumbel_root_schedule', 'standard')
+        ).strip().lower()
+        if self.gumbel_root_schedule not in {'standard', 'revisiting'}:
+            raise ValueError(
+                "reinforcement_learning.mcts_gumbel_root_schedule must be "
+                "'standard' or 'revisiting'"
+            )
+        self.gumbel_reuse_q_scale = str(
+            rl_cfg.get('mcts_gumbel_reuse_q_scale', 'fresh')
+        ).strip().lower()
+        if self.gumbel_reuse_q_scale not in {'fresh', 'total'}:
+            raise ValueError(
+                "reinforcement_learning.search.gumbel_reuse_q_scale must be "
+                "'fresh' or 'total'"
+            )
         self.gumbel_scale = max(0.0, float(rl_cfg.get('mcts_gumbel_scale', 1.0)))
         self.gumbel_eval_scale = max(0.0, float(rl_cfg.get('mcts_gumbel_eval_scale', 0.0)))
         self.gumbel_c_visit = max(0.0, float(rl_cfg.get('mcts_gumbel_c_visit', 100.0)))
         self.gumbel_c_scale = max(0.0, float(rl_cfg.get('mcts_gumbel_c_scale', 0.10)))
+        self.gumbel_q_scale_visit_knee = max(
+            1e-8,
+            float(rl_cfg.get('mcts_gumbel_q_scale_visit_knee', 256.0)),
+        )
+        self.gumbel_q_scale_visit_exponent = min(
+            1.0,
+            max(0.0, float(rl_cfg.get('mcts_gumbel_q_scale_visit_exponent', 1.0))),
+        )
         self.gumbel_q_range_floor = max(
             1e-8,
             float(rl_cfg.get('mcts_gumbel_q_range_floor', 0.25)),
@@ -2278,10 +3181,32 @@ class MultiGameBatchMCTS:
         self.gumbel_use_mixed_value = bool(
             rl_cfg.get('mcts_gumbel_use_mixed_value', True)
         )
-
         self.dynamic_budget_enabled = bool(
             config['reinforcement_learning'].get('mcts_dynamic_budget_enabled', False)
         )
+        if search_context == 'self_play':
+            self.search_efficiency_feedback_enabled = rl_cfg.get(
+                'mcts_search_efficiency_feedback_enabled', True
+            )
+        else:
+            self.search_efficiency_feedback_enabled = (config.get('inference', {}) or {}).get(
+                'search_efficiency_feedback_enabled', False
+            )
+        if type(self.search_efficiency_feedback_enabled) is not bool:
+            setting = (
+                'reinforcement_learning.search.search_efficiency_feedback_enabled'
+                if search_context == 'self_play'
+                else 'inference.search_efficiency_feedback_enabled'
+            )
+            raise ValueError(f'{setting} must be true or false')
+        self.dynamic_budget_strategy = str(
+            rl_cfg.get('mcts_dynamic_budget_strategy', 'feedback')
+        ).strip().lower()
+        if self.dynamic_budget_strategy not in {'prior', 'feedback'}:
+            raise ValueError(
+                "reinforcement_learning.search.mcts_dynamic_budget_strategy must be "
+                "'prior' or 'feedback'"
+            )
         self.dynamic_budget_minimum = max(
             1,
             int(config['reinforcement_learning'].get('mcts_dynamic_budget_min', 64)),
@@ -2295,6 +3220,11 @@ class MultiGameBatchMCTS:
                 )
             ),
         )
+        # Single-game sessions may carry only earned, bounded budget savings
+        # between successive positions. Explicit tree keys are required so
+        # temporary board identities and unrelated games never share credit.
+        self._dynamic_budget_credits = OrderedDict()
+        self._dynamic_budget_credit_generation = None
         self.eval_easy_cut_enabled = bool(
             rl_cfg.get('eval_mcts_dynamic_budget_enabled', False)
         )
@@ -2317,8 +3247,23 @@ class MultiGameBatchMCTS:
             int(rl_cfg.get('eval_mcts_dynamic_budget_chunk', 16)),
         )
         self.eval_batch_size = config['reinforcement_learning'].get('mcts_batch_size', 32)
+        # SingleGameMCTS is the interactive path and has no other roots with
+        # which to fill an inference batch. A positive cap batches more of its
+        # exact per-phase simulation budget together; 0 keeps the legacy
+        # quarter-of-remaining schedule. Multi-root RL/eval scheduling is
+        # deliberately unchanged.
+        self.single_root_batch_cap = max(
+            0,
+            int(config['reinforcement_learning'].get('mcts_single_root_batch_cap', 0) or 0),
+        )
         # History configuration (POV)
-        self.history_positions = config['model'].get('history_positions', 0)
+        self.history_positions = int(
+            input_spec.get(
+                'history_positions',
+                model_cfg.get('history_positions', 0),
+            )
+            or 0
+        )
         self.history_storage_dtype = (
             np.float16
             if bool(config['reinforcement_learning'].get('self_play_history_fp16', True))
@@ -2344,6 +3289,12 @@ class MultiGameBatchMCTS:
         self.cache_history_tensors = bool(
             config['reinforcement_learning'].get('mcts_cache_history_tensors', True)
         )
+        # Exact v10 repetition planes depend on the complete root path, so a
+        # node-identity cache could leak one path's count into another. Legacy
+        # v10 checkpoints use an unknown (-1) repetition plane; their complete
+        # per-node encoding is path-independent and remains cacheable.
+        if self._encode_exact_repetition:
+            self.cache_history_tensors = False
         # History pairs are 4 KiB each in FP16. Keeping one on every expanded
         # node made tree RAM grow with all visits, although only recent
         # ancestors are revisited while assembling leaf inputs. A bounded LRU
@@ -2387,10 +3338,26 @@ class MultiGameBatchMCTS:
         # Inference optimization (AMP on GPU)
         self.use_amp = config.get('hardware', {}).get('use_amp', False) and self.device.type == 'cuda'
         self.amp_dtype = torch.bfloat16 if config.get('hardware', {}).get('use_bfloat16', False) else torch.float16
-        self._empty_history_tensor = _EMPTY_HISTORY_TENSOR.astype(self.history_storage_dtype, copy=False)
-        self._board_planes = int(self._empty_history_tensor.shape[0])
-        self._history_planes = int(self.history_positions) * self._board_planes
-        self._input_planes = self._board_planes + self._history_planes
+        if self._path_dependent_repetition:
+            self._history_frame_planes = int(self.input_encoder.PLANES_PER_POSITION)
+            self._current_planes = int(self.input_encoder.input_planes(0))
+            self._empty_history_tensor = np.zeros(
+                (self._history_frame_planes, 8, 8),
+                dtype=self.history_storage_dtype,
+            )
+            self._empty_history_tensor[12].fill(-1.0)
+        else:
+            self._history_frame_planes = int(_EMPTY_HISTORY_TENSOR.shape[0])
+            self._current_planes = self._history_frame_planes
+            self._empty_history_tensor = _EMPTY_HISTORY_TENSOR.astype(
+                self.history_storage_dtype, copy=False
+            )
+        # Keep the legacy attribute as the temporal frame width; v10 history
+        # frames have the encoder's per-position width, with a separate
+        # current-state width that may include current-only feature planes.
+        self._board_planes = self._history_frame_planes
+        self._history_planes = int(self.history_positions) * self._history_frame_planes
+        self._input_planes = int(self.input_encoder.input_planes(self.history_positions))
         self._legal_index_scratch = {}
         self._legal_index_tensor_scratch = {}
         self._board_input_scratch = {}
@@ -2425,12 +3392,12 @@ class MultiGameBatchMCTS:
         )
         self._profile_stats = {}
         self._native_mcts = get_native_mcts()
-        self._native_input_planes_enabled = self._native_mcts is not None
-        self._native_move_indices_enabled = self._native_mcts is not None
+        if self._native_mcts is None:
+            raise RuntimeError('native MCTS backend is required but unavailable')
+        self._native_input_planes_enabled = not self._path_dependent_repetition
         # The native forest persists across plies. Python only materializes
         # evaluated leaves and root telemetry; traversal, virtual visits,
         # backup, rerooting and periodic dead-branch compaction stay in C++.
-        self._native_tree_enabled = self._native_mcts is not None
         self._native_forest = None
 
         self._tactical_capture_enabled = (
@@ -2444,10 +3411,7 @@ class MultiGameBatchMCTS:
 
     def reset_profile_stats(self):
         self._profile_sample_counts = {}
-        self._native_root_selection_calls = 0
-        self._python_root_selection_calls = 0
         self._native_completed_q_calls = 0
-        self._python_completed_q_calls = 0
         self._profile_stats = {
             'search_many_time': 0.0,
             'search_many_calls': 0,
@@ -2464,10 +3428,8 @@ class MultiGameBatchMCTS:
             'native_tree_selection_batches': 0,
             'native_tree_backup_batches': 0,
             'native_tree_selected_leaves': 0,
-            'python_tree_selected_leaves': 0,
             'native_tree_import_nodes': 0,
             'native_tree_import_edges': 0,
-            'native_tree_fallbacks': 0,
             'search_metadata_time': 0.0,
             'board_materialize_time': 0.0,
             'board_materialize_calls': 0,
@@ -2515,6 +3477,501 @@ class MultiGameBatchMCTS:
             'central_inference_server_auto_calibrated_requests': 0,
         }
 
+    def _evaluation_generation_token(self):
+        """Return a stable evaluator generation token for this search call.
+
+        Remote inference exposes a server epoch so a long-lived proxy notices
+        model reloads without a per-leaf RPC. Local eager modules use tensor
+        identity/version counters. Unknown local callables can still search,
+        but cannot safely reuse a root.
+        """
+        model = self.model
+        invalidation_epoch = int(
+            getattr(self, '_search_context_invalidation_epoch', 0)
+        )
+        getter = getattr(model, 'get_evaluation_generation', None)
+        if callable(getter):
+            try:
+                generation = getter()
+            except Exception:
+                return None
+            frozen = _canonical_context_value(generation)
+            if generation is None or frozen is None:
+                return None
+            return ('remote', invalidation_epoch, frozen)
+
+        if bool(getattr(model, 'supports_remote_legal_gather', False)):
+            return None
+        if not isinstance(model, torch.nn.Module):
+            return None
+        try:
+            # Training mode disables tree reuse below, but remains observable
+            # so a local search can reject a train/eval transition that occurs
+            # while its batched evaluations are in flight.
+            training_modes = tuple(
+                (str(name), bool(module.training))
+                for name, module in model.named_modules()
+            )
+            tensors = []
+            for kind, named_tensors in (
+                ('p', model.named_parameters()),
+                ('b', model.named_buffers()),
+            ):
+                for name, tensor in named_tensors:
+                    version = getattr(tensor, '_version', None)
+                    if version is None:
+                        return None
+                    tensors.append((
+                        kind,
+                        str(name),
+                        id(tensor),
+                        int(tensor.data_ptr()),
+                        int(version),
+                        tuple(int(dim) for dim in tensor.shape),
+                        str(tensor.dtype),
+                        str(tensor.device),
+                    ))
+            if not tensors:
+                return None
+            return (
+                'local',
+                invalidation_epoch,
+                id(model),
+                type(model).__module__,
+                type(model).__qualname__,
+                _canonical_context_value(getattr(model, 'model_spec', None)),
+                training_modes,
+                tuple(tensors),
+            )
+        except Exception:
+            return None
+
+    def _local_cuda_graph_auto_eligible(
+        self,
+        original_game_count,
+        native_forest,
+        *,
+        feedback_active=False,
+        all_roots_adaptive=False,
+    ):
+        """Limit automatic graphs to measured native revisiting contracts."""
+        if (
+            original_game_count < 1
+            or self.gumbel_root_schedule != 'revisiting'
+            or native_forest is None
+            or not native_forest.active
+        ):
+            return False
+        from src.models.architecture.se_cnn_v9 import SECNNV9
+        from src.models.architecture.nested_cnn_v10 import NestedCNNV10
+
+        # Unknown wrappers/subclasses may change forward semantics. They can
+        # still opt in explicitly, but never enter automatic graph capture.
+        if original_game_count == 1:
+            return type(self.model) in (SECNNV9, NestedCNNV10)
+        return bool(
+            original_game_count > 1
+            and feedback_active
+            and all_roots_adaptive
+            and type(self.model) is SECNNV9
+        )
+
+    def _local_cuda_graph_batch_sizes_for_call(self, *, auto_eligible, game_count):
+        if (
+            auto_eligible
+            and game_count > 1
+            and self._local_cuda_graph_forward_configured is None
+            and not self._local_cuda_graph_exact_batch_sizes_custom
+        ):
+            return _FEEDBACK_MULTIROOT_LOCAL_CUDA_GRAPH_BATCH_SIZES
+        return self._local_cuda_graph_exact_batch_sizes
+
+    def _prepare_local_cuda_graph_forward(
+        self,
+        evaluation_generation,
+        *,
+        auto_eligible=False,
+        exact_batch_sizes=None,
+    ):
+        """Select a stable local forward runner once per search, never per leaf.
+
+        Graphs are only considered for an eval-mode local ``nn.Module`` with
+        a stable generation token. Remote, training, and unknown evaluators
+        stay on their existing eager/transport path.
+        """
+        context = self._local_cuda_graph_forward_context
+        context.runner = None
+        if exact_batch_sizes is None:
+            exact_batch_sizes = self._local_cuda_graph_exact_batch_sizes
+        else:
+            exact_batch_sizes = tuple(
+                sorted({int(size) for size in exact_batch_sizes if int(size) > 0})
+            )
+        runner_key = (evaluation_generation, exact_batch_sizes)
+        eligible = not (
+            not self._local_cuda_graph_forward_enabled
+            or (self._local_cuda_graph_forward_configured is None and not auto_eligible)
+            or self.device.type != 'cuda'
+            or not torch.cuda.is_available()
+            or evaluation_generation is None
+            or not isinstance(self.model, torch.nn.Module)
+            or bool(getattr(self.model, 'supports_remote_legal_gather', False))
+            or any(bool(module.training) for module in self.model.modules())
+        )
+        if not eligible:
+            # A prior stable eval generation must not retain graph pools after
+            # the model becomes mutable, remote, or otherwise ineligible.
+            with self._local_cuda_graph_forward_lock:
+                old_runner = self._local_cuda_graph_forward_runner
+                if old_runner is not None:
+                    old_runner.clear()
+                self._local_cuda_graph_forward_runner = None
+                self._local_cuda_graph_forward_generation = None
+                self._local_cuda_graph_forward_runner_key = None
+            return
+
+        with self._local_cuda_graph_forward_lock:
+            if self._local_cuda_graph_forward_runner_key != runner_key:
+                old_runner = self._local_cuda_graph_forward_runner
+                if old_runner is not None:
+                    old_runner.clear()
+                self._local_cuda_graph_forward_runner = None
+                self._local_cuda_graph_forward_generation = evaluation_generation
+                self._local_cuda_graph_forward_runner_key = runner_key
+                try:
+                    from src.inference.cuda_graph_forward import CUDAGraphForwardRunner
+
+                    self._local_cuda_graph_forward_runner = CUDAGraphForwardRunner(
+                        self.model,
+                        self.device,
+                        use_amp=self.use_amp,
+                        amp_dtype=self.amp_dtype,
+                        exact_batch_sizes=exact_batch_sizes,
+                        min_capture_observations=2,
+                        max_entries=len(exact_batch_sizes),
+                        max_graph_memory_fraction=0.04,
+                        min_free_memory_bytes=512 * 1024 * 1024,
+                        warmup_iterations=3,
+                    )
+                except Exception:
+                    # Optional acceleration must never prevent ordinary search.
+                    self._local_cuda_graph_forward_runner = None
+            context.runner = self._local_cuda_graph_forward_runner
+
+    def _local_model_forward(self, inputs, model_kwargs, provenance=None):
+        """Run the unchanged raw model contract, optionally through local graphs.
+
+        Returns ``(policy, value, used_runner)``. The third value lets callers
+        avoid reading a stale compact-policy flag after a graph replay.
+        """
+        context = getattr(self, '_local_cuda_graph_forward_context', None)
+        runner = getattr(context, 'runner', None) if context is not None else None
+        raw_graph_call = model_kwargs == {'apply_log_softmax': False}
+        policy, value = predict_raw(
+            self.model,
+            inputs,
+            use_amp=self.use_amp,
+            amp_dtype=self.amp_dtype,
+            graph_runner=runner if raw_graph_call else None,
+            model_kwargs=model_kwargs,
+            provenance=provenance,
+        )
+        return policy, value, bool(runner is not None and raw_graph_call)
+
+    def _local_cuda_readback_buffers(self, batch_size, legal_width, device):
+        """Return thread-local pinned outputs and one reusable transfer event."""
+        device = torch.device(device)
+        device_key = str(device)
+        batch_size = int(batch_size)
+        legal_width = int(legal_width)
+        policy_elements = batch_size * legal_width
+        context = self._local_cuda_graph_forward_context
+        scratch = getattr(context, 'mcts_readback_scratch', None)
+        if (
+            scratch is not None
+            and scratch['device'] == device_key
+            and scratch['policy_capacity_elements'] >= policy_elements
+            and scratch['value_capacity'] >= batch_size
+        ):
+            return (
+                scratch['policy_storage'][:policy_elements].view(
+                    batch_size,
+                    legal_width,
+                ),
+                scratch['values_storage'][:batch_size],
+                scratch['event'],
+            )
+
+        previous = scratch if scratch is not None and scratch['device'] == device_key else None
+        graph_batch_capacity = max(
+            self._local_cuda_graph_exact_batch_sizes,
+            default=1,
+        )
+        policy_capacity_elements = max(
+            policy_elements,
+            graph_batch_capacity * int(MAX_LEGAL_MOVES),
+            int(previous['policy_capacity_elements']) if previous is not None else 0,
+        )
+        value_capacity = max(
+            batch_size,
+            graph_batch_capacity,
+            int(previous['value_capacity']) if previous is not None else 0,
+        )
+        with torch.cuda.device(device):
+            if (
+                previous is not None
+                and previous['policy_capacity_elements'] >= policy_capacity_elements
+            ):
+                policy_storage = previous['policy_storage']
+            else:
+                policy_storage = torch.empty(
+                    (policy_capacity_elements,),
+                    dtype=torch.float16,
+                    pin_memory=True,
+                )
+            if previous is not None and previous['value_capacity'] >= value_capacity:
+                values_storage = previous['values_storage']
+            else:
+                values_storage = torch.empty(
+                    (value_capacity,),
+                    dtype=torch.float32,
+                    pin_memory=True,
+                )
+            transfer_event = (
+                previous['event']
+                if previous is not None
+                else torch.cuda.Event(blocking=False)
+            )
+        context.mcts_readback_scratch = {
+            'device': device_key,
+            'policy_capacity_elements': policy_capacity_elements,
+            'value_capacity': value_capacity,
+            'policy_storage': policy_storage,
+            'values_storage': values_storage,
+            'event': transfer_event,
+        }
+        return (
+            policy_storage[:policy_elements].view(batch_size, legal_width),
+            values_storage[:batch_size],
+            transfer_event,
+        )
+
+    @property
+    def local_cuda_graph_forward_stats(self):
+        """Expose bounded runner counters for opt-in profiling harnesses."""
+        runner = self._local_cuda_graph_forward_runner
+        if runner is None:
+            return {
+                'enabled': self._local_cuda_graph_forward_enabled,
+                'configured': self._local_cuda_graph_forward_configured,
+                'active': False,
+                'entries': 0,
+                'captures': 0,
+                'replays': 0,
+                'eager_fallbacks': 0,
+                'last_fallback_reason': 'not_initialized',
+            }
+        return {
+            'enabled': True,
+            'configured': self._local_cuda_graph_forward_configured,
+            'active': getattr(self._local_cuda_graph_forward_context, 'runner', None) is runner,
+            **runner.stats,
+        }
+
+    def clear_local_cuda_graph_forward(self):
+        """Release captured graphs before unloading or replacing a local model."""
+        with self._local_cuda_graph_forward_lock:
+            runner = self._local_cuda_graph_forward_runner
+            if runner is not None:
+                runner.clear()
+            self._local_cuda_graph_forward_runner = None
+            self._local_cuda_graph_forward_generation = None
+            self._local_cuda_graph_forward_runner_key = None
+            self._local_cuda_graph_forward_context.runner = None
+            self._local_cuda_graph_forward_context.mcts_readback_scratch = None
+
+    def invalidate_search_context(self):
+        """Invalidate root reuse after custom or opaque weight mutation.
+
+        Standard local ``load_state_dict``/``copy_`` and optimizer updates are
+        detected by tensor versions; call this after writes such as
+        ``parameter.data.copy_(...)`` that bypass those counters.
+        """
+        model_owner = self.model
+        visited_models = set()
+        while model_owner is not None and id(model_owner) not in visited_models:
+            visited_models.add(id(model_owner))
+            invalidate_reparameterization = getattr(
+                model_owner, "invalidate_reparameterization_cache", None
+            )
+            if callable(invalidate_reparameterization):
+                invalidate_reparameterization()
+                break
+            nested_model = getattr(model_owner, "_orig_mod", None)
+            if nested_model is None:
+                nested_model = getattr(model_owner, "module", None)
+            model_owner = nested_model
+        self._search_context_invalidation_epoch = int(
+            getattr(self, '_search_context_invalidation_epoch', 0)
+        ) + 1
+        self._dynamic_budget_credits.clear()
+        self._dynamic_budget_credit_generation = None
+        if hasattr(self, '_local_cuda_graph_forward_lock'):
+            self.clear_local_cuda_graph_forward()
+
+    def _root_reuse_input_contract(self):
+        return (
+            self.input_encoder_id,
+            self.policy_codec_id,
+            int(self.history_positions),
+            int(self._input_planes),
+            int(self._current_planes),
+            int(self._history_frame_planes),
+            str(np.dtype(self.input_storage_dtype)),
+            str(np.dtype(self.history_storage_dtype)),
+            bool(self._path_dependent_repetition),
+            bool(self._encode_exact_repetition),
+            str(self.repetition_plane_mode),
+            bool(self.use_amp),
+            str(self.amp_dtype),
+            str(self.device),
+            _canonical_context_value(getattr(self.model, 'model_spec', None)),
+            bool(self.tactical_priors_enabled),
+            float(self.tactical_capture_bonus),
+            float(self.tactical_winning_capture_bonus),
+            float(self.tactical_check_bonus),
+            float(self.tactical_promotion_bonus),
+            float(self.tactical_recapture_bonus),
+        )
+
+    def _history_pair_context_digest(self, entry, *, repetition_count=None):
+        encoded = self._encode_history_entry(
+            entry,
+            repetition_count=repetition_count,
+        )
+        return (
+            self._history_context_frame_digest(encoded[0]),
+            self._history_context_frame_digest(encoded[1]),
+        )
+
+    def _history_context_frame_digest(self, tensor):
+        """Hash a history frame after the same cast used for model input."""
+        # Provenance must describe the values that actually reach the model,
+        # not the caller's temporary storage dtype. Elo may retain FP32
+        # history pairs while GPU/central search transports them as FP16; the
+        # batch builder casts both representations to input_storage_dtype.
+        # Hashing before that cast falsely rejects otherwise identical roots.
+        frame = self._history_frame_for_model(tensor)
+        frame = np.asarray(frame, dtype=np.dtype(self.input_storage_dtype))
+        return _history_tensor_context_digest(frame)
+
+    def _model_is_training_for_reuse(self):
+        """Return whether evaluator training mode makes root reuse unsafe.
+
+        Local ``nn.Module`` trees need every submodule checked because a child
+        can remain in training mode even when its parent flag is false. Remote
+        inference proxies are intentionally not modules; their explicit
+        ``training`` property is the mode contract. Unknown evaluators fail
+        closed for reuse without affecting whether they can run a search.
+        """
+        model = self.model
+        if isinstance(model, torch.nn.Module):
+            return any(module.training for module in model.modules())
+        training = getattr(model, 'training', None)
+        return True if training is None else bool(training)
+
+    def _build_root_reuse_context(
+        self,
+        board,
+        board_history,
+        position_counts,
+        repetition_known,
+        evaluation_generation,
+        *,
+        evaluation_generation_is_canonical=False,
+    ):
+        """Build exact bounded NN-history and rule provenance for a root."""
+        if (
+            evaluation_generation is None
+            or not bool(repetition_known)
+            or self._model_is_training_for_reuse()
+        ):
+            return None
+        canonical_counts = _canonical_position_counts(position_counts)
+        if canonical_counts is None:
+            return None
+        counts_map = dict(canonical_counts)
+        position_key = _board_position_key(board)
+        if int(counts_map.get(position_key, 0)) <= 0:
+            return None
+
+        history_positions = max(0, int(self.history_positions))
+        entries = (
+            list(board_history[-history_positions:])
+            if history_positions and board_history else []
+        )
+        history_frames = [
+            self._history_pair_context_digest(entry)
+            for entry in entries
+        ]
+        if history_positions:
+            empty_frame = self._history_frame_for_model(self._empty_history_tensor)
+            empty_digest = self._history_context_frame_digest(empty_frame)
+            padding = max(0, history_positions - len(history_frames))
+            history_frames = [(empty_digest, empty_digest)] * padding + history_frames
+
+        current_repetition_count = (
+            max(0, int(counts_map.get(position_key, 0)) - 1)
+            if self._encode_exact_repetition else None
+        )
+        current_frame = (
+            self._history_pair_context_digest(
+                board,
+                repetition_count=current_repetition_count,
+            )
+            if history_positions else None
+        )
+        return _RootReuseContext(
+            board_identity=_board_tree_reuse_identity(board),
+            history_frames=tuple(history_frames),
+            current_frame=current_frame,
+            history_positions=history_positions,
+            position_counts=canonical_counts,
+            repetition_known=True,
+            input_contract=self._root_reuse_input_contract(),
+            evaluation_generation=(
+                evaluation_generation
+                if evaluation_generation_is_canonical
+                else _canonical_context_value(evaluation_generation)
+            ),
+        )
+
+    def _verify_search_generation(self, start_generation, roots, game_states, mapping_states):
+        """Reject mixed-generation results and invalidate their reusable roots."""
+        remote = bool(getattr(self.model, 'supports_remote_legal_gather', False))
+        if start_generation is None and not remote:
+            return
+        end_generation = self._evaluation_generation_token()
+        if end_generation is not None and end_generation == start_generation:
+            return
+
+        for idx, root in enumerate(roots):
+            if root is not None:
+                root._reuse_context_anchor = None
+            state = game_states[idx]
+            if mapping_states[idx]:
+                state['root'] = None
+                state['_root_synced'] = False
+            else:
+                if len(state) > 1:
+                    state[1] = None
+                if len(state) > 2:
+                    state[2] = False
+        raise RuntimeError(
+            'MCTS evaluator generation changed or became unavailable during search; '
+            'discarded the search result and invalidated its reusable roots.'
+        )
+
     def _profile_add(self, key, value):
         self._profile_stats[key] = float(self._profile_stats.get(key, 0.0)) + float(value)
 
@@ -2540,10 +3997,7 @@ class MultiGameBatchMCTS:
 
     def get_profile_stats(self):
         profile = dict(self._profile_stats)
-        profile['native_root_selection_calls'] = int(self._native_root_selection_calls)
-        profile['python_root_selection_calls'] = int(self._python_root_selection_calls)
         profile['native_completed_q_calls'] = int(self._native_completed_q_calls)
-        profile['python_completed_q_calls'] = int(self._python_completed_q_calls)
         return profile
 
     def _board_to_tensor_profiled(
@@ -2552,29 +4006,80 @@ class MultiGameBatchMCTS:
         flip_perspective=None,
         storage_dtype=None,
         out=None,
+        repetition_count=None,
     ):
         sample_t0, sample_scale = self._profile_sample_begin('board_to_tensor')
-        tensor = board_to_tensor(
-            board,
-            flip_perspective=flip_perspective,
-            dtype=np.float32 if storage_dtype is None else storage_dtype,
-            out=out,
-        )
+        dtype = np.float32 if storage_dtype is None else storage_dtype
+        if self._path_dependent_repetition:
+            repetition_count = self.input_encoder.repetition_count_for_mode(
+                self.repetition_plane_mode,
+                repetition_count,
+            )
+            direct_out = (
+                isinstance(out, np.ndarray)
+                and out.dtype == np.dtype(dtype)
+                and out.flags.writeable
+                and (out.flags.c_contiguous or out.flags.f_contiguous)
+            )
+            tensor = self.input_encoder.encode(
+                board,
+                flip_perspective=flip_perspective,
+                dtype=dtype,
+                out=out if direct_out else None,
+                repetition_count=repetition_count,
+            )
+            if out is not None and not direct_out:
+                # Match the historical allocation-then-cast behavior for
+                # mismatched dtypes and layouts that the encoder cannot safely
+                # fill as a direct contiguous destination.
+                np.copyto(out, tensor)
+                tensor = out
+        else:
+            # Preserve the established v9 native/helper path exactly.
+            tensor = board_to_tensor(
+                board,
+                flip_perspective=flip_perspective,
+                dtype=dtype,
+                out=out,
+            )
         self._profile_sample_finish('board_to_tensor', sample_t0, sample_scale)
         return tensor
 
-    def _history_tensor_pair_for_board(self, board):
+    def _history_tensor_pair_for_board(self, board, repetition_count=None):
         storage_dtype = self.history_storage_dtype
         sample_t0, sample_scale = self._profile_sample_begin('board_to_tensor_pair')
-        white_tensor, black_tensor = board_to_tensor_pair(board, dtype=storage_dtype)
+        if self._path_dependent_repetition:
+            repetition_count = self.input_encoder.repetition_count_for_mode(
+                self.repetition_plane_mode,
+                repetition_count,
+            )
+            white_tensor, black_tensor = self.input_encoder.encode_history_pair(
+                board,
+                dtype=storage_dtype,
+                repetition_count=repetition_count,
+            )
+        else:
+            white_tensor, black_tensor = board_to_tensor_pair(
+                board, dtype=storage_dtype
+            )
         if sample_t0 is not None and sample_scale > 0:
             self._profile_add('board_to_tensor_time', (time.perf_counter() - sample_t0) * float(sample_scale))
             self._profile_inc('board_to_tensor_calls', int(sample_scale) * 2)
         return (white_tensor, black_tensor)
 
-    def _history_tensor_pair_for_node(self, node):
+    def _history_tensor_pair_for_node(self, node, repetition_count=None):
+        if self._encode_exact_repetition:
+            # Exact repetition planes are path dependent. Do not reuse a pair
+            # cached only by node/transposition identity.
+            return self._history_tensor_pair_for_board(
+                node.board,
+                repetition_count=repetition_count,
+            )
         if not self.cache_history_tensors:
-            return self._history_tensor_pair_for_board(node.board)
+            return self._history_tensor_pair_for_board(
+                node.board,
+                repetition_count=repetition_count,
+            )
 
         cache_key = id(node)
         cached_entry = self._history_tensor_cache.get(cache_key)
@@ -2585,7 +4090,10 @@ class MultiGameBatchMCTS:
                 return cached
             del self._history_tensor_cache[cache_key]
 
-        cached = self._history_tensor_pair_for_board(node.board)
+        cached = self._history_tensor_pair_for_board(
+            node.board,
+            repetition_count=repetition_count,
+        )
         self._history_tensor_cache[cache_key] = (weakref.ref(node), cached)
         self._history_tensor_cache.move_to_end(cache_key)
         while len(self._history_tensor_cache) > self._history_tensor_cache_capacity:
@@ -2613,15 +4121,11 @@ class MultiGameBatchMCTS:
             (row_count, 16, 8, 8),
             dtype=self.history_storage_dtype,
         )
-        for pair_idx, (_cache_key, node) in enumerate(pending_items):
-            board = node.board
+        boards = [node.board for _cache_key, node in pending_items]
+        _fill_native_piece_masks(boards, piece_masks, paired_rows=True)
+        for pair_idx, board in enumerate(boards):
             white_row = pair_idx * 2
             black_row = white_row + 1
-            for plane_idx, (color, piece_type) in enumerate(_INPUT_PIECE_SPECS):
-                mask = int(board[color, piece_type])
-                piece_masks[white_row, plane_idx] = mask
-                piece_masks[black_row, plane_idx] = mask
-
             castling_rights = board.castling_rights
             ep_square = board.en_passant_square
             ep_mask = 0 if ep_square is None else 1 << chess.square_index(ep_square)
@@ -2684,11 +4188,65 @@ class MultiGameBatchMCTS:
         nodes,
         game_indices,
         board_histories,
+        root_position_counts,
+        root_repetition_known,
         destinations,
+        *,
+        _allow_prefix_reuse=True,
     ):
         """Fill a leaf batch's histories while batching newly used MCTS ancestors."""
         if self.history_positions <= 0:
             return
+
+        # Siblings searched in the same game share the same prior-position
+        # history and side to move. Only build the grouping table when there
+        # are at least two rows per game in the batch; sparse batches otherwise
+        # spend more on grouping than they save. Fill one complete prefix per
+        # parent/game/POV, then copy it into siblings. Shared sibling prefixes
+        # have identical board and repetition values even when repetition is
+        # path-dependent; counts are recomputed on the representative path.
+        if (
+            _allow_prefix_reuse
+            and len(nodes) >= 2 * len(board_histories)
+            and len(nodes) >= 2 * len(set(game_indices))
+        ):
+            representatives = {}
+            unique_indices = []
+            row_to_representative = []
+            for row_idx, (node, game_idx) in enumerate(zip(nodes, game_indices)):
+                parent_or_node = node.parent if node.parent is not None else node
+                key = (
+                    parent_or_node,
+                    int(game_idx),
+                    node.board.turn == chess.BLACK,
+                )
+                representative = representatives.get(key)
+                if representative is None:
+                    representative = row_idx
+                    representatives[key] = representative
+                    unique_indices.append(row_idx)
+                row_to_representative.append(representative)
+            if len(unique_indices) < len(nodes):
+                representative_destinations = [
+                    destinations[idx]
+                    for idx in unique_indices
+                ]
+                self._fill_history_prefixes_for_nodes(
+                    [nodes[idx] for idx in unique_indices],
+                    [game_indices[idx] for idx in unique_indices],
+                    board_histories,
+                    root_position_counts,
+                    root_repetition_known,
+                    representative_destinations,
+                    _allow_prefix_reuse=False,
+                )
+                for row_idx, representative in enumerate(row_to_representative):
+                    if row_idx != representative:
+                        np.copyto(
+                            destinations[row_idx],
+                            destinations[representative],
+                        )
+                return
 
         profile_t0 = time.perf_counter() if self.profile_detail_enabled else None
         native_batch = (
@@ -2724,18 +4282,45 @@ class MultiGameBatchMCTS:
                             continue
                         del cache[cache_key]
                     pending.setdefault(cache_key, entry)
-            rows.append(
-                (node, entries, first_slot, use_black_pov, destinations[row_idx])
-            )
+            gi = int(game_indices[row_idx])
+            rows.append((
+                node,
+                entries,
+                first_slot,
+                use_black_pov,
+                gi,
+                destinations[row_idx],
+            ))
 
         if pending:
             resolved.update(self._encode_native_history_pairs(pending))
 
-        for _node, entries, first_slot, use_black_pov, destination in rows:
-            destination.fill(0.0)
+        for _node, entries, first_slot, use_black_pov, gi, destination in rows:
+            # Every non-padding frame is overwritten below. Initialize only the
+            # prefix that remains empty instead of clearing the whole history
+            # tensor for every evaluated leaf (normally four complete frames).
+            if first_slot:
+                destination[:first_slot * self._board_planes].fill(0.0)
+            if self._path_dependent_repetition:
+                destination.reshape(
+                    history_positions,
+                    self._history_frame_planes,
+                    8,
+                    8,
+                )[:, 12].fill(-1.0)
             for slot, entry in enumerate(entries, start=first_slot):
                 begin = slot * self._board_planes
                 end = begin + self._board_planes
+                repetition_count = (
+                    _repetition_count_before_node(
+                        entry,
+                        root_position_counts[gi],
+                        root_repetition_known[gi],
+                    )
+                    if self._path_dependent_repetition
+                    and isinstance(entry, MCTSNode)
+                    else None
+                )
                 if native_batch and isinstance(entry, MCTSNode):
                     cached = resolved.get(id(entry))
                     if cached is not None and cached[0] is entry:
@@ -2744,7 +4329,11 @@ class MultiGameBatchMCTS:
                     else:
                         tensor = self._history_tensor_for_entry(entry, use_black_pov)
                 else:
-                    tensor = self._history_tensor_for_entry(entry, use_black_pov)
+                    tensor = self._history_tensor_for_entry(
+                        entry,
+                        use_black_pov,
+                        repetition_count=repetition_count,
+                    )
                 destination[begin:end] = tensor
 
         if profile_t0 is not None:
@@ -2759,7 +4348,7 @@ class MultiGameBatchMCTS:
             and isinstance(entry[1], np.ndarray)
         )
 
-    def _encode_history_entry(self, board_or_fen):
+    def _encode_history_entry(self, board_or_fen, repetition_count=None):
         """
         Convert history item to cached tensors for both POVs:
         (white_pov_tensor, black_pov_tensor).
@@ -2773,9 +4362,18 @@ class MultiGameBatchMCTS:
         if not isinstance(board_obj, chess.Board):
             raise TypeError(f"Unsupported history entry type: {type(board_or_fen)}")
 
-        return self._history_tensor_pair_for_board(board_obj)
+        return self._history_tensor_pair_for_board(
+            board_obj,
+            repetition_count=repetition_count,
+        )
 
-    def _build_history_tensor(self, current_board, board_history, current_tensor=None):
+    def _build_history_tensor(
+        self,
+        current_board,
+        board_history,
+        current_tensor=None,
+        repetition_count=None,
+    ):
         """
         Build tensor with history using POV-aware board_to_tensor.
 
@@ -2786,7 +4384,10 @@ class MultiGameBatchMCTS:
         if self.history_positions == 0:
             if current_tensor is not None:
                 return current_tensor
-            return self._board_to_tensor_profiled(current_board)
+            return self._board_to_tensor_profiled(
+                current_board,
+                repetition_count=repetition_count,
+            )
 
         history_tensors = []
         use_black_pov = current_board.turn == chess.BLACK
@@ -2795,35 +4396,99 @@ class MultiGameBatchMCTS:
             for hist_entry in history_boards:
                 encoded = self._encode_history_entry(hist_entry)
                 hist_tensor = encoded[1] if use_black_pov else encoded[0]
-                history_tensors.append(hist_tensor)
+                history_tensors.append(self._history_frame_for_model(hist_tensor))
 
         pad_count = max(0, self.history_positions - len(history_tensors))
         if pad_count:
             history_tensors = [self._empty_history_tensor] * pad_count + history_tensors
 
         if current_tensor is None:
-            current_tensor = self._board_to_tensor_profiled(current_board)
+            current_tensor = self._board_to_tensor_profiled(
+                current_board,
+                repetition_count=repetition_count,
+            )
+        elif self._path_dependent_repetition and not self._encode_exact_repetition:
+            current_tensor = np.array(current_tensor, copy=True)
+            current_tensor[12].fill(-1.0)
         history_tensors.append(current_tensor)
+
+        if self._path_dependent_repetition:
+            frames = [np.asarray(item) for item in history_tensors[:-1]]
+            frames = [self._empty_history_tensor] * (
+                self.history_positions - len(frames)
+            ) + frames
+            return np.concatenate(
+                frames + [current_tensor],
+                axis=0,
+            )
 
         return np.concatenate(history_tensors, axis=0)
 
-    def _history_tensor_for_entry(self, entry, use_black_pov):
+    def _history_tensor_for_entry(
+        self,
+        entry,
+        use_black_pov,
+        repetition_count=None,
+    ):
         if self._is_encoded_history_entry(entry):
-            return entry[1] if use_black_pov else entry[0]
+            if any(
+                tensor.shape not in {
+                    (self._history_frame_planes, 8, 8),
+                    (self._current_planes, 8, 8),
+                }
+                for tensor in entry
+            ):
+                raise ValueError(
+                    "Cached self-play history tensor does not match the active "
+                    f"encoder {self.input_encoder_id!r} (history/current planes "
+                    f"{self._history_frame_planes}/{self._current_planes})"
+                )
+            tensor = entry[1] if use_black_pov else entry[0]
+            return self._history_frame_for_model(tensor)
 
         if isinstance(entry, MCTSNode):
-            encoded = self._history_tensor_pair_for_node(entry)
-            return encoded[1] if use_black_pov else encoded[0]
+            encoded = self._history_tensor_pair_for_node(
+                entry,
+                repetition_count=repetition_count,
+            )
+            tensor = encoded[1] if use_black_pov else encoded[0]
+            return self._history_frame_for_model(tensor)
 
         if isinstance(entry, chess.Board):
-            return self._board_to_tensor_profiled(
+            if self._path_dependent_repetition:
+                encoded = self._history_tensor_pair_for_board(
+                    entry,
+                    repetition_count=repetition_count,
+                )
+                tensor = encoded[1] if use_black_pov else encoded[0]
+                return self._history_frame_for_model(tensor)
+            tensor = self._board_to_tensor_profiled(
                 entry,
                 flip_perspective=use_black_pov,
                 storage_dtype=self.history_storage_dtype,
+                repetition_count=repetition_count,
             )
+            return self._history_frame_for_model(tensor)
 
-        encoded = self._encode_history_entry(entry)
-        return encoded[1] if use_black_pov else encoded[0]
+        encoded = self._encode_history_entry(
+            entry,
+            repetition_count=repetition_count,
+        )
+        tensor = encoded[1] if use_black_pov else encoded[0]
+        return self._history_frame_for_model(tensor)
+
+    def _history_frame_for_model(self, tensor):
+        """Return one history frame under the checkpoint's repetition contract."""
+        if not self._path_dependent_repetition:
+            return tensor
+        frame = tensor[:self._history_frame_planes]
+        if not self._encode_exact_repetition and not np.all(frame[12] == -1.0):
+            # Encoded history can arrive from callers that know repetition
+            # counts. Do not leak that feature into checkpoints trained with
+            # unknown repetition planes, and do not mutate the caller's cache.
+            frame = np.array(frame, copy=True)
+            frame[12].fill(-1.0)
+        return frame
 
     def _collect_node_history_entries(self, node, board_history):
         """
@@ -2853,6 +4518,13 @@ class MultiGameBatchMCTS:
         if self.history_positions <= 0:
             return
         destination.fill(0.0)
+        if self._path_dependent_repetition:
+            destination.reshape(
+                int(self.history_positions),
+                self._history_frame_planes,
+                8,
+                8,
+            )[:, 12].fill(-1.0)
         use_black_pov = (node.board.turn == chess.BLACK)
         history_entries = self._collect_node_history_entries(node, board_history)
         first_slot = max(0, int(self.history_positions) - len(history_entries))
@@ -2864,12 +4536,13 @@ class MultiGameBatchMCTS:
                 use_black_pov,
             )
 
-    def _current_tensor_for_node(self, node, out=None):
+    def _current_tensor_for_node(self, node, out=None, repetition_count=None):
         if not self.cache_node_tensors:
             return self._board_to_tensor_profiled(
                 node.board,
                 storage_dtype=self.input_storage_dtype,
                 out=out,
+                repetition_count=repetition_count,
             )
 
         cached = getattr(node, "_board_tensor", None)
@@ -2877,6 +4550,7 @@ class MultiGameBatchMCTS:
             cached = self._board_to_tensor_profiled(
                 node.board,
                 storage_dtype=self.input_storage_dtype,
+                repetition_count=repetition_count,
             )
             node._board_tensor = cached
         if out is not None:
@@ -2908,10 +4582,9 @@ class MultiGameBatchMCTS:
             halfmove_values,
             fullmove_values,
         ) = self._get_native_board_plane_scratch(len(nodes))
-        for row_idx, node in enumerate(nodes):
-            board = node.board
-            for plane_idx, (color, piece_type) in enumerate(_INPUT_PIECE_SPECS):
-                piece_masks[row_idx, plane_idx] = int(board[color, piece_type])
+        boards = [node.board for node in nodes]
+        _fill_native_piece_masks(boards, piece_masks)
+        for row_idx, board in enumerate(boards):
             is_black = board.turn == chess.BLACK
             black_to_move[row_idx] = int(is_black)
             pov_color = chess.BLACK if is_black else chess.WHITE
@@ -2970,12 +4643,12 @@ class MultiGameBatchMCTS:
             out=node_offsets[1:],
         )
         total_moves = int(node_offsets[-1])
+        flattened_moves = chain.from_iterable(
+            legal_moves_per_node[row_idx]
+            for row_idx in uncached_rows
+        )
         move_hashes = np.fromiter(
-            (
-                hash(move)
-                for row_idx in uncached_rows
-                for move in legal_moves_per_node[row_idx]
-            ),
+            map(hash, flattened_moves),
             dtype=np.int64,
             count=total_moves,
         )
@@ -3001,6 +4674,54 @@ class MultiGameBatchMCTS:
             node._legal_indices = encoded[begin:end]
             result[row_idx] = node._legal_indices
         return result
+
+    def encode_move_index(self, move, board, *, root=None):
+        """Encode one self-play action without bypassing the v10 native codec.
+
+        V10's local search already has canonical policy indices from the C++
+        batch encoder. Reuse those at a searched root; for an opening-prefix
+        or other rootless move, send the single move through the same required
+        native codec. Legacy encoders retain their established helper path.
+        """
+        if self.input_encoder_id != "planes_history_v2":
+            return int(move_to_index(move, board))
+
+        if root is not None:
+            legal_moves = root.get_legal_moves()
+            legal_indices = self._encode_legal_indices_native(
+                [root],
+                [legal_moves],
+            )[0]
+            try:
+                move_offset = legal_moves.index(move)
+            except ValueError as exc:
+                raise ValueError(
+                    "Selected v10 self-play action is absent from the cached legal moves"
+                ) from exc
+            return int(legal_indices[move_offset])
+
+        temporary_node = MCTSNode(board, copy_board=False)
+        temporary_moves = (move,)
+        return int(
+            self._encode_legal_indices_native(
+                [temporary_node],
+                [temporary_moves],
+            )[0][0]
+        )
+
+    def encode_legal_move_indices(self, board, legal_moves):
+        """Encode a rootless v10 legal list with the required native codec."""
+        if self.input_encoder_id != "planes_history_v2":
+            raise RuntimeError(
+                "encode_legal_move_indices is reserved for the native v10 codec"
+            )
+        temporary_node = MCTSNode(board, copy_board=False)
+        temporary_moves = tuple(legal_moves)
+        temporary_node._legal_moves = temporary_moves
+        return self._encode_legal_indices_native(
+            [temporary_node],
+            [temporary_moves],
+        )[0]
 
     def _get_legal_index_scratch(self, batch_size, max_legal_count, dtype=np.int64):
         dtype = np.dtype(dtype)
@@ -3223,38 +4944,20 @@ class MultiGameBatchMCTS:
             raw_value = float(node.value_sum / node_visits) if node_visits > 0 else 0.0
         raw_value = float(max(-1.0, min(1.0, raw_value)))
 
-        native = self._native_mcts
-        if native is not None:
-            completed = edges.completed_q_cache
-            if completed.size != child_count:
-                completed = np.empty(child_count, dtype=np.float64)
-                edges.completed_q_cache = completed
-            native.completed_q(
-                edges.visit_counts,
-                edges.value_sums,
-                edges.base_priors,
-                raw_value,
-                self.gumbel_use_mixed_value,
-                self.gumbel_q_range_floor,
-                completed,
-            )
-            edges.completed_q_cache_version = edges.stats_version
-            self._native_completed_q_calls += 1
-            return completed
-
-        self._python_completed_q_calls += 1
-        completed = self._gumbel_raw_completed_qvalues(node)
-        q_min = float(np.min(completed))
-        q_max = float(np.max(completed))
-        q_range = q_max - q_min
-        if q_range > 1e-8:
-            # Full min-max scaling turns an arbitrarily small sibling-Q spread
-            # into a maximum-strength preference. That is especially harmful
-            # while the scalar value head is under-dispersed. Preserve the
-            # ordering, but keep the magnitude meaningful.
-            completed = (completed - q_min) / max(q_range, self.gumbel_q_range_floor)
-        else:
-            completed.fill(0.0)
+        completed = edges.completed_q_cache
+        if completed.size != child_count:
+            completed = np.empty(child_count, dtype=np.float64)
+            edges.completed_q_cache = completed
+        self._native_mcts.completed_q(
+            edges.visit_counts,
+            edges.value_sums,
+            edges.base_priors,
+            raw_value,
+            self.gumbel_use_mixed_value,
+            self.gumbel_q_range_floor,
+            completed,
+        )
+        self._native_completed_q_calls += 1
         edges.completed_q_cache = completed
         edges.completed_q_cache_version = edges.stats_version
         return edges.completed_q_cache
@@ -3270,10 +4973,25 @@ class MultiGameBatchMCTS:
             else np.asarray(scale_visit_counts, dtype=np.float64)
         )
         max_visit = float(np.max(scale_visits)) if scale_visits.size else 0.0
-        scale = (self.gumbel_c_visit + max_visit) * self.gumbel_c_scale
+        scale = self._gumbel_q_visit_scale(max_visit)
         scaled = edges.q_score_scratch
         np.multiply(completed, scale, out=scaled)
         return scaled
+
+    def _gumbel_q_visit_scale(self, max_visits):
+        """Return the Q multiplier for a node's maximum scaling visit count.
+
+        Exponent 1 exactly reproduces the historical linear ``c_visit + N``
+        schedule. Lower exponents preserve the linear schedule through the
+        knee, then make additional visits increase Q confidence more slowly.
+        """
+        return gumbel_q_scale(
+            self.gumbel_c_visit,
+            self.gumbel_c_scale,
+            max_visits,
+            self.gumbel_q_scale_visit_knee,
+            self.gumbel_q_scale_visit_exponent,
+        )
 
     def _gumbel_improved_policy(self, node, scale_visit_counts=None):
         """Policy target softmax(log prior + completed Q), without root Gumbel."""
@@ -3287,235 +5005,74 @@ class MultiGameBatchMCTS:
         ):
             return edges.improved_policy_cache
 
-        native = self._native_mcts
-        if native is not None:
-            completed = self._gumbel_normalized_completed_qvalues(node)
-            if scale_visit_counts is None:
-                max_visit = float(np.max(edges.visit_counts)) if edges.visit_counts.size else 0.0
-            else:
-                scale_visits = np.asarray(scale_visit_counts, dtype=np.float64)
-                max_visit = float(np.max(scale_visits)) if scale_visits.size else 0.0
-            if use_cache:
-                probs = edges.improved_policy_cache
-                if probs.size != edges.base_priors.size:
-                    probs = np.empty(edges.base_priors.size, dtype=np.float32)
-                    edges.improved_policy_cache = probs
-            else:
-                probs = np.empty(edges.base_priors.size, dtype=np.float32)
-            native.improved_policy(
-                edges.log_base_priors,
-                edges.base_priors,
-                completed,
-                max_visit,
-                self.gumbel_c_visit,
-                self.gumbel_c_scale,
-                probs,
-            )
-            if use_cache:
-                edges.improved_policy_cache_version = edges.stats_version
-            return probs
-
-        priors = edges.base_priors.astype(np.float64, copy=False)
-        logits = edges.log_base_priors.copy()
-        logits += self._gumbel_completed_qvalues(
-            node,
-            scale_visit_counts=scale_visit_counts,
-        ).astype(np.float64, copy=False)
-        logits -= float(np.max(logits))
-        probs = np.exp(logits)
-        total = float(probs.sum())
-        if total <= 0.0 or not np.isfinite(total):
-            prior_total = float(priors.sum())
-            if prior_total > 0.0:
-                probs = priors / prior_total
-            else:
-                probs = np.full(priors.size, 1.0 / max(1, priors.size), dtype=np.float64)
+        completed = self._gumbel_normalized_completed_qvalues(node)
+        if scale_visit_counts is None:
+            max_visit = float(np.max(edges.visit_counts)) if edges.visit_counts.size else 0.0
         else:
-            probs /= total
-        probs = probs.astype(np.float32, copy=False)
+            scale_visits = np.asarray(scale_visit_counts, dtype=np.float64)
+            max_visit = float(np.max(scale_visits)) if scale_visits.size else 0.0
         if use_cache:
-            edges.improved_policy_cache = probs
+            probs = edges.improved_policy_cache
+            if probs.size != edges.base_priors.size:
+                probs = np.empty(edges.base_priors.size, dtype=np.float32)
+                edges.improved_policy_cache = probs
+        else:
+            probs = np.empty(edges.base_priors.size, dtype=np.float32)
+        self._native_mcts.improved_policy(
+            edges.log_base_priors,
+            edges.base_priors,
+            completed,
+            max_visit,
+            self.gumbel_c_visit,
+            self.gumbel_c_scale,
+            self.gumbel_q_scale_visit_knee,
+            self.gumbel_q_scale_visit_exponent,
+            probs,
+        )
+        if use_cache:
             edges.improved_policy_cache_version = edges.stats_version
             return edges.improved_policy_cache
         return probs
+
+    def _gumbel_root_q_scale_visit_counts(self, node, state, *, include_virtual=False):
+        """Return root Q-scale counts, leaving fresh search accounting intact.
+
+        ``fresh`` preserves the existing root behavior. ``total`` lets valid
+        inherited edge evidence set Q confidence while Sequential Halving and
+        visit credit continue to use only fresh visits.
+        """
+        edges = node.edges
+        edges.ensure_gumbel_workspace()
+        if self.gumbel_reuse_q_scale == 'total':
+            return edges.total_counts if include_virtual else edges.visit_counts
+
+        source = edges.total_counts if include_virtual else edges.visit_counts
+        initial = state.get('_initial_visits_f64')
+        if initial is None:
+            initial = np.asarray(state['initial_visits'], dtype=np.float64)
+            state['_initial_visits_f64'] = initial
+        scratch = edges.fresh_count_scratch
+        np.subtract(source, initial, out=scratch)
+        np.maximum(scratch, 0.0, out=scratch)
+        return scratch
+
+    def _adaptive_stop_decision(self, evidence, state):
+        """Use cautious fresh-evidence guard; diagnostic runs may override per engine."""
+        return _adaptive_gumbel_stop_decision(evidence, state, mode='cautious')
 
     def _gumbel_policy_target(self, improved_policy):
         """Temperature-scale only the training target, not action selection."""
         probs = np.asarray(improved_policy)
         if probs.size <= 1 or abs(self.gumbel_target_temperature - 1.0) <= 1e-8:
             return probs.astype(np.float32, copy=False)
-        native = self._native_mcts
-        if native is not None:
-            native_probs = np.asarray(probs, dtype=np.float32)
-            softened = np.empty(probs.size, dtype=np.float32)
-            native.soften_policy(native_probs, self.gumbel_target_temperature, softened)
-            return softened
-        probs = probs.astype(np.float64, copy=False)
-        logits = np.log(np.maximum(probs, np.finfo(np.float64).tiny))
-        logits /= self.gumbel_target_temperature
-        logits -= float(np.max(logits))
-        softened = np.exp(logits)
-        total = float(softened.sum())
-        if total <= 0.0 or not np.isfinite(total):
-            return probs.astype(np.float32, copy=False)
-        softened /= total
-        return softened.astype(np.float32, copy=False)
-
-    @staticmethod
-    def _apply_edge_virtual_loss(edges, edge_index):
-        """Apply one virtual visit without a child-property round trip."""
-        virtual_loss = int(edges.virtual_losses[edge_index]) + 1
-        edges.virtual_losses[edge_index] = virtual_loss
-        edges.total_counts[edge_index] = float(
-            int(edges.visit_counts[edge_index]) + virtual_loss
+        native_probs = np.asarray(probs, dtype=np.float32)
+        softened = np.empty(probs.size, dtype=np.float32)
+        self._native_mcts.soften_policy(
+            native_probs,
+            self.gumbel_target_temperature,
+            softened,
         )
-        edges.total_count_sum += 1.0
-
-    def _select_child_gumbel(self, node, apply_virtual_loss=False):
-        """Full-Gumbel deterministic interior action selection."""
-        edges = node.edges
-        if not edges.moves:
-            return None
-        if len(edges.moves) == 1:
-            selected_idx = 0
-        else:
-            probs = self._gumbel_improved_policy(node)
-            counts = edges.total_counts
-            scores = edges.selection_score_scratch
-            np.divide(counts, 1.0 + float(counts.sum()), out=scores)
-            np.subtract(probs, scores, out=scores)
-            selected_idx = int(np.argmax(scores))
-        if apply_virtual_loss:
-            self._apply_edge_virtual_loss(edges, selected_idx)
-        child = edges.nodes[selected_idx]
-        if child is None:
-            child = MCTSNode(
-                board=None,
-                parent=node,
-                move=edges.moves[selected_idx],
-                copy_board=False,
-            )
-            child.parent_edge_index = selected_idx
-            edges.nodes[selected_idx] = child
-        return child
-
-    def _select_root_gumbel(self, node, state, apply_virtual_loss=False):
-        """Select a root child using Gumbel Top-k and Sequential Halving."""
-        edges = node.edges
-        if not edges.moves:
-            return None
-        if len(edges.moves) == 1:
-            selected_idx = 0
-            if apply_virtual_loss:
-                self._apply_edge_virtual_loss(edges, selected_idx)
-            child = edges.nodes[selected_idx]
-            if child is None:
-                child = MCTSNode(
-                    board=None,
-                    parent=node,
-                    move=edges.moves[selected_idx],
-                    copy_board=False,
-                )
-                child.parent_edge_index = selected_idx
-                edges.nodes[selected_idx] = child
-            return child
-
-        edges.ensure_gumbel_workspace()
-
-        initial = state.get('_initial_visits_f64')
-        if initial is None:
-            initial = np.asarray(state['initial_visits'], dtype=np.float64)
-            state['_initial_visits_f64'] = initial
-            state['_initial_total'] = float(initial.sum())
-        sequence = state['sequence']
-        simulation_index = int(round(edges.total_count_sum - state['_initial_total']))
-        considered_visit = sequence[min(simulation_index, len(sequence) - 1)] if sequence else 0
-
-        native = self._native_mcts
-        if native is not None:
-            gumbel = state.get('_gumbel_f64')
-            if gumbel is None:
-                gumbel = np.asarray(state['gumbel'], dtype=np.float64)
-                state['_gumbel_f64'] = gumbel
-            selected_idx = native.select_root(
-                edges.log_base_priors,
-                gumbel,
-                self._gumbel_normalized_completed_qvalues(node),
-                initial,
-                edges.visit_counts,
-                edges.total_counts,
-                edges.virtual_losses,
-                considered_visit,
-                self.gumbel_c_visit,
-                self.gumbel_c_scale,
-                apply_virtual_loss,
-            )
-            if apply_virtual_loss:
-                edges.total_count_sum += 1.0
-            self._native_root_selection_calls += 1
-            child = edges.nodes[selected_idx]
-            if child is None:
-                child = MCTSNode(
-                    board=None,
-                    parent=node,
-                    move=edges.moves[selected_idx],
-                    copy_board=False,
-                )
-                child.parent_edge_index = selected_idx
-                edges.nodes[selected_idx] = child
-            return child
-
-        fresh_counts = edges.fresh_count_scratch
-        np.subtract(edges.total_counts, initial, out=fresh_counts)
-        np.maximum(fresh_counts, 0.0, out=fresh_counts)
-        scores = edges.selection_score_scratch
-        gumbel = state.get('_gumbel_f64')
-        if gumbel is None:
-            gumbel = np.asarray(state['gumbel'], dtype=np.float64)
-            state['_gumbel_f64'] = gumbel
-        base_scores = state.get('_base_scores')
-        if base_scores is None:
-            base_scores = edges.log_base_priors.copy()
-            base_scores -= float(np.max(base_scores))
-            base_scores += gumbel
-            state['_base_scores'] = base_scores
-        np.copyto(scores, base_scores)
-        max_fresh = float(np.max(fresh_counts)) if fresh_counts.size else 0.0
-        if (
-            state.get('_q_score_version') != edges.stats_version
-            or state.get('_q_score_max_visit') != max_fresh
-        ):
-            scale = (self.gumbel_c_visit + max_fresh) * self.gumbel_c_scale
-            np.multiply(
-                self._gumbel_normalized_completed_qvalues(node),
-                scale,
-                out=edges.q_score_scratch,
-            )
-            state['_q_score_version'] = edges.stats_version
-            state['_q_score_max_visit'] = max_fresh
-        np.add(scores, edges.q_score_scratch, out=scores)
-        eligible = edges.eligibility_scratch
-        np.equal(fresh_counts, float(considered_visit), out=eligible)
-        if not eligible.any():
-            # Defensive fallback for externally supplied/reused roots with
-            # inconsistent counters. Prefer the least freshly visited actions.
-            np.equal(fresh_counts, float(np.min(fresh_counts)), out=eligible)
-        scores[~eligible] = -np.inf
-        selected_idx = int(np.argmax(scores))
-        self._python_root_selection_calls += 1
-        if apply_virtual_loss:
-            self._apply_edge_virtual_loss(edges, selected_idx)
-        child = edges.nodes[selected_idx]
-        if child is None:
-            child = MCTSNode(
-                board=None,
-                parent=node,
-                move=edges.moves[selected_idx],
-                copy_board=False,
-            )
-            child.parent_edge_index = selected_idx
-            edges.nodes[selected_idx] = child
-        return child
+        return softened
 
     def _gumbel_final_action_index(self, node, state):
         edges = node.edges
@@ -3523,62 +5080,47 @@ class MultiGameBatchMCTS:
             return None
         edges.ensure_gumbel_workspace()
         initial = np.asarray(state['initial_visits'], dtype=np.float64)
-        native = self._native_mcts
-        if native is not None:
-            gumbel = state.get('_gumbel_f64')
-            if gumbel is None:
-                gumbel = np.asarray(state['gumbel'], dtype=np.float64)
-                state['_gumbel_f64'] = gumbel
-            return native.final_action(
+        pass_initial = np.asarray(
+            state.get('pass_initial_visits', state['initial_visits']),
+            dtype=np.float64,
+        )
+        revisiting = state.get('root_schedule') == 'revisiting'
+        gumbel = state.get('_gumbel_f64')
+        if gumbel is None:
+            gumbel = np.asarray(state['gumbel'], dtype=np.float64)
+            state['_gumbel_f64'] = gumbel
+        completed_q = self._gumbel_normalized_completed_qvalues(node)
+        if revisiting:
+            final_visit_counts = _gumbel_final_visit_counts(node, state)
+            _, final_visit_threshold = _gumbel_final_action_eligibility(
+                final_visit_counts
+            )
+            return self._native_mcts.final_action_eligible(
                 edges.log_base_priors,
                 gumbel,
-                self._gumbel_normalized_completed_qvalues(node),
+                completed_q,
                 initial,
+                pass_initial,
                 edges.visit_counts,
+                final_visit_threshold,
                 self.gumbel_c_visit,
                 self.gumbel_c_scale,
+                self.gumbel_q_scale_visit_knee,
+                self.gumbel_q_scale_visit_exponent,
+                self.gumbel_reuse_q_scale == 'total',
             )
-        fresh = edges.fresh_count_scratch
-        np.subtract(edges.visit_counts, initial, out=fresh)
-        np.maximum(fresh, 0.0, out=fresh)
-        most_visited = float(np.max(fresh)) if fresh.size else 0.0
-        scores = edges.selection_score_scratch
-        np.copyto(scores, edges.log_base_priors)
-        scores -= float(np.max(scores))
-        np.add(scores, np.asarray(state['gumbel'], dtype=np.float64), out=scores)
-        np.add(
-            scores,
-            self._gumbel_completed_qvalues(node, scale_visit_counts=fresh),
-            out=scores,
+        return self._native_mcts.final_action(
+            edges.log_base_priors,
+            gumbel,
+            completed_q,
+            initial,
+            edges.visit_counts,
+            self.gumbel_c_visit,
+            self.gumbel_c_scale,
+            self.gumbel_q_scale_visit_knee,
+            self.gumbel_q_scale_visit_exponent,
+            self.gumbel_reuse_q_scale == 'total',
         )
-        eligible = edges.eligibility_scratch
-        np.equal(fresh, most_visited, out=eligible)
-        scores[~eligible] = -np.inf
-        return int(np.argmax(scores))
-
-    def _backpropagate_and_remove_virtual_loss(self, search_path, value):
-        """Commit visits and release virtual loss in one reverse traversal."""
-        for node in reversed(search_path):
-            parent = node.parent
-            edge_index = node.parent_edge_index
-            if parent is not None and edge_index >= 0:
-                edges = parent.edges
-                # Keep the old property-path rounding/order exactly: value_sum
-                # was read as a Python float before assignment to float32.
-                edges.value_sums[edge_index] = float(edges.value_sums[edge_index]) + value
-                visit_count = int(edges.visit_counts[edge_index]) + 1
-                edges.visit_counts[edge_index] = visit_count
-                virtual_loss = int(edges.virtual_losses[edge_index]) - 1
-                edges.virtual_losses[edge_index] = virtual_loss
-                edges.total_counts[edge_index] = float(visit_count + virtual_loss)
-                # Replacing one virtual visit with one real visit leaves the
-                # cached total unchanged.
-                edges.mark_search_stats_changed()
-            else:
-                node._root_value_sum = float(node._root_value_sum) + value
-                node._root_visit_count = int(node._root_visit_count) + 1
-                node._root_virtual_loss -= 1
-            value = -value
 
     @staticmethod
     def _fresh_child_visit_dict(root, initial_child_visits):
@@ -3739,7 +5281,176 @@ class MultiGameBatchMCTS:
                 ))
         return summary
 
-    def search_many(self, game_states, num_simulations, add_root_noise=False, return_search_metadata=False):
+    def _syzygy_root_result(self, root, board, position_counts, repetition_known):
+        """Return a safe root move when forced or locally provable by Syzygy.
+
+        Tablebase values are side-to-move values. Root history matters because
+        the tablebase does not know whether a child move itself claims a
+        threefold draw, so WDL shortcuts require complete history and no
+        already-repeated root. Uncovered choices fall back to ordinary MCTS,
+        except that one proven winning child is sufficient to prove a win.
+        """
+        legal_moves = (
+            tuple(root.edges.moves)
+            if root.expanded and root.edges is not None
+            else root.get_legal_moves()
+        )
+        if not legal_moves:
+            return None
+        root_key = _board_position_key(board)
+        root_occurrences = int((position_counts or {}).get(root_key, 0))
+        # The caller owns claimable/forced root draws. Do not disguise one as
+        # a forced move or tablebase result in this lightweight path.
+        if (
+            int(board.halfmove_clock) >= 100
+            or chess.is_insufficient_material(board)
+            or (repetition_known and root_occurrences >= 3)
+        ):
+            return None
+        if len(legal_moves) == 1:
+            return {
+                'selected_move': legal_moves[0],
+                'legal_moves': legal_moves,
+                'root_values': None,
+                'best_value': None,
+                'stop_reason': 'forced_move',
+            }
+        if self.syzygy is None or not self.syzygy.enabled or not repetition_known:
+            return None
+        if any(int(count) > 1 for count in (position_counts or {}).values()):
+            return None
+
+        values = []
+        proven_zeroing_wins = []
+        immediate_mates = []
+        uncovered_child = False
+        for move in legal_moves:
+            child_board = _copy_board_fast(board)
+            chess.apply_move(child_board, move)
+            child_key = _board_position_key(child_board)
+            child_clock = int(child_board.halfmove_clock)
+            child_repetitions = int((position_counts or {}).get(child_key, 0))
+
+            # Checkmate takes precedence over both the 50-move claim and a
+            # third-occurrence draw (the normal leaf evaluator does the same).
+            if chess.is_check(child_board) and not chess.legal_moves(child_board):
+                immediate_mates.append(move)
+                values.append(1.0)
+                continue
+
+            if (
+                child_clock >= 100
+                or child_repetitions >= 2
+                or chess.is_insufficient_material(child_board)
+            ):
+                # Search treats a claimable fifty-move/threefold descendant as
+                # a draw before consulting Syzygy (unless it is checkmate).
+                child_value = 0.0
+            else:
+                child_value = self.syzygy.probe_value(child_board)
+            if child_value is None:
+                uncovered_child = True
+                values.append(None)
+                continue
+            if child_value == -1.0 and child_clock == 0 and child_repetitions < 2:
+                # WDL is exact immediately after a zeroing move.  A single
+                # such losing child proves this root has a winning action even
+                # when quiet alternatives fall outside the local TB coverage.
+                proven_zeroing_wins.append((move, self.syzygy.probe_dtz(child_board)))
+            values.append(-float(child_value))
+
+        if immediate_mates:
+            return {
+                'selected_move': immediate_mates[0],
+                'legal_moves': legal_moves,
+                'root_values': None,
+                'best_value': 1.0,
+                'stop_reason': 'checkmate_in_one',
+            }
+        if proven_zeroing_wins:
+            if len(proven_zeroing_wins) == 1:
+                selected_move = proven_zeroing_wins[0][0]
+            elif all(dtz is not None and dtz < 0 for _, dtz in proven_zeroing_wins):
+                # A losing child has negative DTZ. The shortest safe zeroing
+                # line is the closest-to-zero losing DTZ among winning moves.
+                selected_move = min(
+                    proven_zeroing_wins,
+                    key=lambda item: abs(int(item[1])),
+                )[0]
+            else:
+                # Several exact winning moves but incomplete DTZ coverage: let
+                # normal Gumbel search compare them instead of cycling through
+                # an arbitrary legal-order tie.
+                return None
+            return {
+                'selected_move': selected_move,
+                'legal_moves': legal_moves,
+                'root_values': None,
+                'best_value': 1.0,
+                'stop_reason': 'syzygy_proven_root_win',
+            }
+        if uncovered_child:
+            return None
+
+        best_value = max(values)
+        best_indices = [
+            index for index, value in enumerate(values) if value == best_value
+        ]
+        if best_value > 0.0 and len(best_indices) > 1:
+            # Root-winning actions lead to losing (negative-DTZ) child
+            # positions. A safe DTZ ordering avoids repeatedly choosing an
+            # arbitrary WDL-equivalent line.
+            # Re-probe only tied winners. Their WDL probes were exact above;
+            # use each child's signed DTZ (rather than the root-side sign).
+            tied_dtz = []
+            for index in best_indices:
+                child_board = _copy_board_fast(board)
+                chess.apply_move(child_board, legal_moves[index])
+                tied_dtz.append(self.syzygy.probe_dtz(child_board))
+            if not all(value is not None and value < 0 for value in tied_dtz):
+                return None
+            selected_offset = min(
+                range(len(best_indices)),
+                key=lambda offset: abs(int(tied_dtz[offset])),
+            )
+            best_index = best_indices[selected_offset]
+        elif best_value < 0.0 and len(best_indices) > 1:
+            # In a forced loss, prefer delaying the opponent's winning
+            # zeroing progress; child DTZ is positive because the opponent is
+            # the winning side to move.
+            tied_dtz = []
+            for index in best_indices:
+                child_board = _copy_board_fast(board)
+                chess.apply_move(child_board, legal_moves[index])
+                tied_dtz.append(self.syzygy.probe_dtz(child_board))
+            if not all(value is not None and value > 0 for value in tied_dtz):
+                return None
+            selected_offset = max(
+                range(len(best_indices)),
+                key=lambda offset: int(tied_dtz[offset]),
+            )
+            best_index = best_indices[selected_offset]
+        else:
+            best_index = best_indices[0]
+        return {
+            'selected_move': legal_moves[best_index],
+            'legal_moves': legal_moves,
+            'root_values': tuple(values),
+            'best_value': float(best_value),
+            'stop_reason': 'syzygy_exact_root',
+        }
+
+    def search_many(
+        self,
+        game_states,
+        num_simulations,
+        add_root_noise=False,
+        return_search_metadata=False,
+        *,
+        time_limit_seconds=None,
+        budget_mode=None,
+        include_diagnostics=True,
+    ):
         """
         Run MCTS for multiple games and batch leaf evaluations across games.
 
@@ -3749,6 +5460,37 @@ class MultiGameBatchMCTS:
         Returns:
             List[Dict[chess.Move, float]] search weights for each game in order
         """
+        inference_cfg = self.config.get('inference', {}) or {}
+        if budget_mode is None:
+            if time_limit_seconds is not None:
+                effective_budget_mode = 'time'
+            else:
+                # The shared core also serves self-play, reanalysis, and Elo.
+                # None of those paths may inherit an interactive wall-clock
+                # setting from global config; only an explicit API request
+                # opts into timed search.
+                effective_budget_mode = 'simulations'
+        else:
+            effective_budget_mode = str(budget_mode).strip().lower()
+        if effective_budget_mode not in {'simulations', 'time'}:
+            raise ValueError("budget_mode must be 'simulations' or 'time'")
+        requested_time_limit = None
+        if effective_budget_mode == 'time':
+            raw_time_limit = (
+                time_limit_seconds
+                if time_limit_seconds is not None
+                else inference_cfg.get('move_time_seconds', 0.2)
+            )
+            if isinstance(raw_time_limit, (bool, np.bool_)):
+                raise ValueError('time_limit_seconds must be a finite positive number')
+            try:
+                requested_time_limit = float(raw_time_limit)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    'time_limit_seconds must be a finite positive number'
+                ) from exc
+            if not math.isfinite(requested_time_limit) or requested_time_limit <= 0.0:
+                raise ValueError('time_limit_seconds must be a finite positive number')
         if not game_states:
             if return_search_metadata:
                 return [], []
@@ -3757,19 +5499,43 @@ class MultiGameBatchMCTS:
         profile_detail = self.profile_detail_enabled
         profile_timing = self.profile_enabled
         search_t0 = perf_counter()
-
+        time_deadline = (
+            search_t0 + requested_time_limit
+            if requested_time_limit is not None
+            else None
+        )
+        budget_stop_reason = 'simulations_complete'
+        evaluation_generation = self._evaluation_generation_token()
+        if evaluation_generation != self._dynamic_budget_credit_generation:
+            self._dynamic_budget_credits.clear()
+            self._dynamic_budget_credit_generation = evaluation_generation
+        if bool(getattr(self.model, 'supports_remote_legal_gather', False)):
+            if not callable(getattr(self.model, 'get_evaluation_generation', None)):
+                raise RuntimeError(
+                    'Remote MCTS inference requires get_evaluation_generation() '
+                    'to guard tree reuse and prevent mixed-model search results.'
+                )
+            if evaluation_generation is None:
+                raise RuntimeError(
+                    'Remote MCTS inference generation is unavailable or changing; '
+                    'wait for model loading to finish before searching.'
+                )
         game_count = len(game_states)
         boards = [None] * game_count
         roots = [None] * game_count
         initial_root_visits = [0] * game_count
         initial_child_visits = [None] * game_count
+        initial_child_value_sums = [None] * game_count
         incoming_root_present = [False] * game_count
         root_reused_flags = [False] * game_count
         root_synced_flags = [False] * game_count
         board_histories = [None] * game_count
         root_position_counts = [None] * game_count
+        root_repetition_known = [False] * game_count
         budget_overrides = [None] * game_count
+        suppress_tree_reuse_credit = [False] * game_count
         native_tree_keys = [None] * game_count
+        explicit_native_tree_keys = [False] * game_count
         is_mapping_state = [False] * game_count
 
         # Initialize / reuse roots per game.
@@ -3786,12 +5552,17 @@ class MultiGameBatchMCTS:
                 root_synced = bool(gs.get('_root_synced', False))
                 board_history = gs.get('board_history', [])
                 position_counts = gs.get('position_counts')
+                position_history_complete = gs.get('position_history_complete')
                 budget_override = gs.get('simulation_budget_override')
+                suppress_tree_reuse_credit[idx] = bool(
+                    gs.get('disable_tree_reuse_visit_credit', False)
+                )
                 native_tree_key = gs.get('_native_tree_key', id(board))
+                explicit_native_tree_keys[idx] = '_native_tree_key' in gs
             else:
-                if len(gs) > 8:
+                if len(gs) > 9:
                     raise ValueError(
-                        "packed MCTS state supports at most 8 fields; "
+                        "packed MCTS state supports at most 9 fields; "
                         "use a mapping for named/extended state"
                     )
                 board = gs[0]
@@ -3801,6 +5572,8 @@ class MultiGameBatchMCTS:
                 position_counts = gs[5] if len(gs) > 5 else None
                 budget_override = gs[6] if len(gs) > 6 else None
                 native_tree_key = gs[7] if len(gs) > 7 else id(board)
+                explicit_native_tree_keys[idx] = len(gs) > 7
+                position_history_complete = gs[8] if len(gs) > 8 else None
 
             boards[idx] = board
             incoming_root_present[idx] = root is not None
@@ -3810,31 +5583,84 @@ class MultiGameBatchMCTS:
                 if isinstance(position_counts, dict)
                 else _position_counts_from_board(board)
             )
+            if position_history_complete is not None:
+                root_repetition_known[idx] = bool(position_history_complete)
+            elif isinstance(position_counts, dict):
+                # Existing callers that provide explicit occurrence counts are
+                # treated as supplying complete provenance unless they mark it
+                # partial (legacy FEN-only hard starts do so explicitly).
+                root_repetition_known[idx] = True
+            else:
+                # A zero halfmove clock follows an irreversible move, so no
+                # earlier occurrence of the current position can exist. A
+                # nonzero-clock FEN without a retained move stack is unknown.
+                root_repetition_known[idx] = bool(
+                    int(board.halfmove_clock) == 0
+                    or bool(chess.move_history(board))
+                )
             budget_overrides[idx] = (
                 max(1, int(budget_override)) if budget_override is not None else None
             )
             native_tree_keys[idx] = native_tree_key
 
+            observed_context = None
+            observed_context = self._build_root_reuse_context(
+                board,
+                board_history,
+                root_position_counts[idx],
+                root_repetition_known[idx],
+                evaluation_generation,
+            )
             if self.reuse_tree and root is not None:
-                if root_synced:
-                    root_synced = False
+                anchor = getattr(root, '_reuse_context_anchor', None)
+                if (
+                    isinstance(anchor, _RootReuseContext)
+                    and observed_context is not None
+                    and anchor.matches(observed_context)
+                ):
+                    root._reuse_context_anchor = anchor.with_observed_frame(
+                        observed_context
+                    )
                     root_reused_flags[idx] = True
-                else:
+                    root_synced = False
+                elif not root_synced:
+                    target_identity = _board_tree_reuse_identity(board)
                     target_key = _board_tree_reuse_key(board)
-                    if root.get_tree_reuse_key() == target_key:
-                        root_reused_flags[idx] = True
-                    else:
+                    matched_child = None
+                    if (
+                        isinstance(anchor, _RootReuseContext)
+                        and observed_context is not None
+                    ):
                         for move in root.edges.moves:
                             child = root.get_child_for_move(move)
-                            if child is not None and child.get_tree_reuse_key() == target_key:
-                                _ = child.board  # Ensure board is instantiated
-                                root = child.detach_as_root()
-                                root_reused_flags[idx] = True
+                            if child is None:
+                                continue
+                            if child.get_tree_reuse_key() != target_key:
+                                continue
+                            _ = child.board  # Ensure board is instantiated.
+                            if _board_tree_reuse_identity(child.board) != target_identity:
+                                continue
+                            expected_child = anchor.advance_to_child(child.board)
+                            if (
+                                expected_child is not None
+                                and expected_child.matches(observed_context)
+                            ):
+                                matched_child = child
                                 break
-                        else:
-                            root = MCTSNode(board)
+                    if matched_child is not None:
+                        root = matched_child.detach_as_root()
+                        root._reuse_context_anchor = observed_context
+                        root_reused_flags[idx] = True
+                    else:
+                        root = MCTSNode(board)
+                        root._reuse_context_anchor = observed_context
+                else:
+                    root = MCTSNode(board)
+                    root._reuse_context_anchor = observed_context
+                    root_synced = False
             else:
                 root = MCTSNode(board)
+                root._reuse_context_anchor = observed_context
                 root_synced = False
 
             roots[idx] = root
@@ -3842,42 +5668,148 @@ class MultiGameBatchMCTS:
         if profile_timing:
             self._profile_add('search_root_setup_time', perf_counter() - root_setup_t0)
 
+        # Exact tablebase ranking may replace the final move in deterministic
+        # play. Lightweight callers can skip the search entirely; diagnostic
+        # callers still run it and retain their policy/value targets. Self-play
+        # noise always follows the ordinary Gumbel path.
+        root_shortcuts = [None] * game_count
+        root_proofs = [None] * game_count
+        if not add_root_noise and return_search_metadata:
+            for idx, board in enumerate(boards):
+                root_result = self._syzygy_root_result(
+                    roots[idx],
+                    board,
+                    root_position_counts[idx],
+                    root_repetition_known[idx],
+                )
+                if root_result is None:
+                    continue
+                if root_result['stop_reason'] == 'forced_move':
+                    if not include_diagnostics:
+                        root_shortcuts[idx] = root_result
+                else:
+                    root_proofs[idx] = root_result
+                    if not include_diagnostics:
+                        root_shortcuts[idx] = root_result
+
+        time_budget_active = effective_budget_mode == 'time'
+        search_efficiency_feedback_requested = bool(
+            self.search_efficiency_feedback_enabled
+            and self.dynamic_budget_enabled
+            and self.dynamic_budget_strategy == 'feedback'
+            and sum(value is None for value in budget_overrides) > 1
+        )
+        dynamic_budget_requested = bool(
+            not time_budget_active
+            and self.dynamic_budget_enabled
+            and any(value is None for value in budget_overrides)
+        )
+        dynamic_budget_feedback_active = bool(
+            dynamic_budget_requested
+            and self.dynamic_budget_strategy == 'feedback'
+        )
+        search_efficiency_feedback_active = bool(
+            search_efficiency_feedback_requested
+            and (dynamic_budget_feedback_active or time_budget_active)
+        )
+        feedback_tracking_active = bool(
+            dynamic_budget_feedback_active or search_efficiency_feedback_active
+        )
+        if search_efficiency_feedback_active:
+            search_efficiency_feedback_reason = 'active'
+        elif not self.search_efficiency_feedback_enabled:
+            search_efficiency_feedback_reason = 'disabled'
+        elif self.dynamic_budget_strategy != 'feedback':
+            search_efficiency_feedback_reason = 'feedback_strategy_required'
+        elif not self.dynamic_budget_enabled:
+            search_efficiency_feedback_reason = 'dynamic_budget_disabled'
+        elif sum(value is None for value in budget_overrides) <= 1:
+            search_efficiency_feedback_reason = 'requires_multiple_roots'
+        else:
+            search_efficiency_feedback_reason = 'no_adaptive_feedback_pool'
+        # Determine the effective controller before graph selection so the
+        # multi-root auto route cannot accidentally include fixed-budget or
+        # time-mode batches. Explicit graph=True remains an override.
+        dynamic_budget_active = bool(
+            dynamic_budget_feedback_active
+            or (
+                dynamic_budget_requested
+                and self.dynamic_budget_strategy == 'prior'
+                and game_count > 1
+            )
+        )
+        effective_root_schedule = (
+            'revisiting'
+            if time_budget_active or dynamic_budget_feedback_active
+            else self.gumbel_root_schedule
+        )
+
         native_forest = self._native_forest
-        if self._native_tree_enabled:
-            native_import_t0 = perf_counter() if profile_timing else None
-            try:
-                if native_forest is None or not native_forest.active:
-                    native_forest = self._native_mcts.create_forest(
-                        [],
-                        c_visit=self.gumbel_c_visit,
-                        c_scale=self.gumbel_c_scale,
-                        q_range_floor=self.gumbel_q_range_floor,
-                        use_mixed_value=self.gumbel_use_mixed_value,
-                    )
-                    self._native_forest = native_forest
-                nodes_before = native_forest.node_count
-                edges_before = native_forest.edge_count
-                native_forest.prepare_roots(roots, native_tree_keys)
-                self._profile_inc(
-                    'native_tree_import_nodes',
-                    max(0, native_forest.node_count - nodes_before),
-                )
-                self._profile_inc(
-                    'native_tree_import_edges',
-                    max(0, native_forest.edge_count - edges_before),
-                )
-            except Exception:
-                self._profile_inc('native_tree_fallbacks')
-                # A persistent forest can already contain authoritative child
-                # statistics, so silently switching to stale Python traversal
-                # would be incorrect. Fail loudly and preserve diagnosability.
-                raise
-            finally:
-                if profile_timing:
-                    self._profile_add(
-                        'native_tree_import_time',
-                        perf_counter() - native_import_t0,
-                    )
+        native_import_t0 = perf_counter() if profile_timing else None
+        if native_forest is None:
+            native_forest = self._native_mcts.create_forest(
+                [],
+                c_visit=self.gumbel_c_visit,
+                c_scale=self.gumbel_c_scale,
+                q_scale_visit_knee=self.gumbel_q_scale_visit_knee,
+                q_scale_visit_exponent=self.gumbel_q_scale_visit_exponent,
+                q_range_floor=self.gumbel_q_range_floor,
+                use_mixed_value=self.gumbel_use_mixed_value,
+            )
+            self._native_forest = native_forest
+        elif not native_forest.active:
+            raise RuntimeError(
+                'native MCTS forest is inactive; refusing to continue with stale Python tree state'
+            )
+        nodes_before = native_forest.node_count
+        edges_before = native_forest.edge_count
+        native_forest.prepare_roots(roots, native_tree_keys)
+        self._profile_inc(
+            'native_tree_import_nodes',
+            max(0, native_forest.node_count - nodes_before),
+        )
+        self._profile_inc(
+            'native_tree_import_edges',
+            max(0, native_forest.edge_count - edges_before),
+        )
+        if profile_timing:
+            self._profile_add(
+                'native_tree_import_time',
+                perf_counter() - native_import_t0,
+            )
+        if self._local_cuda_graph_forward_enabled or self._local_cuda_graph_forward_runner is not None:
+            graph_auto_eligible = self._local_cuda_graph_auto_eligible(
+                game_count,
+                native_forest,
+                feedback_active=feedback_tracking_active,
+                all_roots_adaptive=all(value is None for value in budget_overrides),
+            )
+            self._prepare_local_cuda_graph_forward(
+                evaluation_generation,
+                auto_eligible=graph_auto_eligible,
+                exact_batch_sizes=self._local_cuda_graph_batch_sizes_for_call(
+                    auto_eligible=graph_auto_eligible,
+                    game_count=game_count,
+                ),
+            )
+        feedback_eval_stats = (
+            [
+                {
+                    'nn_fresh_evaluations': 0,
+                    'nn_cache_hits': 0,
+                    'nn_deduplicated_evaluations': 0,
+                    'nn_unknown_rows': 0,
+                    'nn_provenance_complete': True,
+                    'mcts_duplicate_leaf_selections': 0,
+                    'inherited_leaf_evaluations': 0,
+                    'exact_leaf_evaluations': 0,
+                }
+                if budget_overrides[idx] is None else None
+                for idx in range(game_count)
+            ]
+            if feedback_tracking_active
+            else None
+        )
 
         for idx, root in enumerate(roots):
             initial_root_visits[idx] = (
@@ -3885,27 +5817,39 @@ class MultiGameBatchMCTS:
             )
             if root is not None and root.expanded and root.edges is not None:
                 initial_child_visits[idx] = root.edges.visit_counts.copy()
+                if feedback_tracking_active:
+                    initial_child_value_sums[idx] = root.edges.value_sums.copy()
 
         fixed_simulation_budget = max(1, int(num_simulations))
+        native_dirty_root_indices = set()
 
-        def _sync_native_roots():
-            if native_forest is None:
-                return
+        def _sync_native_roots(root_indices=None):
             sync_t0 = perf_counter() if profile_timing else None
-            native_forest.sync_roots()
+            if root_indices is None:
+                native_forest.sync_roots()
+                native_dirty_root_indices.clear()
+            else:
+                # A completed feedback checkpoint reads only these roots. The
+                # other roots retain their last exported snapshot and need not
+                # cross the native/Python boundary again yet.
+                for root_idx in root_indices:
+                    root_idx = int(root_idx)
+                    if root_idx < 0 or root_idx >= game_count:
+                        continue
+                    root = roots[root_idx]
+                    if root is not None and root.edges is not None:
+                        native_forest.sync_node(root)
+                        native_dirty_root_indices.discard(root_idx)
             if profile_timing:
                 self._profile_add(
                     'native_tree_sync_time',
                     perf_counter() - sync_t0,
                 )
 
-        dynamic_budget_active = bool(
-            self.dynamic_budget_enabled
-            and game_count > 1
-            and any(value is None for value in budget_overrides)
-        )
         eval_easy_cut_active = bool(
-            self.eval_easy_cut_enabled
+            not time_budget_active
+            and not dynamic_budget_feedback_active
+            and self.eval_easy_cut_enabled
             and not add_root_noise
             and game_count > 1
             and all(value is None for value in budget_overrides)
@@ -3925,37 +5869,89 @@ class MultiGameBatchMCTS:
             remaining,
             root_selection_states=None,
             post_batch_callback=None,
+            post_feedback_callback=None,
+            native_root_pass_update=None,
+            deadline=None,
         ):
             nonlocal game_ptr
-            if native_forest is not None and root_selection_states is not None:
-                native_forest.configure_root_states(root_selection_states)
+            if root_selection_states is not None:
+                if native_root_pass_update is None:
+                    native_forest.configure_root_states(root_selection_states)
+                else:
+                    native_forest.configure_root_pass(native_root_pass_update)
             total_remaining = int(sum(remaining))
             while total_remaining > 0:
+                # A selected batch is always fully evaluated and backed up.
+                # The soft deadline is observed before starting the next batch,
+                # so neither native nor Python virtual losses can be stranded.
+                if deadline is not None and perf_counter() >= deadline:
+                    break
                 # Keep decisions in coarse batches. This preserves central GPU
                 # batching even though roots receive different total budgets.
                 active_count = sum(1 for value in remaining if value > 0)
                 max_remaining_any_game = max(remaining) if remaining else 1
-                slots_per_game = max(1, min(
-                    self.eval_batch_size // max(1, active_count),
-                    max(1, max_remaining_any_game // 4),
-                ))
+                if (
+                    game_count == 1
+                    and self.single_root_batch_cap > 0
+                ):
+                    slots_per_game = min(
+                        max(1, int(self.eval_batch_size)),
+                        self.single_root_batch_cap,
+                        max(1, max_remaining_any_game),
+                    )
+                else:
+                    slots_per_game = max(1, min(
+                        self.eval_batch_size // max(1, active_count),
+                        max(1, max_remaining_any_game // 4),
+                    ))
                 batch_size = min(
                     self.eval_batch_size,
                     total_remaining,
                     slots_per_game * max(1, active_count),
                 )
                 leaf_nodes = []
-                search_paths = []
                 selection_ids = None
                 leaf_game_indices = []
                 scheduled_game_indices = []
                 selected_this_batch = [0] * game_count
+                feedback_windows = [0] * game_count
+                if root_selection_states is not None:
+                    for state_idx, root_state in enumerate(root_selection_states):
+                        if not root_state:
+                            continue
+                        sequence = root_state.get('sequence', ())
+                        progress = max(0, int(root_state.get('_pass_scheduled', 0)))
+                        if not sequence or progress >= len(sequence):
+                            continue
+                        boundaries = root_state.get('_feedback_boundaries', ())
+                        boundary_index = max(
+                            0,
+                            int(root_state.get('_feedback_boundary_index', 0)),
+                        )
+                        while (
+                            boundary_index < len(boundaries)
+                            and int(boundaries[boundary_index]) <= progress
+                        ):
+                            boundary_index += 1
+                        root_state['_feedback_boundary_index'] = boundary_index
+                        if boundary_index < len(boundaries):
+                            feedback_windows[state_idx] = max(
+                                1,
+                                int(boundaries[boundary_index]) - progress,
+                            )
                 selection_node_traversals_this_batch = 0
 
                 selection_t0 = perf_counter() if profile_timing else None
                 for _ in range(batch_size):
                     found = False
                     for _ in range(game_count):
+                        if (
+                            feedback_windows[game_ptr] > 0
+                            and selected_this_batch[game_ptr]
+                            >= feedback_windows[game_ptr]
+                        ):
+                            game_ptr = (game_ptr + 1) % game_count
+                            continue
                         current_root = roots[game_ptr]
                         if (
                             remaining[game_ptr] > 0
@@ -3980,10 +5976,11 @@ class MultiGameBatchMCTS:
                     total_remaining -= 1
                     game_ptr = (game_ptr + 1) % game_count
 
-                if native_forest is not None and scheduled_game_indices:
+                if scheduled_game_indices:
                     leaf_nodes, selection_ids, depths = native_forest.select_batch(
                         scheduled_game_indices
                     )
+                    native_dirty_root_indices.update(scheduled_game_indices)
                     leaf_game_indices.extend(scheduled_game_indices)
                     selection_node_traversals_this_batch = int(
                         depths.sum(dtype=np.int64)
@@ -3993,41 +5990,6 @@ class MultiGameBatchMCTS:
                         'native_tree_selected_leaves',
                         len(scheduled_game_indices),
                     )
-                else:
-                    self._profile_inc(
-                        'python_tree_selected_leaves',
-                        len(scheduled_game_indices),
-                    )
-                    for gs_idx in scheduled_game_indices:
-                        node = roots[gs_idx]
-                        search_path = [node]
-                        node._root_virtual_loss += 1
-
-                        while node.expanded:
-                            root_state = (
-                                root_selection_states[gs_idx]
-                                if root_selection_states is not None
-                                else None
-                            )
-                            if node is roots[gs_idx] and root_state is not None:
-                                node = self._select_root_gumbel(
-                                    node,
-                                    root_state,
-                                    apply_virtual_loss=True,
-                                )
-                            else:
-                                node = self._select_child_gumbel(
-                                    node,
-                                    apply_virtual_loss=True,
-                                )
-                            if node is None:
-                                break
-                            search_path.append(node)
-
-                        search_paths.append(search_path)
-                        selection_node_traversals_this_batch += len(search_path)
-                        leaf_nodes.append(node)
-                        leaf_game_indices.append(gs_idx)
                 if profile_timing:
                     self._profile_add('search_selection_time', perf_counter() - selection_t0)
                 self._profile_inc(
@@ -4038,72 +6000,208 @@ class MultiGameBatchMCTS:
                 if not leaf_nodes:
                     break
 
+                adaptive_leaf_candidates = []
+                if feedback_tracking_active and root_selection_states is not None:
+                    seen_adaptive_candidates = set()
+                    for node, gs_idx in zip(leaf_nodes, leaf_game_indices):
+                        node_id = id(node)
+                        if (
+                            node_id not in seen_adaptive_candidates
+                            and node is not roots[gs_idx]
+                            and node.raw_value is None
+                            and not node.expanded
+                        ):
+                            seen_adaptive_candidates.add(node_id)
+                            adaptive_leaf_candidates.append((node, gs_idx))
+                evaluation_trace = {} if feedback_tracking_active else None
                 values = self._batch_expand_and_evaluate(
                     leaf_nodes,
                     leaf_game_indices,
                     board_histories,
                     root_position_counts,
+                    root_repetition_known,
+                    adaptive_stats=feedback_eval_stats,
+                    evaluation_trace=evaluation_trace,
                 )
+                if adaptive_leaf_candidates:
+                    # Count one new-leaf identity per attributed NN/cache row;
+                    # MCTS duplicates and inference-level dedup rows add none.
+                    sources_by_node = (
+                        evaluation_trace.get('row_sources_by_node', {})
+                        if isinstance(evaluation_trace, dict)
+                        else {}
+                    )
+                    for node, gs_idx in adaptive_leaf_candidates:
+                        source = sources_by_node.get(id(node))
+                        if source not in {'fresh_nn', 'cache_hit', 'exact_terminal'}:
+                            continue
+                        root = roots[gs_idx]
+                        if root is None:
+                            continue
+                        state = root_selection_states[gs_idx]
+                        edge_cache = None
+                        if state is not None:
+                            edge_cache = state.get('_adaptive_root_edge_index_cache')
+                            if edge_cache is None:
+                                edge_cache = {}
+                                state['_adaptive_root_edge_index_cache'] = edge_cache
+                        edge_index = None
+                        if edge_cache is not None:
+                            path_ids = []
+                            current = node
+                            while current is not None and current is not root:
+                                cached_edge = edge_cache.get(id(current))
+                                if cached_edge is not None:
+                                    edge_index = int(cached_edge)
+                                    break
+                                path_ids.append(id(current))
+                                parent = current.parent
+                                if parent is root:
+                                    edge_index = int(current.parent_edge_index)
+                                    break
+                                current = parent
+                            if edge_index is None:
+                                continue
+                            for path_id in path_ids:
+                                edge_cache[path_id] = edge_index
+                        else:
+                            root_edge = node
+                            while root_edge.parent is not None and root_edge.parent is not root:
+                                root_edge = root_edge.parent
+                            if root_edge.parent is not root:
+                                continue
+                            edge_index = int(root_edge.parent_edge_index)
+                        if state is not None and 0 <= edge_index < len(root.edges.moves):
+                            if source in {'fresh_nn', 'cache_hit'}:
+                                _record_adaptive_leaf_id(
+                                    state,
+                                    '_adaptive_fresh_leaf_ids_by_edge',
+                                    len(root.edges.moves),
+                                    edge_index,
+                                    id(node),
+                                )
+                                if search_efficiency_feedback_active:
+                                    source_sets = state.get(
+                                        '_adaptive_leaf_ids_by_source_and_edge'
+                                    )
+                                    if source_sets is not None:
+                                        source_sets[edge_index][source].add(id(node))
+                            else:
+                                _record_adaptive_leaf_id(
+                                    state,
+                                    '_adaptive_exact_leaf_ids_by_edge',
+                                    len(root.edges.moves),
+                                    edge_index,
+                                    id(node),
+                                )
 
                 backprop_t0 = perf_counter() if profile_timing else None
-                if native_forest is not None:
-                    expand_sync_t0 = perf_counter() if profile_timing else None
-                    native_forest.sync_expansions(leaf_nodes)
-                    if profile_timing:
-                        self._profile_add(
-                            'native_tree_expand_sync_time',
-                            perf_counter() - expand_sync_t0,
-                        )
-                    backup_t0 = perf_counter() if profile_timing else None
-                    native_forest.backup_batch(selection_ids, values)
-                    if profile_timing:
-                        self._profile_add(
-                            'native_tree_backup_time',
-                            perf_counter() - backup_t0,
-                        )
-                    self._profile_inc('native_tree_backup_batches')
-                else:
-                    backprop_t0 = perf_counter() if profile_timing else None
-                    for search_path, value in zip(search_paths, values):
-                        self._backpropagate_and_remove_virtual_loss(search_path, value)
+                expand_sync_t0 = perf_counter() if profile_timing else None
+                native_forest.sync_expansions(leaf_nodes)
+                if profile_timing:
+                    self._profile_add(
+                        'native_tree_expand_sync_time',
+                        perf_counter() - expand_sync_t0,
+                    )
+                backup_t0 = perf_counter() if profile_timing else None
+                native_forest.backup_batch(
+                    selection_ids,
+                    values,
+                )
+                if profile_timing:
+                    self._profile_add(
+                        'native_tree_backup_time',
+                        perf_counter() - backup_t0,
+                    )
+                self._profile_inc('native_tree_backup_batches')
                 if profile_timing:
                     self._profile_add(
                         'search_backprop_time',
                         perf_counter() - backprop_t0,
                     )
+                if root_selection_states is not None:
+                    for state_idx, count in enumerate(selected_this_batch):
+                        root_state = root_selection_states[state_idx]
+                        if root_state:
+                            root_state['_pass_scheduled'] = int(
+                                root_state.get('_pass_scheduled', 0)
+                            ) + int(count)
+                feedback_checkpoint_indices = []
+                if post_feedback_callback is not None and root_selection_states is not None:
+                    for state_idx, count in enumerate(selected_this_batch):
+                        root_state = root_selection_states[state_idx]
+                        if count <= 0 or not root_state:
+                            continue
+                        progress = int(root_state.get('_pass_scheduled', 0))
+                        if progress in root_state.get('_feedback_boundaries', ()):
+                            feedback_checkpoint_indices.append(state_idx)
                 if post_batch_callback is not None:
                     _sync_native_roots()
+                elif feedback_checkpoint_indices:
+                    _sync_native_roots(feedback_checkpoint_indices)
+                if post_batch_callback is not None:
                     removed = max(
                         0,
                         int(post_batch_callback(remaining, selected_this_batch) or 0),
                     )
                     total_remaining = max(0, total_remaining - removed)
-            _sync_native_roots()
+                if feedback_checkpoint_indices:
+                    removed = max(
+                        0,
+                        int(post_feedback_callback(feedback_checkpoint_indices, remaining) or 0),
+                    )
+                    total_remaining = max(0, total_remaining - removed)
+            if native_dirty_root_indices:
+                _sync_native_roots(tuple(native_dirty_root_indices))
 
         scout_difficulties = [0.0] * game_count
         # Evaluate every unexpanded root exactly once so priors/raw values exist
         # before assigning the complete Sequential-Halving budget.
         root_setup = [
-            1 if root is not None and not root.expanded else 0
-            for root in roots
+            1
+            if (
+                root is not None
+                and not root.expanded
+                and root_shortcuts[idx] is None
+            )
+            else 0
+            for idx, root in enumerate(roots)
         ]
         if any(root_setup):
             _run_simulation_phase(root_setup)
+        for idx, root in enumerate(roots):
+            if (
+                root is not None
+                and root.expanded
+                and root.edges is not None
+                and initial_child_visits[idx] is None
+            ):
+                # Root expansion is setup, not root-action evidence. Snapshot
+                # zero edge statistics now so both adaptive Q and its evidence
+                # floor count only simulations spent choosing legal moves.
+                initial_child_visits[idx] = root.edges.visit_counts.copy()
+                if feedback_tracking_active:
+                    initial_child_value_sums[idx] = root.edges.value_sums.copy()
 
         if dynamic_budget_active or eval_easy_cut_active:
             scout_difficulties = [_gumbel_prior_difficulty(root) for root in roots]
-        overridden_total = sum(
-            int(value) for value in budget_overrides if value is not None
-        )
         adaptive_indices = [
             idx for idx, value in enumerate(budget_overrides) if value is None
         ]
         if adaptive_indices:
-            requested_total = fixed_simulation_budget * game_count
-            adaptive_total = max(
-                len(adaptive_indices),
-                requested_total - overridden_total,
-            )
+            if dynamic_budget_feedback_active:
+                # Feedback begins with a shared scout pass; the immutable
+                # target-sized pool is released only after that evidence exists.
+                adaptive_total = fixed_simulation_budget * len(adaptive_indices)
+            else:
+                # Preserve the HEAD prior allocator's mixed-override total.
+                overridden_total = sum(
+                    int(value) for value in budget_overrides if value is not None
+                )
+                adaptive_total = max(
+                    len(adaptive_indices),
+                    fixed_simulation_budget * game_count - overridden_total,
+                )
             adaptive_target = float(adaptive_total) / float(len(adaptive_indices))
             if eval_easy_cut_active:
                 adaptive_budgets = _allocate_eval_easy_cut_simulation_budgets(
@@ -4113,6 +6211,15 @@ class MultiGameBatchMCTS:
                     difficulty_threshold=self.eval_easy_cut_difficulty_threshold,
                     chunk=self.eval_easy_cut_chunk,
                 )
+            elif dynamic_budget_feedback_active:
+                scout_budget = min(
+                    int(dynamic_maximum),
+                    max(
+                        int(dynamic_minimum),
+                        (int(fixed_simulation_budget) + 1) // 2,
+                    ),
+                )
+                adaptive_budgets = [scout_budget] * len(adaptive_indices)
             elif dynamic_budget_active:
                 adaptive_budgets = _allocate_dynamic_simulation_budgets(
                     [scout_difficulties[idx] for idx in adaptive_indices],
@@ -4137,6 +6244,31 @@ class MultiGameBatchMCTS:
         for idx, budget_override in enumerate(budget_overrides):
             if budget_override is not None:
                 simulation_budgets[idx] = int(budget_override)
+        prior_dynamic_credit = 0
+        if (
+            dynamic_budget_feedback_active
+            and game_count == 1
+            and explicit_native_tree_keys[0]
+        ):
+            tree_key = native_tree_keys[0]
+            try:
+                prior_dynamic_credit = int(self._dynamic_budget_credits.get(tree_key, 0))
+            except (TypeError, ValueError):
+                prior_dynamic_credit = 0
+            prior_dynamic_credit = max(
+                0,
+                min(dynamic_maximum - dynamic_target, prior_dynamic_credit),
+            )
+            simulation_budgets[0] = min(
+                dynamic_maximum,
+                int(simulation_budgets[0]) + prior_dynamic_credit,
+            )
+        dynamic_budget_initial_budgets = list(simulation_budgets)
+        dynamic_budget_pool_total = (
+            int(fixed_simulation_budget) * len(adaptive_indices)
+            + int(prior_dynamic_credit)
+            if dynamic_budget_feedback_active else 0
+        )
 
         setup_visits = [
             max(0, int(getattr(root, 'visit_count', 0) or 0) - initial_root_visits[idx])
@@ -4183,9 +6315,20 @@ class MultiGameBatchMCTS:
                     ),
                 )
         inherited_visit_credits = [0] * game_count
-        if add_root_noise and self.reuse_tree and self.tree_reuse_visit_credit_enabled:
+        if (
+            add_root_noise
+            and self.reuse_tree
+            and self.tree_reuse_visit_credit_enabled
+            and not dynamic_budget_feedback_active
+        ):
             for idx, budget in enumerate(simulation_budgets):
-                if not root_reused_flags[idx]:
+                if (
+                    not root_reused_flags[idx]
+                    or not _tree_reuse_credit_is_allowed(
+                        self.tree_reuse_visit_credit_enabled,
+                        suppress_tree_reuse_credit[idx],
+                    )
+                ):
                     continue
                 inherited_visit_credits[idx] = _resolve_tree_reuse_visit_credit(
                     budget,
@@ -4193,7 +6336,13 @@ class MultiGameBatchMCTS:
                     quality=tree_reuse_quality[idx]['quality'],
                 )
         action_budgets = [
-            max(
+            (
+                0
+                if root_shortcuts[idx] is not None
+                else max(1, int(simulation_budgets[idx]))
+            )
+            if time_budget_active
+            else max(
                 0,
                 int(simulation_budgets[idx])
                 - int(setup_visits[idx])
@@ -4204,7 +6353,8 @@ class MultiGameBatchMCTS:
         # ``_run_simulation_phase`` consumes its mutable remaining-budget list
         # in place. Preserve the assigned budget for post-search telemetry and
         # Sequential Halving diagnostics before that mutation starts.
-        gumbel_action_budgets = tuple(action_budgets)
+        gumbel_action_budgets = list(action_budgets)
+
         pre_scout_winners = [None] * game_count
         pre_scout_policies = [None] * game_count
         tree_reuse_scout_results = [
@@ -4233,23 +6383,141 @@ class MultiGameBatchMCTS:
             initial = initial_child_visits[idx]
             if initial is None or len(initial) != len(root.edges.moves):
                 initial = np.zeros(len(root.edges.moves), dtype=np.int32)
+            # Feedback starts with a reduced scout quota, but its later
+            # transfers can fund the ordinary target-sized search. Resolve
+            # shortlist width from that nominal target so the scout does not
+            # permanently halve the candidate set before extra work arrives.
+            width_budget = (
+                int(fixed_simulation_budget)
+                if dynamic_budget_feedback_active and budget_overrides[idx] is None
+                else action_budgets[idx]
+            )
             considered = _resolve_gumbel_considered_actions(
                 self.gumbel_max_considered_actions,
                 len(root.edges.moves),
-                action_budgets[idx],
+                width_budget,
             )
-            gumbel_root_states[idx] = {
-                'initial_visits': np.asarray(initial, dtype=np.int32),
-                'gumbel': root_gumbel_noises[idx],
-                'considered_actions': int(considered),
-                'sequence': _gumbel_considered_visit_sequence(
+            pass_budgets = (
+                (
+                    (int(action_budgets[idx]),)
+                    if time_budget_active and action_budgets[idx] > 0
+                    else _gumbel_revisiting_pass_budgets(
+                        action_budgets[idx],
+                        considered,
+                    )
+                )
+                if effective_root_schedule == 'revisiting'
+                else ((int(action_budgets[idx]),) if action_budgets[idx] > 0 else ())
+            )
+            root_sequence = (
+                _gumbel_considered_visit_sequence(considered, pass_budgets[0])
+                if effective_root_schedule == 'revisiting' and pass_budgets
+                else _gumbel_considered_visit_sequence(
                     considered,
                     action_budgets[idx],
+                )
+            )
+            initial_copy = np.asarray(initial, dtype=np.int32).copy()
+            feedback_boundaries = (
+                _gumbel_revisiting_feedback_boundaries(
+                    considered,
+                    action_budgets[idx],
+                )
+                if effective_root_schedule == 'standard'
+                else ()
+            )
+            if dynamic_budget_feedback_active and action_budgets[idx] > 0:
+                # A completed pass is also a valid stability checkpoint once
+                # the halving schedule has reached its final two candidates.
+                if not feedback_boundaries or feedback_boundaries[-1] != int(action_budgets[idx]):
+                    feedback_boundaries = tuple(feedback_boundaries) + (int(action_budgets[idx]),)
+            gumbel_root_states[idx] = {
+                'initial_visits': initial_copy,
+                'pass_initial_visits': initial_copy.copy(),
+                'gumbel': root_gumbel_noises[idx],
+                'considered_actions': int(considered),
+                'sequence': root_sequence,
+                'root_schedule': effective_root_schedule,
+                'q_scale_total_visits': self.gumbel_reuse_q_scale == 'total',
+                'pass_budgets': [int(value) for value in pass_budgets],
+                'pass_considered_actions': [int(considered)] * len(pass_budgets),
+                'pass_index': 0,
+                '_pass_scheduled': 0,
+                '_feedback_boundaries': feedback_boundaries,
+                '_feedback_boundary_index': 0,
+                '_initial_visits_f64': np.asarray(initial_copy, dtype=np.float64),
+                '_pass_initial_visits_f64': np.asarray(initial_copy, dtype=np.float64),
+                '_pass_initial_total': float(initial_copy.sum()),
+                '_adaptive_fresh_leaf_ids_by_edge': (
+                    [set() for _ in root.edges.moves]
+                    if feedback_tracking_active
+                    and root is not None and root.edges is not None
+                    else []
                 ),
+                '_adaptive_leaf_ids_by_source_and_edge': (
+                    [
+                        {'fresh_nn': set(), 'cache_hit': set()}
+                        for _ in root.edges.moves
+                    ]
+                    if search_efficiency_feedback_active
+                    and root is not None and root.edges is not None
+                    else []
+                ),
+                '_adaptive_last_support_counts': {'fresh_nn': 0, 'cache_hit': 0},
+                '_adaptive_last_feedback_visits': 0,
+                '_adaptive_new_fresh_nn_since_feedback': 0,
+                '_adaptive_new_cache_hits_since_feedback': 0,
+                '_adaptive_new_leaf_rate_since_feedback': 0.0,
+                '_adaptive_search_efficiency_applied': False,
+                '_adaptive_search_efficiency_simulations_granted': 0,
+                '_adaptive_exact_leaf_ids_by_edge': (
+                    [set() for _ in root.edges.moves]
+                    if feedback_tracking_active
+                    and root is not None and root.edges is not None
+                    else []
+                ),
+                '_adaptive_last_winner': None,
+                '_adaptive_stable_checkpoints': 0,
+                '_adaptive_q_gap': 0.0,
+                '_adaptive_score_gap': None,
+                '_adaptive_challenger': None,
+                '_adaptive_stop_evidence_checkpoints': 0,
+                '_adaptive_stop_monitor_indices': (),
+                '_adaptive_stop_monitor_visits': (),
+                '_adaptive_stop_checkpoint_deltas': (),
+                '_adaptive_stop_finalist_signature': (),
+                '_adaptive_uncertainty_score': 0.0,
+                '_adaptive_uncertainty_rank': 0.0,
+                '_adaptive_transferred_in': 0,
+                '_adaptive_winner_switches': 0,
+                '_adaptive_fresh_floor': int(dynamic_minimum),
+                '_adaptive_early_stopped': False,
+                '_adaptive_stop_reason': 'budget_exhausted',
             }
+            if feedback_tracking_active:
+                state = gumbel_root_states[idx]
+                state['initial_value_sums'] = np.asarray(
+                    initial_child_value_sums[idx]
+                    if initial_child_value_sums[idx] is not None
+                    else np.zeros_like(initial_copy, dtype=np.float32),
+                    dtype=np.float32,
+                ).copy()
+            if time_budget_active:
+                state = gumbel_root_states[idx]
+                state['_stable_selected_idx'] = self._gumbel_final_action_index(
+                    root,
+                    state,
+                )
+                state['_stable_checkpoint_pass'] = -1
+                state['_stable_checkpoint_visit'] = 0
             if (
-                add_root_noise
+                effective_root_schedule == 'standard'
+                and add_root_noise
                 and root_reused_flags[idx]
+                and _tree_reuse_credit_is_allowed(
+                    self.tree_reuse_visit_credit_enabled,
+                    suppress_tree_reuse_credit[idx],
+                )
                 and action_budgets[idx] > _TREE_REUSE_SCOUT_SIMULATIONS
                 and tree_reuse_quality[idx]['quality'] >= _TREE_REUSE_SCOUT_MIN_TREE_QUALITY
                 and tree_reuse_quality[idx]['candidate_coverage']
@@ -4261,7 +6529,10 @@ class MultiGameBatchMCTS:
                 )
                 pre_scout_policies[idx] = self._gumbel_improved_policy(
                     root,
-                    scale_visit_counts=np.zeros(len(root.edges.moves), dtype=np.float64),
+                    scale_visit_counts=self._gumbel_root_q_scale_visit_counts(
+                        root,
+                        gumbel_root_states[idx],
+                    ),
                 ).copy()
 
         def _apply_ready_tree_reuse_scouts(remaining, selected_this_batch):
@@ -4293,7 +6564,10 @@ class MultiGameBatchMCTS:
                 post_winner = self._gumbel_final_action_index(root, state)
                 post_policy = self._gumbel_improved_policy(
                     root,
-                    scale_visit_counts=fresh_counts,
+                    scale_visit_counts=self._gumbel_root_q_scale_visit_counts(
+                        root,
+                        state,
+                    ),
                 ).copy()
                 policy_js = _policy_jensen_shannon_divergence(pre_policy, post_policy)
                 winner_stable = pre_scout_winners[idx] == post_winner
@@ -4325,24 +6599,894 @@ class MultiGameBatchMCTS:
                 }
             return removed_total
 
-        _run_simulation_phase(
-            action_budgets,
-            gumbel_root_states,
-            post_batch_callback=(
-                _apply_ready_tree_reuse_scouts
-                if any(policy is not None for policy in pre_scout_policies)
-                else None
-            ),
+        reuse_scout_callback = (
+            _apply_ready_tree_reuse_scouts
+            if (
+                not dynamic_budget_feedback_active
+                and
+                effective_root_schedule == 'standard'
+                and any(policy is not None for policy in pre_scout_policies)
+            )
+            else None
         )
+        if time_budget_active:
+            def _record_stable_gumbel_choices(root_indices, _remaining=None):
+                for idx in root_indices:
+                    root = roots[idx]
+                    state = gumbel_root_states[idx]
+                    if root is None or state is None or not root.edges.moves:
+                        continue
+                    selected_idx = self._gumbel_final_action_index(root, state)
+                    if selected_idx is not None:
+                        state['_stable_selected_idx'] = int(selected_idx)
+                        state['_stable_checkpoint_pass'] = int(
+                            state.get('pass_index', 0)
+                        )
+                        state['_stable_checkpoint_visit'] = int(
+                            state.get('_pass_scheduled', 0)
+                        )
 
-        if native_forest is not None:
-            native_sync_t0 = perf_counter() if profile_timing else None
-            native_forest.sync_roots()
-            if profile_timing:
-                self._profile_add(
-                    'native_tree_sync_time',
-                    perf_counter() - native_sync_t0,
+            def _time_feedback_callback(root_indices, remaining=None):
+                _record_stable_gumbel_choices(root_indices, remaining)
+                if search_efficiency_feedback_active:
+                    _adaptive_feedback_callback(
+                        root_indices,
+                        remaining if remaining is not None else [0] * game_count,
+                    )
+
+        def _adaptive_uncertainty_score(root_idx):
+            """One bounded urgency score shared by funding and metadata."""
+            state = gumbel_root_states[root_idx]
+            if state is None:
+                return 0.0
+            leaf_counts = state.get('_adaptive_fresh_leaf_ids_by_edge', ())
+            support = min(
+                (
+                    len(leaf_counts[int(edge)])
+                    for edge in (
+                        state.get('_adaptive_last_winner'),
+                        state.get('_adaptive_challenger'),
+                    )
+                    if edge is not None and int(edge) < len(leaf_counts)
+                ),
+                default=0,
+            )
+            return _dynamic_budget_uncertainty_score(
+                state.get('_adaptive_score_gap'),
+                state.get('_adaptive_q_gap'),
+                state.get('_adaptive_winner_switches', 0),
+                support,
+                state.get('_adaptive_stable_checkpoints', 0),
+                tree_reuse_quality[root_idx]['quality'],
+            )
+
+        def _adaptive_search_efficiency_utility(root_idx):
+            """Estimate useful future evidence from distinct, attributed leaves."""
+            stats = (
+                feedback_eval_stats[root_idx]
+                if feedback_eval_stats is not None
+                and root_idx < len(feedback_eval_stats)
+                else None
+            )
+            state = gumbel_root_states[root_idx]
+            if (
+                stats is None
+                or not bool(stats.get('nn_provenance_complete', False))
+                or state is None
+            ):
+                return None
+            uncertainty = float(_adaptive_uncertainty_score(root_idx))
+            leaf_rate = float(state.get('_adaptive_new_leaf_rate_since_feedback', 0.0))
+            if not math.isfinite(uncertainty) or not math.isfinite(leaf_rate):
+                return None
+            novelty = min(1.0, max(0.0, leaf_rate) * 2.0)
+            utility = max(0.0, min(1.0, uncertainty)) * (0.5 + novelty)
+            state['_adaptive_search_efficiency_utility'] = float(utility)
+            return float(utility)
+
+        def _update_adaptive_leaf_efficiency_evidence(root_idx, root, state):
+            fresh_visits = np.maximum(
+                0.0,
+                root.edges.visit_counts.astype(np.float64)
+                - np.asarray(state['initial_visits'], dtype=np.float64),
+            )
+            source_leaf_sets = state.get(
+                '_adaptive_leaf_ids_by_source_and_edge', ()
+            )
+            support_counts = {
+                source: sum(
+                    len(edge_sets.get(source, ()))
+                    for edge_sets in source_leaf_sets
                 )
+                for source in ('fresh_nn', 'cache_hit')
+            }
+            previous_support = state.get(
+                '_adaptive_last_support_counts', {'fresh_nn': 0, 'cache_hit': 0}
+            )
+            fresh_delta = max(
+                0,
+                int(support_counts['fresh_nn'])
+                - int(previous_support.get('fresh_nn', 0)),
+            )
+            cache_delta = max(
+                0,
+                int(support_counts['cache_hit'])
+                - int(previous_support.get('cache_hit', 0)),
+            )
+            feedback_visits = int(round(float(fresh_visits.sum())))
+            previous_feedback_visits = int(
+                state.get('_adaptive_last_feedback_visits', 0)
+            )
+            feedback_visit_delta = max(1, feedback_visits - previous_feedback_visits)
+            state['_adaptive_new_fresh_nn_since_feedback'] = fresh_delta
+            state['_adaptive_new_cache_hits_since_feedback'] = cache_delta
+            state['_adaptive_new_leaf_rate_since_feedback'] = (
+                fresh_delta + 0.5 * cache_delta
+            ) / float(feedback_visit_delta)
+            state['_adaptive_last_support_counts'] = support_counts
+            state['_adaptive_last_feedback_visits'] = feedback_visits
+            return fresh_visits
+
+        def _adaptive_feedback_callback(root_indices, remaining):
+            """Stop only after completed SH feedback with fresh evidence."""
+            removed_total = 0
+            for idx in root_indices:
+                if (
+                    not feedback_tracking_active
+                    or budget_overrides[idx] is not None
+                    or idx >= len(remaining)
+                ):
+                    continue
+                root = roots[idx]
+                state = gumbel_root_states[idx]
+                if (
+                    root is None
+                    or state is None
+                    or not root.edges.moves
+                    or state.get('_adaptive_early_stopped', False)
+                ):
+                    continue
+                if search_efficiency_feedback_active:
+                    fresh_visits = _update_adaptive_leaf_efficiency_evidence(
+                        idx, root, state
+                    )
+                else:
+                    fresh_visits = np.maximum(
+                        0.0,
+                        root.edges.visit_counts.astype(np.float64)
+                        - np.asarray(state['initial_visits'], dtype=np.float64),
+                    )
+
+                final_counts = _gumbel_final_visit_counts(root, state)
+                eligible, _ = _gumbel_final_action_eligibility(final_counts)
+                if int(eligible.sum()) < 2:
+                    winner = self._gumbel_final_action_index(root, state)
+                    if winner is None:
+                        continue
+                    state['_adaptive_last_winner'] = int(winner)
+                    state['_adaptive_stable_checkpoints'] = 1
+                    continue
+
+                # Final action follows canonical max-visit selection. The
+                # challenger guard inspects every legal edge because the
+                # Gumbel shortlist is rank-based, not a prefix of edge order.
+                # Reuse this completed-Q score vector for both decisions rather
+                # than asking the native final-action kernel to build it first.
+                scale_counts = self._gumbel_root_q_scale_visit_counts(root, state)
+                scores = root.edges.log_base_priors.astype(np.float64, copy=True)
+                scores -= float(np.max(scores))
+                scores += np.asarray(state['gumbel'], dtype=np.float64)
+                scores += self._gumbel_completed_qvalues(
+                    root,
+                    scale_visit_counts=scale_counts,
+                )
+                winner = int(np.argmax(np.where(eligible, scores, -np.inf)))
+                challenger = _adaptive_challenger_index(scores, winner)
+                if challenger is None:
+                    continue
+                score_gap = float(scores[int(winner)] - scores[int(challenger)])
+                state['_adaptive_score_gap'] = score_gap
+                state['_adaptive_challenger'] = int(challenger)
+
+                previous_winner = state.get('_adaptive_last_winner')
+                if previous_winner is not None and previous_winner != int(winner):
+                    state['_adaptive_winner_switches'] = int(
+                        state.get('_adaptive_winner_switches', 0)
+                    ) + 1
+                stable_checkpoints = (
+                    int(state.get('_adaptive_stable_checkpoints', 0)) + 1
+                    if previous_winner == int(winner)
+                    else 1
+                )
+                state['_adaptive_last_winner'] = int(winner)
+                state['_adaptive_stable_checkpoints'] = stable_checkpoints
+
+                initial_sums = np.asarray(
+                    state.get('initial_value_sums', np.zeros_like(fresh_visits)),
+                    dtype=np.float64,
+                )
+                fresh_sums = (
+                    root.edges.value_sums.astype(np.float64) - initial_sums
+                )
+                fresh_q = np.zeros(fresh_visits.size, dtype=np.float64)
+                visited = fresh_visits > 0.0
+                fresh_q[visited] = -fresh_sums[visited] / fresh_visits[visited]
+                q_gap = float(fresh_q[int(winner)] - fresh_q[challenger])
+                state['_adaptive_q_gap'] = q_gap
+                leaf_ids = state.get('_adaptive_fresh_leaf_ids_by_edge', ())
+                winner_leaf_count = (
+                    len(leaf_ids[int(winner)]) if int(winner) < len(leaf_ids) else 0
+                )
+                challenger_leaf_count = (
+                    len(leaf_ids[challenger]) if challenger < len(leaf_ids) else 0
+                )
+                exact_leaf_ids = state.get('_adaptive_exact_leaf_ids_by_edge', ())
+                winner_exact_count = (
+                    len(exact_leaf_ids[int(winner)])
+                    if int(winner) < len(exact_leaf_ids) else 0
+                )
+                challenger_exact_count = (
+                    len(exact_leaf_ids[challenger])
+                    if challenger < len(exact_leaf_ids) else 0
+                )
+                state['_adaptive_winner_fresh_leaf_count'] = int(winner_leaf_count)
+                state['_adaptive_challenger_fresh_leaf_count'] = int(challenger_leaf_count)
+                state['_adaptive_winner_exact_leaf_count'] = int(winner_exact_count)
+                state['_adaptive_challenger_exact_leaf_count'] = int(challenger_exact_count)
+                state['_adaptive_uncertainty_score'] = _adaptive_uncertainty_score(idx)
+                quality = float(tree_reuse_quality[idx]['quality'])
+                base_floor = min(
+                    dynamic_target,
+                    dynamic_minimum
+                    + int(round(
+                        (1.0 - quality)
+                        * min(
+                            _DYNAMIC_BUDGET_REUSE_FRESH_FLOOR_BONUS,
+                            max(0, dynamic_target - dynamic_minimum),
+                        )
+                    )) if root_reused_flags[idx] else dynamic_minimum,
+                )
+                state['_adaptive_fresh_floor'] = int(base_floor)
+                action_visits = int(round(float(fresh_visits.sum())))
+                legacy_ready = bool(
+                    dynamic_budget_feedback_active
+                    and action_visits >= int(base_floor)
+                    and stable_checkpoints >= 2
+                    and score_gap >= 0.0
+                    and (
+                        winner_leaf_count >= _DYNAMIC_BUDGET_MIN_FRESH_LEAVES_PER_FINALIST
+                        or winner_exact_count > 0
+                    )
+                    and (
+                        challenger_leaf_count >= _DYNAMIC_BUDGET_MIN_FRESH_LEAVES_PER_FINALIST
+                        or challenger_exact_count > 0
+                    )
+                )
+
+                monitor_indices = _adaptive_stop_monitor_indices(
+                    scores,
+                    final_counts,
+                    winner,
+                    challenger,
+                )
+                checkpoint = _adaptive_stop_checkpoint_evidence(
+                    fresh_visits,
+                    monitor_indices,
+                    winner,
+                    challenger,
+                    state,
+                )
+                checkpoint_deltas = checkpoint['checkpoint_deltas']
+                finalist_signature = checkpoint['finalist_signature']
+                new_finalist_evidence = checkpoint['has_new_evidence']
+                state['_adaptive_stop_evidence_checkpoints'] = checkpoint[
+                    'stable_checkpoints'
+                ]
+                state['_adaptive_stop_checkpoint_fresh_visits'] = checkpoint[
+                    'fresh_visits_snapshot'
+                ]
+                state['_adaptive_stop_finalist_signature'] = finalist_signature
+                state['_adaptive_stop_monitor_indices'] = tuple(
+                    int(value) for value in monitor_indices
+                )
+                state['_adaptive_stop_monitor_visits'] = tuple(
+                    int(round(float(fresh_visits[index])))
+                    for index in monitor_indices
+                )
+                state['_adaptive_stop_checkpoint_deltas'] = tuple(
+                    int(round(float(checkpoint_deltas[index])))
+                    for index in monitor_indices
+                )
+
+                stop_evidence = {
+                    'legacy_ready': legacy_ready,
+                    'q_gap': q_gap,
+                    'target_budget': max(1, int(math.ceil(float(dynamic_target)))),
+                    'legacy_fresh_floor': int(base_floor),
+                    'fresh_visits': fresh_visits,
+                    'monitor_indices': monitor_indices,
+                    'new_fresh_finalist_evidence': new_finalist_evidence,
+                }
+                if self._adaptive_stop_decision(stop_evidence, state):
+                    state['_adaptive_early_stopped'] = True
+                    state['_adaptive_stop_reason'] = state.get(
+                        '_adaptive_stop_decision_reason',
+                        'stable_gumbel_winner_q_gap',
+                    )
+                    removed = max(0, int(remaining[idx]))
+                    remaining[idx] = 0
+                    removed_total += removed
+            return removed_total
+
+        def _run_adaptive_extension_passes():
+            """Spend the fixed feedback pool in uncertainty-ranked SH passes."""
+            if not dynamic_budget_feedback_active or time_budget_active:
+                return
+
+            def _actual_fresh(root_idx):
+                root = roots[root_idx]
+                if root is None:
+                    return 0
+                return max(
+                    0,
+                    int(getattr(root, 'visit_count', 0) or 0)
+                    - int(initial_root_visits[root_idx]),
+                )
+
+            # This is a hard ledger: root setup and all later passes consume
+            # the same per-call target pool. A donor's unused allocation can
+            # therefore be transferred only once.
+            original_pool = int(dynamic_budget_pool_total)
+            minimum_pass = min(
+                (
+                    max(
+                        1,
+                        int(state.get('considered_actions', 1))
+                        * int(math.ceil(math.log2(max(2, int(state.get('considered_actions', 1)))))),
+                    )
+                    for idx in adaptive_indices
+                    if (state := gumbel_root_states[idx]) is not None
+                ),
+                default=1,
+            )
+            max_extension_rounds = max(1, original_pool // minimum_pass + 1)
+            for _ in range(max_extension_rounds):
+                pool = max(
+                    0,
+                    int(original_pool)
+                    - sum(
+                        _actual_fresh(idx)
+                        for idx in adaptive_indices
+                    ),
+                )
+                if pool <= 0:
+                    break
+                candidates = [
+                    idx for idx in adaptive_indices
+                    if (
+                        gumbel_root_states[idx] is not None
+                        and root_shortcuts[idx] is None
+                        and roots[idx] is not None
+                        and roots[idx].edges is not None
+                        and roots[idx].edges.moves
+                        and len(roots[idx].edges.moves) > 1
+                        and not gumbel_root_states[idx].get('_adaptive_early_stopped', False)
+                        and simulation_budgets[idx] < dynamic_maximum
+                    )
+                ]
+                if not candidates:
+                    break
+
+                for idx in candidates:
+                    gumbel_root_states[idx]['_adaptive_uncertainty_score'] = (
+                        _adaptive_uncertainty_score(idx)
+                    )
+                # Every observed signal contributes to the same bounded
+                # priority. Prior difficulty only breaks exact score ties.
+                candidates.sort(
+                    key=lambda idx: (
+                        -float(gumbel_root_states[idx]['_adaptive_uncertainty_score']),
+                        -float(scout_difficulties[idx]),
+                        idx,
+                    )
+                )
+                for rank, idx in enumerate(candidates):
+                    gumbel_root_states[idx]['_adaptive_uncertainty_rank'] = (
+                        float(len(candidates) - rank) / float(len(candidates))
+                    )
+                pass_costs = {}
+                capacities = {}
+                for idx in candidates:
+                    state = gumbel_root_states[idx]
+                    considered = max(1, int(state.get('considered_actions', 1)))
+                    pass_costs[idx] = max(
+                        1,
+                        considered * int(math.ceil(math.log2(considered)))
+                        if considered > 1 else 1,
+                    )
+                    capacities[idx] = max(
+                        0,
+                        int(dynamic_maximum) - int(simulation_budgets[idx]),
+                    )
+                grants = None
+                if search_efficiency_feedback_active:
+                    utilities = [
+                        _adaptive_search_efficiency_utility(idx)
+                        for idx in candidates
+                    ]
+                    grants = _allocate_search_efficiency_pass_grants(
+                        candidates,
+                        utilities,
+                        [pass_costs[idx] for idx in candidates],
+                        [capacities[idx] for idx in candidates],
+                        pool,
+                        legacy_order=candidates,
+                    )
+                    used_efficiency_allocator = grants is not None
+                    if not used_efficiency_allocator:
+                        search_efficiency_feedback_reason = (
+                            'provenance_incomplete_legacy_fallback'
+                        )
+                    elif grants:
+                        for idx in grants:
+                            gumbel_root_states[idx][
+                                '_adaptive_search_efficiency_applied'
+                            ] = True
+                    else:
+                        search_efficiency_feedback_reason = 'no_complete_sh_pass_granted'
+                else:
+                    used_efficiency_allocator = False
+                if grants is None:
+                    # Missing provenance falls back to the exact uncertainty-
+                    # ranked one-pass allocator used before E was enabled.
+                    grants = {}
+                    available = int(pool)
+                    for idx in candidates:
+                        pass_cost = pass_costs[idx]
+                        if available < pass_cost or capacities[idx] < pass_cost:
+                            continue
+                        grants[idx] = pass_cost
+                        available -= pass_cost
+                if not grants:
+                    break
+
+                pass_remaining = [0] * game_count
+                for idx, grant in grants.items():
+                    root = roots[idx]
+                    state = gumbel_root_states[idx]
+                    # One funded chunk remains a single balanced Revisiting
+                    # sequence; its full length avoids tiny NN batches between
+                    # separately scheduled SH pass units.
+                    considered = max(1, int(state['considered_actions']))
+                    pass_initial = np.asarray(
+                        root.edges.visit_counts,
+                        dtype=np.int32,
+                    ).copy()
+                    state['pass_initial_visits'] = pass_initial
+                    state['_pass_initial_visits_f64'] = np.asarray(
+                        pass_initial,
+                        dtype=np.float64,
+                    )
+                    state['_pass_initial_total'] = float(pass_initial.sum())
+                    state['considered_actions'] = int(considered)
+                    state.setdefault('pass_considered_actions', []).append(int(considered))
+                    state['pass_budgets'].append(int(grant))
+                    state['pass_index'] = len(state['pass_budgets']) - 1
+                    state['_pass_scheduled'] = 0
+                    state['sequence'] = _gumbel_considered_visit_sequence(
+                        considered,
+                        grant,
+                    )
+                    boundaries = _gumbel_revisiting_feedback_boundaries(
+                        considered,
+                        grant,
+                    )
+                    if not boundaries or boundaries[-1] != grant:
+                        boundaries = tuple(boundaries) + (grant,)
+                    state['_feedback_boundaries'] = boundaries
+                    state['_feedback_boundary_index'] = 0
+                    simulation_budgets[idx] += int(grant)
+                    gumbel_action_budgets[idx] += int(grant)
+                    state['_adaptive_transferred_in'] = int(
+                        state.get('_adaptive_transferred_in', 0)
+                    ) + int(grant)
+                    if state.get('_adaptive_search_efficiency_applied', False):
+                        state['_adaptive_search_efficiency_simulations_granted'] = int(
+                            state.get('_adaptive_search_efficiency_simulations_granted', 0)
+                        ) + int(grant)
+                    pass_remaining[idx] = int(grant)
+
+                _run_simulation_phase(
+                    pass_remaining,
+                    gumbel_root_states,
+                    post_feedback_callback=_adaptive_feedback_callback,
+                    native_root_pass_update=[
+                        gumbel_root_states[idx]
+                        if idx in grants else None
+                        for idx in range(game_count)
+                    ],
+                )
+                progressed = 0
+                for idx, grant in grants.items():
+                    state = gumbel_root_states[idx]
+                    actual = max(0, int(state.get('_pass_scheduled', 0)))
+                    state.setdefault('pass_actual_visits', []).append(actual)
+                    if actual < len(state['sequence']):
+                        state['sequence'] = state['sequence'][:actual]
+                    progressed += actual
+                if progressed <= 0:
+                    break
+
+        if time_budget_active:
+            time_pass_index = 0
+            time_next_pass_budgets = list(gumbel_action_budgets)
+            if search_efficiency_feedback_active:
+                for idx, state in enumerate(gumbel_root_states):
+                    if (
+                        state is None
+                        or roots[idx] is None
+                        or root_shortcuts[idx] is not None
+                    ):
+                        continue
+                    considered = max(1, int(state.get('considered_actions', 1)))
+                    pass_cost = max(
+                        1,
+                        considered * int(math.ceil(math.log2(considered)))
+                        if considered > 1 else 1,
+                    )
+                    baseline = int(time_next_pass_budgets[idx])
+                    if baseline < pass_cost or baseline % pass_cost:
+                        search_efficiency_feedback_active = False
+                        search_efficiency_feedback_reason = (
+                            'baseline_cannot_fund_complete_sh_pass'
+                        )
+                        break
+            while True:
+                if perf_counter() >= time_deadline:
+                    budget_stop_reason = (
+                        'deadline_after_root_setup'
+                        if time_pass_index == 0
+                        else 'deadline'
+                    )
+                    break
+                if not any(int(value) > 0 for value in time_next_pass_budgets):
+                    if search_efficiency_feedback_reason == 'forecast_exhausted':
+                        budget_stop_reason = 'search_efficiency_forecast_exhausted'
+                    else:
+                        budget_stop_reason = 'no_complete_sh_pass_forecast'
+                    break
+
+                pass_remaining = [0] * game_count
+                pass_budgets = [0] * game_count
+                for idx, (root, state) in enumerate(zip(roots, gumbel_root_states)):
+                    if (
+                        state is None
+                        or root is None
+                        or root_shortcuts[idx] is not None
+                        or not root.edges.moves
+                    ):
+                        continue
+                    pass_budget = max(0, int(time_next_pass_budgets[idx]))
+                    if pass_budget <= 0:
+                        continue
+                    pass_budgets[idx] = pass_budget
+                    pass_remaining[idx] = pass_budget
+                    if time_pass_index > 0:
+                        pass_initial = np.asarray(
+                            root.edges.visit_counts,
+                            dtype=np.int32,
+                        ).copy()
+                        state['pass_initial_visits'] = pass_initial
+                        state['_pass_initial_visits_f64'] = np.asarray(
+                            pass_initial,
+                            dtype=np.float64,
+                        )
+                        state['_pass_initial_total'] = float(pass_initial.sum())
+                        state['pass_budgets'].append(pass_budget)
+                        state.setdefault('pass_considered_actions', []).append(
+                            int(state['considered_actions'])
+                        )
+                    state['pass_index'] = int(time_pass_index)
+                    state['_pass_scheduled'] = 0
+                    state['sequence'] = _gumbel_considered_visit_sequence(
+                        state['considered_actions'],
+                        pass_budget,
+                    )
+                    state['_feedback_boundaries'] = (
+                        _gumbel_revisiting_feedback_boundaries(
+                            state['considered_actions'],
+                            pass_budget,
+                        )
+                    )
+                    state['_feedback_boundary_index'] = 0
+
+                if not any(pass_remaining):
+                    budget_stop_reason = 'no_searchable_root'
+                    break
+                time_cycle_started = perf_counter()
+                _run_simulation_phase(
+                    pass_remaining,
+                    gumbel_root_states,
+                    post_feedback_callback=_time_feedback_callback,
+                    native_root_pass_update=(
+                        [
+                            state if (
+                                state is not None
+                                and int(state.get('pass_index', 0)) == time_pass_index
+                                and time_pass_index > 0
+                            ) else None
+                            for state in gumbel_root_states
+                        ]
+                        if time_pass_index > 0 else None
+                    ),
+                    deadline=time_deadline,
+                )
+                completed_any = False
+                incomplete = False
+                for idx, state in enumerate(gumbel_root_states):
+                    if state is None or pass_budgets[idx] <= 0:
+                        continue
+                    actual = max(0, int(state.get('_pass_scheduled', 0)))
+                    state.setdefault('pass_actual_visits', []).append(actual)
+                    if actual >= pass_budgets[idx]:
+                        completed_any = True
+                        _record_stable_gumbel_choices((idx,))
+                    else:
+                        incomplete = True
+                        state['sequence'] = state['sequence'][:actual]
+                if incomplete:
+                    budget_stop_reason = (
+                        'deadline' if perf_counter() >= time_deadline else 'no_search_progress'
+                    )
+                    break
+                if not completed_any:
+                    budget_stop_reason = 'no_search_progress'
+                    break
+                time_pass_index += 1
+                if search_efficiency_feedback_active:
+                    elapsed_cycle = max(1e-9, perf_counter() - time_cycle_started)
+                    remaining_time = max(0.0, float(time_deadline - perf_counter()))
+                    completed_simulations = sum(
+                        int(state.get('pass_actual_visits', [0])[-1])
+                        for state, budget in zip(gumbel_root_states, pass_budgets)
+                        if state is not None and budget > 0
+                    )
+                    predicted_pool = int(
+                        remaining_time
+                        * float(completed_simulations)
+                        / elapsed_cycle
+                        * 0.75
+                    )
+                    eligible = [
+                        idx for idx, (root, state) in enumerate(
+                            zip(roots, gumbel_root_states)
+                        )
+                        if (
+                            state is not None
+                            and root is not None
+                            and root_shortcuts[idx] is None
+                            and len(root.edges.moves) > 1
+                        )
+                    ]
+                    if not eligible or predicted_pool <= 0:
+                        time_next_pass_budgets = [0] * game_count
+                        search_efficiency_feedback_reason = 'forecast_exhausted'
+                        budget_stop_reason = 'search_efficiency_forecast_exhausted'
+                        continue
+                    pass_costs = []
+                    capacities = []
+                    utilities = []
+                    for idx in eligible:
+                        state = gumbel_root_states[idx]
+                        considered = max(1, int(state.get('considered_actions', 1)))
+                        pass_cost = max(
+                            1,
+                            considered * int(math.ceil(math.log2(considered)))
+                            if considered > 1 else 1,
+                        )
+                        pass_costs.append(pass_cost)
+                        capacities.append(
+                            min(
+                                2 * max(1, int(gumbel_action_budgets[idx])),
+                                2 * max(1, int(pass_budgets[idx])),
+                            )
+                        )
+                        utilities.append(_adaptive_search_efficiency_utility(idx))
+                    forecast_grants = _allocate_search_efficiency_pass_grants(
+                        eligible,
+                        utilities,
+                        pass_costs,
+                        capacities,
+                        predicted_pool,
+                        legacy_order=sorted(
+                            eligible,
+                            key=lambda idx: (
+                                -float(_adaptive_uncertainty_score(idx)),
+                                -float(scout_difficulties[idx]),
+                                idx,
+                            ),
+                        ),
+                    )
+                    if forecast_grants is None:
+                        # Incomplete inference provenance keeps the prior timed
+                        # schedule, including its deadline-controlled fallback.
+                        time_next_pass_budgets = list(gumbel_action_budgets)
+                        search_efficiency_feedback_reason = (
+                            'provenance_incomplete_legacy_fallback'
+                        )
+                    elif not forecast_grants:
+                        time_next_pass_budgets = [0] * game_count
+                        search_efficiency_feedback_reason = 'forecast_exhausted'
+                        budget_stop_reason = 'search_efficiency_forecast_exhausted'
+                    else:
+                        time_next_pass_budgets = [0] * game_count
+                        for idx, grant in forecast_grants.items():
+                            time_next_pass_budgets[idx] = int(grant)
+                            gumbel_root_states[idx][
+                                '_adaptive_search_efficiency_applied'
+                            ] = True
+                            gumbel_root_states[idx][
+                                '_adaptive_search_efficiency_simulations_granted'
+                            ] = int(
+                                gumbel_root_states[idx].get(
+                                    '_adaptive_search_efficiency_simulations_granted', 0
+                                )
+                            ) + int(grant)
+        elif effective_root_schedule == 'revisiting':
+            max_pass_count = max(
+                (len(state['pass_budgets']) for state in gumbel_root_states if state),
+                default=0,
+            )
+            for pass_index in range(max_pass_count):
+                pass_remaining = [0] * game_count
+                for idx, (root, state) in enumerate(zip(roots, gumbel_root_states)):
+                    if (
+                        state is None
+                        or state.get('_adaptive_early_stopped', False)
+                        or pass_index >= len(state['pass_budgets'])
+                    ):
+                        continue
+                    pass_budget = int(state['pass_budgets'][pass_index])
+                    pass_remaining[idx] = pass_budget
+                    if pass_index > 0:
+                        pass_initial = np.asarray(
+                            root.edges.visit_counts,
+                            dtype=np.int32,
+                        ).copy()
+                        state['pass_initial_visits'] = pass_initial
+                        state['_pass_initial_visits_f64'] = np.asarray(
+                            pass_initial,
+                            dtype=np.float64,
+                        )
+                        state['_pass_initial_total'] = float(pass_initial.sum())
+                    state['pass_index'] = int(pass_index)
+                    state['_pass_scheduled'] = 0
+                    state['sequence'] = _gumbel_considered_visit_sequence(
+                        state['considered_actions'],
+                        pass_budget,
+                    )
+                    state['_feedback_boundaries'] = (
+                        _gumbel_revisiting_feedback_boundaries(
+                            state['considered_actions'],
+                            pass_budget,
+                        )
+                    )
+                    if feedback_tracking_active and (
+                        not state['_feedback_boundaries']
+                        or state['_feedback_boundaries'][-1] != pass_budget
+                    ):
+                        state['_feedback_boundaries'] = tuple(
+                            state['_feedback_boundaries']
+                        ) + (pass_budget,)
+                    state['_feedback_boundary_index'] = 0
+
+                _run_simulation_phase(
+                    pass_remaining,
+                    gumbel_root_states,
+                    post_batch_callback=reuse_scout_callback,
+                    post_feedback_callback=(
+                        _adaptive_feedback_callback
+                        if dynamic_budget_feedback_active else None
+                    ),
+                    native_root_pass_update=(
+                        [
+                            state if (
+                                state is not None
+                                and int(state.get('pass_index', 0)) == pass_index
+                                and pass_index > 0
+                            ) else None
+                            for state in gumbel_root_states
+                        ]
+                        if pass_index > 0 else None
+                    ),
+                )
+                for state in gumbel_root_states:
+                    if (
+                        state is not None
+                        and state.get('root_schedule') == 'revisiting'
+                        and state.get('pass_index') == pass_index
+                    ):
+                        actual = max(0, int(state.get('_pass_scheduled', 0)))
+                        state.setdefault('pass_actual_visits', []).append(actual)
+                        if actual < len(state['sequence']):
+                            state['sequence'] = state['sequence'][:actual]
+            _run_adaptive_extension_passes()
+        else:
+            _run_simulation_phase(
+                action_budgets,
+                gumbel_root_states,
+                post_batch_callback=reuse_scout_callback,
+                post_feedback_callback=(
+                    _adaptive_feedback_callback
+                    if dynamic_budget_feedback_active else None
+                ),
+            )
+            for idx, state in enumerate(gumbel_root_states):
+                if state is None:
+                    continue
+                root = roots[idx]
+                if root is None:
+                    actual = 0
+                else:
+                    fresh = np.maximum(
+                        0.0,
+                        root.edges.visit_counts.astype(np.float64)
+                        - np.asarray(state['initial_visits'], dtype=np.float64),
+                    )
+                    actual = int(round(float(fresh.sum())))
+                state['pass_actual_visits'] = [actual]
+            _run_adaptive_extension_passes()
+
+        if dynamic_budget_feedback_active:
+            for state in gumbel_root_states:
+                if state is None:
+                    continue
+                completed_passes = len(state.get('pass_actual_visits', ()))
+                state['pass_budgets'] = state.get('pass_budgets', [])[:completed_passes]
+                state['pass_considered_actions'] = state.get(
+                    'pass_considered_actions', []
+                )[:completed_passes]
+
+        native_sync_t0 = perf_counter() if profile_timing else None
+        native_forest.sync_roots()
+        if profile_timing:
+            self._profile_add(
+                'native_tree_sync_time',
+                perf_counter() - native_sync_t0,
+            )
+
+        if (
+            dynamic_budget_feedback_active
+            and game_count == 1
+            and explicit_native_tree_keys[0]
+            and evaluation_generation is not None
+            and gumbel_root_states[0] is not None
+        ):
+            tree_key = native_tree_keys[0]
+            root = roots[0]
+            fresh_used = max(
+                0,
+                int(getattr(root, 'visit_count', 0) or 0)
+                - int(initial_root_visits[0]),
+            ) if root is not None else 0
+            earned = 0
+            if gumbel_root_states[0].get('_adaptive_early_stopped', False):
+                earned = min(
+                    max(0, dynamic_maximum - dynamic_target),
+                    max(
+                        0,
+                        int(dynamic_target)
+                        + int(prior_dynamic_credit)
+                        - int(fresh_used),
+                    ),
+                )
+            if earned > 0:
+                self._dynamic_budget_credits[tree_key] = int(earned)
+                self._dynamic_budget_credits.move_to_end(tree_key)
+                while len(self._dynamic_budget_credits) > _DYNAMIC_BUDGET_CREDIT_KEYS:
+                    self._dynamic_budget_credits.popitem(last=False)
+            else:
+                self._dynamic_budget_credits.pop(tree_key, None)
 
         # Sync roots back to caller-provided state containers.
         for idx, gs in enumerate(game_states):
@@ -4355,18 +7499,397 @@ class MultiGameBatchMCTS:
                 if len(gs) > 2:
                     gs[2] = bool(root_synced_flags[idx])
 
+        dynamic_budget_pool_used = (
+            sum(
+                max(
+                    0,
+                    int(getattr(roots[idx], 'visit_count', 0) or 0)
+                    - int(initial_root_visits[idx]),
+                )
+                for idx in adaptive_indices
+                if roots[idx] is not None
+            )
+            if dynamic_budget_feedback_active else 0
+        )
+        dynamic_budget_pool_unused = max(
+            0,
+            int(dynamic_budget_pool_total) - int(dynamic_budget_pool_used),
+        )
+
         result = []
         search_metadata = []
         metadata_t0 = perf_counter() if profile_timing else None
         for idx, root in enumerate(roots):
+            fresh_used = max(
+                0,
+                int(getattr(root, 'visit_count', 0) or 0)
+                - int(initial_root_visits[idx]),
+            ) if root is not None else 0
+            feedback_stats = (
+                feedback_eval_stats[idx]
+                if feedback_eval_stats is not None
+                and idx < len(feedback_eval_stats)
+                else None
+            )
+            feedback_state = gumbel_root_states[idx]
+            basic_metadata = {
+                'mcts_algorithm': self.mcts_algorithm,
+                'simulations_used': int(fresh_used + inherited_visit_credits[idx]),
+                'fresh_simulations_used': int(fresh_used),
+                'actual_fresh_simulations': int(fresh_used),
+                'simulation_budget': int(simulation_budgets[idx]),
+                'simulation_planning_quantum': (
+                    int(fixed_simulation_budget) if time_budget_active else None
+                ),
+                'budget_mode': effective_budget_mode,
+                'requested_time_limit_seconds': requested_time_limit,
+                'elapsed_time_seconds': float(perf_counter() - search_t0),
+                'budget_stop_reason': budget_stop_reason,
+                'search_diagnostics_included': bool(include_diagnostics),
+                'gumbel_configured_root_schedule': self.gumbel_root_schedule,
+                'gumbel_effective_root_schedule': effective_root_schedule,
+                'dynamic_budget_enabled': bool(
+                    dynamic_budget_active and budget_overrides[idx] is None
+                ),
+                'dynamic_budget_strategy': self.dynamic_budget_strategy,
+                'search_context': self.search_context,
+                'search_efficiency_feedback_enabled': bool(
+                    self.search_efficiency_feedback_enabled
+                ),
+                'search_efficiency_feedback_active': bool(
+                    search_efficiency_feedback_active
+                    and feedback_state is not None
+                    and feedback_state.get('_adaptive_search_efficiency_applied', False)
+                    and budget_overrides[idx] is None
+                ),
+                'search_efficiency_feedback_reason': (
+                    (
+                        'active'
+                        if feedback_state is not None
+                        and feedback_state.get('_adaptive_search_efficiency_applied', False)
+                        else (
+                            'no_weighted_pass_granted'
+                            if search_efficiency_feedback_reason == 'active'
+                            else search_efficiency_feedback_reason
+                        )
+                    )
+                    if budget_overrides[idx] is None
+                    else 'simulation_budget_overridden'
+                ),
+                'search_efficiency_feedback_utility': (
+                    float(feedback_state['_adaptive_search_efficiency_utility'])
+                    if feedback_state is not None
+                    and '_adaptive_search_efficiency_utility' in feedback_state
+                    else None
+                ),
+                'search_efficiency_feedback_simulations_granted': (
+                    int(
+                        feedback_state.get(
+                            '_adaptive_search_efficiency_simulations_granted', 0
+                        )
+                    )
+                    if feedback_state is not None else None
+                ),
+                'search_efficiency_new_fresh_nn_leaves': (
+                    int(feedback_state.get('_adaptive_new_fresh_nn_since_feedback', 0))
+                    if feedback_state is not None else None
+                ),
+                'search_efficiency_new_cache_leaves': (
+                    int(feedback_state.get('_adaptive_new_cache_hits_since_feedback', 0))
+                    if feedback_state is not None else None
+                ),
+                'dynamic_budget_initial_budget': (
+                    int(dynamic_budget_initial_budgets[idx])
+                    if dynamic_budget_feedback_active
+                    and budget_overrides[idx] is None else None
+                ),
+                'dynamic_budget_transferred_in': (
+                    int(feedback_state.get('_adaptive_transferred_in', 0))
+                    if dynamic_budget_feedback_active and feedback_state is not None
+                    else 0
+                ),
+                'dynamic_budget_extra_simulations_used': (
+                    max(
+                        0,
+                        int(fresh_used)
+                        - int(dynamic_budget_initial_budgets[idx]),
+                    )
+                    if dynamic_budget_feedback_active
+                    and budget_overrides[idx] is None else 0
+                ),
+                'dynamic_budget_saved_simulations': (
+                    max(0, int(simulation_budgets[idx]) - int(fresh_used))
+                    if dynamic_budget_feedback_active
+                    and budget_overrides[idx] is None else 0
+                ),
+                'dynamic_budget_pool_total': (
+                    int(dynamic_budget_pool_total)
+                    if dynamic_budget_feedback_active
+                    and budget_overrides[idx] is None else 0
+                ),
+                'dynamic_budget_pool_used': (
+                    int(dynamic_budget_pool_used)
+                    if dynamic_budget_feedback_active
+                    and budget_overrides[idx] is None else 0
+                ),
+                'dynamic_budget_pool_unused': (
+                    int(dynamic_budget_pool_unused)
+                    if dynamic_budget_feedback_active
+                    and budget_overrides[idx] is None else 0
+                ),
+                'dynamic_budget_pool_overrun': (
+                    max(
+                        0,
+                        int(dynamic_budget_pool_used)
+                        - int(dynamic_budget_pool_total),
+                    )
+                    if dynamic_budget_feedback_active
+                    and budget_overrides[idx] is None else 0
+                ),
+                'dynamic_budget_spent_credit': (
+                    min(
+                        int(prior_dynamic_credit),
+                        max(0, int(fresh_used) - int(fixed_simulation_budget)),
+                    )
+                    if dynamic_budget_feedback_active
+                    and game_count == 1
+                    and explicit_native_tree_keys[idx] else 0
+                ),
+                'nn_fresh_evaluations': (
+                    _provenance_count_or_none(
+                        feedback_stats,
+                        'nn_fresh_evaluations',
+                    )
+                ),
+                'nn_cache_hits': (
+                    _provenance_count_or_none(feedback_stats, 'nn_cache_hits')
+                ),
+                'nn_deduplicated_evaluations': (
+                    _provenance_count_or_none(
+                        feedback_stats,
+                        'nn_deduplicated_evaluations',
+                    )
+                ),
+                'nn_unknown_rows': (
+                    int(feedback_stats['nn_unknown_rows'])
+                    if feedback_stats is not None else None
+                ),
+                'nn_provenance_complete': (
+                    bool(feedback_stats['nn_provenance_complete'])
+                    if feedback_stats is not None else False
+                ),
+                'mcts_duplicate_leaf_selections': (
+                    int(feedback_stats['mcts_duplicate_leaf_selections'])
+                    if feedback_stats is not None else None
+                ),
+                'inherited_leaf_evaluations': (
+                    int(feedback_stats['inherited_leaf_evaluations'])
+                    if feedback_stats is not None else None
+                ),
+                'exact_leaf_evaluations': (
+                    int(feedback_stats['exact_leaf_evaluations'])
+                    if feedback_stats is not None else None
+                ),
+                'dynamic_budget_uncertainty_score': (
+                    float(feedback_state.get('_adaptive_uncertainty_score', 0.0))
+                    if dynamic_budget_feedback_active and feedback_state is not None
+                    else None
+                ),
+                'dynamic_budget_uncertainty_rank': (
+                    float(feedback_state.get('_adaptive_uncertainty_rank', 0.0))
+                    if dynamic_budget_feedback_active and feedback_state is not None
+                    else None
+                ),
+                'dynamic_budget_minimum': (
+                    int(dynamic_minimum) if dynamic_budget_active else None
+                ),
+                'dynamic_budget_target': (
+                    int(dynamic_target) if dynamic_budget_active else None
+                ),
+                'dynamic_budget_maximum': (
+                    int(dynamic_maximum) if dynamic_budget_active else None
+                ),
+                'dynamic_budget_early_stopped': bool(
+                    gumbel_root_states[idx].get('_adaptive_early_stopped', False)
+                    if gumbel_root_states[idx] is not None else False
+                ),
+                'dynamic_budget_stop_reason': (
+                    gumbel_root_states[idx].get('_adaptive_stop_reason', 'budget_exhausted')
+                    if dynamic_budget_feedback_active and gumbel_root_states[idx] is not None
+                    else 'fixed_override'
+                    if budget_overrides[idx] is not None
+                    else 'prior_allocation_complete'
+                    if dynamic_budget_active
+                    else 'disabled'
+                ),
+                'dynamic_budget_q_gap': (
+                    float(gumbel_root_states[idx].get('_adaptive_q_gap', 0.0))
+                    if dynamic_budget_feedback_active
+                    and gumbel_root_states[idx] is not None else None
+                ),
+                'dynamic_budget_score_gap': (
+                    gumbel_root_states[idx].get('_adaptive_score_gap')
+                    if dynamic_budget_feedback_active
+                    and gumbel_root_states[idx] is not None else None
+                ),
+                'dynamic_budget_stable_checkpoints': (
+                    int(gumbel_root_states[idx].get('_adaptive_stable_checkpoints', 0))
+                    if dynamic_budget_feedback_active
+                    and gumbel_root_states[idx] is not None else None
+                ),
+                'dynamic_budget_stop_evidence_checkpoints': (
+                    int(gumbel_root_states[idx].get(
+                        '_adaptive_stop_evidence_checkpoints', 0
+                    ))
+                    if dynamic_budget_feedback_active
+                    and gumbel_root_states[idx] is not None else None
+                ),
+                'dynamic_budget_stop_monitor_indices': (
+                    list(gumbel_root_states[idx].get(
+                        '_adaptive_stop_monitor_indices', ()
+                    ))
+                    if dynamic_budget_feedback_active
+                    and gumbel_root_states[idx] is not None else None
+                ),
+                'dynamic_budget_stop_monitor_fresh_visits': (
+                    list(gumbel_root_states[idx].get(
+                        '_adaptive_stop_monitor_visits', ()
+                    ))
+                    if dynamic_budget_feedback_active
+                    and gumbel_root_states[idx] is not None else None
+                ),
+                'dynamic_budget_stop_checkpoint_fresh_deltas': (
+                    list(gumbel_root_states[idx].get(
+                        '_adaptive_stop_checkpoint_deltas', ()
+                    ))
+                    if dynamic_budget_feedback_active
+                    and gumbel_root_states[idx] is not None else None
+                ),
+                'dynamic_budget_stop_finalist_signature': (
+                    gumbel_root_states[idx].get(
+                        '_adaptive_stop_finalist_signature'
+                    )
+                    if dynamic_budget_feedback_active
+                    and gumbel_root_states[idx] is not None else None
+                ),
+                'dynamic_budget_fresh_floor': (
+                    int(gumbel_root_states[idx].get('_adaptive_fresh_floor', dynamic_minimum))
+                    if dynamic_budget_feedback_active and gumbel_root_states[idx] is not None
+                    else None
+                ),
+                'dynamic_budget_distinct_new_leaf_evaluations': (
+                    sum(
+                        len(edge_leaf_ids)
+                        for edge_leaf_ids in gumbel_root_states[idx].get(
+                            '_adaptive_fresh_leaf_ids_by_edge', ()
+                        )
+                    )
+                    if dynamic_budget_feedback_active and gumbel_root_states[idx] is not None
+                    else None
+                ),
+                'dynamic_budget_actual_fresh_simulations': (
+                    int(fresh_used) if dynamic_budget_active else None
+                ),
+                'dynamic_budget_earned_credit': (
+                    int(self._dynamic_budget_credits.get(native_tree_keys[idx], 0))
+                    if (
+                        dynamic_budget_active
+                        and game_count == 1
+                        and explicit_native_tree_keys[idx]
+                    )
+                    else 0
+                ),
+            }
+            shortcut = root_shortcuts[idx]
+            if shortcut is not None:
+                selected_move = shortcut['selected_move']
+                if root is not None and root.expanded and root.edges is not None:
+                    root_result = self._fresh_child_visit_dict(
+                        root,
+                        initial_child_visits[idx],
+                    )
+                else:
+                    root_result = {move: 0.0 for move in shortcut['legal_moves']}
+                if not root_result:
+                    root_result = {move: 0.0 for move in shortcut['legal_moves']}
+                basic_metadata['selected_move_override'] = selected_move
+                basic_metadata['budget_stop_reason'] = shortcut['stop_reason']
+                basic_metadata['root_shortcut'] = shortcut['stop_reason']
+                basic_metadata['selected_move_decision_source'] = (
+                    'syzygy_root' if shortcut['best_value'] is not None else 'forced_move'
+                )
+                if shortcut['best_value'] is not None:
+                    basic_metadata['syzygy_root_value'] = shortcut['best_value']
+                result.append(root_result)
+                search_metadata.append(basic_metadata)
+                continue
+
+            if not include_diagnostics:
+                root_result = self._fresh_child_visit_dict(
+                    root,
+                    initial_child_visits[idx],
+                )
+                if not root_result and root is not None and root.expanded:
+                    root_result = {move: 0.0 for move in root.edges.moves}
+                selected_move = None
+                state = gumbel_root_states[idx]
+                if root is not None and state is not None and root.edges.moves:
+                    stable_idx = state.get('_stable_selected_idx')
+                    use_stable = bool(
+                        time_budget_active
+                        and budget_stop_reason.startswith('deadline')
+                        and stable_idx is not None
+                    )
+                    selected_idx = (
+                        int(stable_idx)
+                        if use_stable
+                        else self._gumbel_final_action_index(root, state)
+                    )
+                    if selected_idx is not None:
+                        selected_move = root.edges.moves[selected_idx]
+                        basic_metadata['selected_move_override'] = selected_move
+                    if use_stable:
+                        basic_metadata['budget_decision_source'] = (
+                            'last_completed_feedback_checkpoint'
+                        )
+                        basic_metadata['budget_decision_checkpoint_pass'] = int(
+                            state.get('_stable_checkpoint_pass', -1)
+                        )
+                        basic_metadata['budget_decision_checkpoint_visit'] = int(
+                            state.get('_stable_checkpoint_visit', 0)
+                        )
+                if state is not None:
+                    basic_metadata['gumbel_root_schedule'] = str(
+                        state.get('root_schedule', effective_root_schedule)
+                    )
+                    basic_metadata['gumbel_action_budget'] = int(
+                        gumbel_action_budgets[idx]
+                    )
+                    basic_metadata['gumbel_pass_count'] = len(
+                        state.get('pass_actual_visits', ())
+                    )
+                    basic_metadata['gumbel_pass_budgets'] = [
+                        int(value) for value in state.get('pass_budgets', ())
+                    ]
+                    basic_metadata['gumbel_pass_actual_visits'] = [
+                        int(value) for value in state.get('pass_actual_visits', ())
+                    ]
+                result.append(root_result)
+                search_metadata.append(basic_metadata)
+                continue
+
             metadata = self._summarize_root_search(
                 root,
-                simulation_budgets[idx],
+                max(int(simulation_budgets[idx]), int(fresh_used)),
                 initial_root_visits=initial_root_visits[idx],
                 initial_child_visits=initial_child_visits[idx],
                 inherited_visit_credit=inherited_visit_credits[idx],
             )
-            metadata['dynamic_budget_enabled'] = bool(dynamic_budget_active)
+            metadata.update(basic_metadata)
+            metadata['mcts_algorithm'] = self.mcts_algorithm
+            metadata['dynamic_budget_enabled'] = bool(
+                dynamic_budget_active and budget_overrides[idx] is None
+            )
             metadata['eval_easy_cut_enabled'] = bool(eval_easy_cut_active)
             metadata['eval_easy_cut_reduced'] = bool(
                 eval_easy_cut_active
@@ -4377,9 +7900,24 @@ class MultiGameBatchMCTS:
             metadata['tree_reuse_attempted'] = bool(
                 self.reuse_tree and incoming_root_present[idx]
             )
+            metadata['tree_reuse_visit_credit_suppressed'] = bool(
+                suppress_tree_reuse_credit[idx]
+            )
             metadata['tree_reused'] = bool(root_reused_flags[idx])
             metadata['tree_inherited_visits'] = (
                 int(initial_root_visits[idx]) if root_reused_flags[idx] else 0
+            )
+            metadata['root_outgoing_inherited_visits'] = (
+                int(np.asarray(initial_child_visits[idx], dtype=np.int64).sum())
+                if root_reused_flags[idx] and initial_child_visits[idx] is not None
+                else 0
+            )
+            metadata['mcts_gumbel_reuse_q_scale'] = self.gumbel_reuse_q_scale
+            metadata['mcts_gumbel_q_scale_visit_knee'] = float(
+                self.gumbel_q_scale_visit_knee
+            )
+            metadata['mcts_gumbel_q_scale_visit_exponent'] = float(
+                self.gumbel_q_scale_visit_exponent
             )
             reuse_quality = tree_reuse_quality[idx]
             metadata['tree_reuse_quality'] = float(reuse_quality['quality'])
@@ -4432,21 +7970,51 @@ class MultiGameBatchMCTS:
                 )
                 improved = self._gumbel_improved_policy(
                     root,
-                    scale_visit_counts=fresh_count_vector,
+                    scale_visit_counts=self._gumbel_root_q_scale_visit_counts(
+                        root,
+                        gumbel_state,
+                    ),
                 )
                 policy_target_probs = self._gumbel_policy_target(improved)
-                selected_idx = self._gumbel_final_action_index(root, gumbel_state)
+                stable_idx = gumbel_state.get('_stable_selected_idx')
+                use_stable = bool(
+                    time_budget_active
+                    and budget_stop_reason.startswith('deadline')
+                    and stable_idx is not None
+                )
+                selected_idx = (
+                    int(stable_idx)
+                    if use_stable
+                    else self._gumbel_final_action_index(root, gumbel_state)
+                )
                 selected_move = root.edges.moves[selected_idx] if selected_idx is not None else None
+                if use_stable:
+                    metadata['budget_decision_source'] = (
+                        'last_completed_feedback_checkpoint'
+                    )
+                    metadata['budget_decision_checkpoint_pass'] = int(
+                        gumbel_state.get('_stable_checkpoint_pass', -1)
+                    )
+                    metadata['budget_decision_checkpoint_visit'] = int(
+                        gumbel_state.get('_stable_checkpoint_visit', 0)
+                    )
+                    metadata['budget_decision_score_source'] = (
+                        'checkpoint_statistics; per_move_scores_are_final_statistics'
+                    )
                 completed_q = self._gumbel_raw_completed_qvalues(root)
                 normalized_completed_q = self._gumbel_normalized_completed_qvalues(root)
                 selection_scores = root.edges.log_base_priors.astype(np.float64, copy=True)
                 selection_scores -= float(np.max(selection_scores))
                 selection_scores += np.asarray(gumbel_state['gumbel'], dtype=np.float64)
-                selection_scores += normalized_completed_q * (
-                    (self.gumbel_c_visit + float(np.max(fresh_count_vector)))
-                    * self.gumbel_c_scale
+                q_scale_visits = self._gumbel_root_q_scale_visit_counts(
+                    root,
+                    gumbel_state,
                 )
-                eligible = fresh_count_vector == float(np.max(fresh_count_vector))
+                selection_scores += normalized_completed_q * self._gumbel_q_visit_scale(
+                    float(np.max(q_scale_visits)) if q_scale_visits.size else 0.0
+                )
+                final_visit_counts = _gumbel_final_visit_counts(root, gumbel_state)
+                eligible, _ = _gumbel_final_action_eligibility(final_visit_counts)
                 selection_scores[~eligible] = -np.inf
                 policy_target = {
                     move: float(probability)
@@ -4460,10 +8028,52 @@ class MultiGameBatchMCTS:
                     gumbel_state.get('considered_actions', 0) or 0
                 )
                 metadata['gumbel_action_budget'] = int(gumbel_action_budgets[idx])
+                metadata['gumbel_root_schedule'] = str(
+                    gumbel_state.get('root_schedule', 'standard')
+                )
+                if gumbel_state.get('root_schedule') == 'revisiting':
+                    metadata['tree_reuse_post_scout_credit_disabled'] = True
+                    metadata['tree_reuse_post_scout_credit_disabled_reason'] = (
+                        'fixed_revisiting_pass_budget'
+                    )
+                metadata['gumbel_pass_count'] = int(
+                    len(gumbel_state.get('pass_budgets', ()))
+                )
+                metadata['gumbel_pass_budgets'] = [
+                    int(value)
+                    for value in gumbel_state.get('pass_budgets', ())
+                ]
+                metadata['gumbel_pass_considered_actions'] = [
+                    int(value)
+                    for value in gumbel_state.get('pass_considered_actions', ())
+                ]
+                metadata['gumbel_pass_actual_visits'] = [
+                    int(value)
+                    for value in gumbel_state.get('pass_actual_visits', ())
+                ]
+                metadata['gumbel_pass_initial_round_visits'] = [
+                    int(
+                        _gumbel_initial_round_visits(
+                            gumbel_state.get('considered_actions', 0),
+                            pass_budget,
+                        )
+                    )
+                    for pass_budget in gumbel_state.get('pass_budgets', ())
+                ]
+                metadata['gumbel_final_pass_index'] = int(
+                    gumbel_state.get('pass_index', 0)
+                )
                 metadata['gumbel_initial_round_visits'] = int(
-                    _gumbel_initial_round_visits(
-                        gumbel_state.get('considered_actions', 0),
-                        gumbel_action_budgets[idx],
+                    (
+                        metadata['gumbel_pass_initial_round_visits'][0]
+                        if (
+                            gumbel_state.get('root_schedule') == 'revisiting'
+                            and metadata['gumbel_pass_initial_round_visits']
+                        )
+                        else _gumbel_initial_round_visits(
+                            gumbel_state.get('considered_actions', 0),
+                            gumbel_action_budgets[idx],
+                        )
                     )
                 )
                 metadata['gumbel_width_adapted'] = bool(
@@ -4474,6 +8084,12 @@ class MultiGameBatchMCTS:
                     self.gumbel_scale if add_root_noise else self.gumbel_eval_scale
                 )
                 metadata['gumbel_q_range_floor'] = float(self.gumbel_q_range_floor)
+                metadata['gumbel_q_scale_visit_knee'] = float(
+                    self.gumbel_q_scale_visit_knee
+                )
+                metadata['gumbel_q_scale_visit_exponent'] = float(
+                    self.gumbel_q_scale_visit_exponent
+                )
                 metadata['gumbel_target_temperature'] = float(self.gumbel_target_temperature)
                 if selected_move is not None:
                     metadata['selected_move_override'] = selected_move
@@ -4489,6 +8105,7 @@ class MultiGameBatchMCTS:
                     move: float(value)
                     for move, value in zip(root.edges.moves, selection_scores)
                 }
+                metadata['selection_score_by_move_source'] = 'final_search_statistics'
 
                 # Full Gumbel trains against the temperature-scaled completed-Q
                 # target; target telemetry and Q labels must use that exact map.
@@ -4574,23 +8191,54 @@ class MultiGameBatchMCTS:
                 }
             elif fresh_visits:
                 metadata['policy_visit_counts_override'] = fresh_visits
+            proof = root_proofs[idx]
+            if proof is not None:
+                metadata['mcts_selected_move'] = metadata.get(
+                    'selected_move_override'
+                )
+                metadata['selected_move_override'] = proof['selected_move']
+                metadata['selected_move_decision_source'] = 'syzygy_root'
+                metadata['selection_score_applies_to_selected_move'] = False
+                metadata['syzygy_root_value'] = proof['best_value']
+                metadata['syzygy_root_decision_reason'] = proof['stop_reason']
             result.append(root_result)
             search_metadata.append(metadata)
         if profile_timing:
             self._profile_add('search_metadata_time', perf_counter() - metadata_t0)
+        self._verify_search_generation(
+            evaluation_generation,
+            roots,
+            game_states,
+            is_mapping_state,
+        )
+        elapsed_time_seconds = float(perf_counter() - search_t0)
+        for metadata in search_metadata:
+            metadata['elapsed_time_seconds'] = elapsed_time_seconds
         self._profile_add('search_many_time', perf_counter() - search_t0)
         self._profile_inc('search_many_calls', 1)
         if return_search_metadata:
             return result, search_metadata
         return result
 
-    def search_results_many(self, game_states, num_simulations, add_root_noise=False):
+    def search_results_many(
+        self,
+        game_states,
+        num_simulations,
+        add_root_noise=False,
+        *,
+        time_limit_seconds=None,
+        budget_mode=None,
+        include_diagnostics=True,
+    ):
         """Return complete root-search decisions for public MCTS consumers."""
         visits, metadata = self.search_many(
             game_states,
             num_simulations=num_simulations,
             add_root_noise=add_root_noise,
             return_search_metadata=True,
+            time_limit_seconds=time_limit_seconds,
+            budget_mode=budget_mode,
+            include_diagnostics=include_diagnostics,
         )
         return [
             SearchResult.from_legacy_result(root_visits, root_metadata)
@@ -4598,9 +8246,41 @@ class MultiGameBatchMCTS:
         ]
 
     def release_native_tree(self, tree_key) -> None:
+        self._release_native_tree(tree_key, preserve_budget_credit=False)
+
+    def release_native_tree_preserving_budget_credit(self, tree_key) -> None:
+        """Drop a tree after an unsearched move without losing game credit."""
+        self._release_native_tree(tree_key, preserve_budget_credit=True)
+
+    def _release_native_tree(self, tree_key, *, preserve_budget_credit):
+        if not preserve_budget_credit:
+            self._dynamic_budget_credits.pop(tree_key, None)
         forest = self._native_forest
         if forest is not None and forest.active:
             forest.release_tree(tree_key)
+
+    def _sync_native_node_for_promotion(self, node, tree_key) -> None:
+        """Refresh one retained descendant before it is promoted without search.
+
+        Native backups update every traversed edge, while Python edge arrays are
+        eagerly synchronized only for active roots. A game can make multiple
+        actual moves between searches, so the parent of a later promoted child
+        may still be a stale Python descendant. Read that node's edge arrays
+        from the retained forest before detach copies the incoming edge into
+        the new root. Do not replace the node's own root totals: those are
+        distinct from its parent-edge statistics.
+        """
+        forest = self._native_forest
+        if forest is None or not forest.active:
+            return
+        node_id = forest._node_ids.get(id(node))
+        active_root = forest._active_roots.get(tree_key)
+        if node_id is None or active_root is None:
+            return
+        if int(active_root[1]) == int(node_id):
+            # The just-searched active root was already exported at search end.
+            return
+        forest.sync_node(node, sync_root_stats=False)
 
     def _batch_expand_and_evaluate(
         self,
@@ -4608,6 +8288,9 @@ class MultiGameBatchMCTS:
         game_indices,
         board_histories,
         root_position_counts,
+        root_repetition_known,
+        adaptive_stats=None,
+        evaluation_trace=None,
     ):
         """
         Batch expansion + evaluation for leaf nodes across games.
@@ -4628,6 +8311,18 @@ class MultiGameBatchMCTS:
                 unique_entries.append((node, game_indices[idx]))
             else:
                 node_occurrences[node_id].append(idx)
+        if adaptive_stats is not None:
+            seen_root_nodes = set()
+            for node, gi in zip(nodes, game_indices):
+                key = (int(gi), id(node))
+                if key in seen_root_nodes:
+                    stats = adaptive_stats[int(gi)]
+                    if stats is not None:
+                        stats['mcts_duplicate_leaf_selections'] += 1
+                else:
+                    seen_root_nodes.add(key)
+        node_sources = {} if evaluation_trace is not None else None
+        inherited_node_ids = set()
         if profile_timing:
             self._profile_add('batch_expand_dedup_terminal_time', perf_counter() - dedup_t0)
 
@@ -4639,6 +8334,8 @@ class MultiGameBatchMCTS:
         legal_counts = []
         max_legal_count = 0
         for node, gi in unique_entries:
+            if node.raw_value is not None or node.expanded:
+                inherited_node_ids.add(id(node))
             # A promoted root still needs children/visits so callers can choose
             # a move. Reuse exact terminal values only while the node is a
             # simulated descendant.
@@ -4691,18 +8388,10 @@ class MultiGameBatchMCTS:
             non_terminal_nodes.append(node)
             non_terminal_game_indices.append(gi)
             legal_moves_per_node.append(legal_moves)
-            if not self._native_move_indices_enabled:
-                index_t0, index_scale = self._profile_sample_begin('batch_expand_move_index')
-                legal_indices = node.get_legal_indices()
-                self._profile_sample_finish('batch_expand_move_index', index_t0, index_scale)
-                legal_indices_per_node.append(legal_indices)
             legal_counts.append(legal_count)
             if legal_count > max_legal_count:
                 max_legal_count = legal_count
-        if (
-            getattr(self, '_native_move_indices_enabled', False)
-            and non_terminal_nodes
-        ):
+        if non_terminal_nodes:
             index_t0 = perf_counter() if profile_timing else None
             legal_indices_per_node = self._encode_legal_indices_native(
                 non_terminal_nodes,
@@ -4715,31 +8404,25 @@ class MultiGameBatchMCTS:
                 )
         values_by_node_id = {}
 
+        if adaptive_stats is not None:
+            for node, gi in unique_entries:
+                stats = adaptive_stats[int(gi)]
+                if stats is not None and id(node) in inherited_node_ids:
+                    stats['inherited_leaf_evaluations'] += 1
+                    if node_sources is not None:
+                        node_sources[id(node)] = 'inherited'
+            for node, gi in unique_entries:
+                node_id = id(node)
+                if node_id in terminal_values:
+                    stats = adaptive_stats[int(gi)]
+                    if stats is not None:
+                        stats['exact_leaf_evaluations'] += 1
+                    if node_sources is not None:
+                        node_sources[node_id] = 'exact_terminal'
+
         if non_terminal_nodes:
             batch_n = len(non_terminal_nodes)
-            boards_np = self._get_board_input_scratch(batch_n)
-            tensor_pack_t0 = perf_counter() if profile_timing else None
-            if self._native_input_planes_enabled:
-                self._pack_current_tensors_native(
-                    non_terminal_nodes,
-                    boards_np[:, self._history_planes:, :, :],
-                )
-            if self.history_positions > 0:
-                self._fill_history_prefixes_for_nodes(
-                    non_terminal_nodes,
-                    non_terminal_game_indices,
-                    board_histories,
-                    boards_np[:, :self._history_planes, :, :],
-                )
-            for row_idx, (node, gi) in enumerate(zip(non_terminal_nodes, non_terminal_game_indices)):
-                if not self._native_input_planes_enabled:
-                    self._current_tensor_for_node(
-                        node,
-                        out=boards_np[row_idx, self._history_planes:, :, :],
-                    )
-            if profile_timing:
-                self._profile_add('batch_expand_tensor_pack_time', perf_counter() - tensor_pack_t0)
-
+            remote_legal_gather = bool(getattr(self.model, 'supports_remote_legal_gather', False))
             use_cuda_stage_timing = (
                 self.cuda_stage_profile_enabled
                 and self.device.type == 'cuda'
@@ -4751,88 +8434,182 @@ class MultiGameBatchMCTS:
                     return None
                 return torch.cuda.Event(enable_timing=True)
 
-            remote_legal_gather = bool(getattr(self.model, 'supports_remote_legal_gather', False))
-            h2d_start = _cuda_event()
-            h2d_end = _cuda_event()
-            if remote_legal_gather:
-                board_tensors = boards_np
-            else:
-                if h2d_start is not None:
-                    h2d_start.record()
-                board_tensors = self._get_board_input_source_tensor(boards_np).to(
-                    self.device,
-                    memory_format=torch.channels_last,
-                    non_blocking=True,
-                )
-                if h2d_end is not None:
-                    h2d_end.record()
-
-            legal_index_matrix = None
-            if max_legal_count > 0:
-                legal_pack_t0 = perf_counter() if profile_timing else None
-                legal_index_matrix = self._get_legal_index_scratch(
-                    len(non_terminal_nodes),
+            reserve_shared_inputs = getattr(
+                self.model, 'can_reserve_shared_inputs', None
+            )
+            use_shared_input_reservation = bool(
+                remote_legal_gather
+                and callable(reserve_shared_inputs)
+                and reserve_shared_inputs(
+                    batch_n,
                     max_legal_count,
-                    dtype=np.int16 if remote_legal_gather else np.int64,
+                    input_dtype=self.input_storage_dtype,
+                    input_planes=self._input_planes,
                 )
-                legal_index_matrix.fill(0)
-                for row_idx, legal_indices in enumerate(legal_indices_per_node):
-                    legal_count = legal_counts[row_idx]
-                    if legal_count:
-                        legal_index_matrix[row_idx, :legal_count] = legal_indices
-                if profile_timing:
-                    self._profile_add('batch_expand_legal_index_pack_time', perf_counter() - legal_pack_t0)
+            )
 
-            inference_t0 = perf_counter()
-            h2d_legal_start = None
-            h2d_legal_end = None
-            wdl_start = None
-            wdl_end = None
-            gather_start = None
-            gather_end = None
-            forward_start = _cuda_event()
-            forward_end = _cuda_event()
-            if forward_start is not None:
-                forward_start.record()
-            model_kwargs = {'apply_log_softmax': False}
-            if (
-                legal_index_matrix is not None
-                and remote_legal_gather
-            ):
-                model_kwargs['legal_index_matrix'] = legal_index_matrix
-                model_kwargs['legal_counts'] = np.asarray(legal_counts, dtype=np.int16)
-            with torch.inference_mode():
-                if self.use_amp:
-                    with torch.autocast(device_type='cuda', dtype=self.amp_dtype):
-                        policy_logits_batch, values_batch = self.model(
-                            board_tensors,
-                            **model_kwargs,
-                        )
-                else:
-                    policy_logits_batch, values_batch = self.model(
-                        board_tensors,
-                        **model_kwargs,
+            shared_input_context = (
+                self.model.shared_input_buffers(
+                    batch_n,
+                    max_legal_count,
+                    input_dtype=self.input_storage_dtype,
+                    input_planes=self._input_planes,
+                )
+                if use_shared_input_reservation
+                else nullcontext(None)
+            )
+            with shared_input_context as shared_inputs:
+                boards_np = (
+                    shared_inputs.boards
+                    if shared_inputs is not None
+                    else self._get_board_input_scratch(batch_n)
+                )
+                tensor_pack_t0 = perf_counter() if profile_timing else None
+                if self._native_input_planes_enabled:
+                    self._pack_current_tensors_native(
+                        non_terminal_nodes,
+                        boards_np[:, self._history_planes:, :, :],
                     )
-                if forward_end is not None:
-                    forward_end.record()
-                compact_policy_response = bool(getattr(self.model, 'last_response_compact_policy', False))
-                
-                if values_batch.dim() == 2 and values_batch.shape[1] == 3:
+                if self.history_positions > 0:
+                    self._fill_history_prefixes_for_nodes(
+                        non_terminal_nodes,
+                        non_terminal_game_indices,
+                        board_histories,
+                        root_position_counts,
+                        root_repetition_known,
+                        boards_np[:, :self._history_planes, :, :],
+                    )
+                for row_idx, (node, gi) in enumerate(zip(non_terminal_nodes, non_terminal_game_indices)):
+                    if not self._native_input_planes_enabled:
+                        repetition_count = (
+                            _repetition_count_before_node(
+                                node,
+                                root_position_counts[gi],
+                                root_repetition_known[gi],
+                            )
+                            if self._path_dependent_repetition
+                            else None
+                        )
+                        self._current_tensor_for_node(
+                            node,
+                            out=boards_np[row_idx, self._history_planes:, :, :],
+                            repetition_count=repetition_count,
+                        )
+                if profile_timing:
+                    self._profile_add(
+                        'batch_expand_tensor_pack_time',
+                        perf_counter() - tensor_pack_t0,
+                    )
+
+                h2d_start = _cuda_event()
+                h2d_end = _cuda_event()
+                if remote_legal_gather:
+                    board_tensors = boards_np
+                else:
+                    if h2d_start is not None:
+                        h2d_start.record()
+                    board_tensors = self._get_board_input_source_tensor(boards_np).to(
+                        self.device,
+                        memory_format=torch.channels_last,
+                        non_blocking=True,
+                    )
+                    if h2d_end is not None:
+                        h2d_end.record()
+
+                if shared_inputs is not None:
+                    shared_legal_index_matrix = shared_inputs.legal_indices
+                    # A full-policy response may still be gathered on the
+                    # worker after the slot is released. Keep that small
+                    # index matrix in private scratch for downstream use.
+                    legal_index_matrix = self._get_legal_index_scratch(
+                        len(non_terminal_nodes),
+                        max_legal_count,
+                        dtype=np.int16,
+                    )
+                    legal_counts_array = shared_inputs.legal_counts
+                else:
+                    shared_legal_index_matrix = None
+                    legal_index_matrix = None
+                    legal_counts_array = None
+                if max_legal_count > 0:
+                    legal_pack_t0 = perf_counter() if profile_timing else None
+                    if legal_index_matrix is None:
+                        legal_index_matrix = self._get_legal_index_scratch(
+                            len(non_terminal_nodes),
+                            max_legal_count,
+                            dtype=np.int16 if remote_legal_gather else np.int64,
+                        )
+                    legal_index_matrix.fill(0)
+                    for row_idx, legal_indices in enumerate(legal_indices_per_node):
+                        legal_count = legal_counts[row_idx]
+                        if legal_count:
+                            legal_index_matrix[row_idx, :legal_count] = legal_indices
+                    if profile_timing:
+                        self._profile_add(
+                            'batch_expand_legal_index_pack_time',
+                            perf_counter() - legal_pack_t0,
+                        )
+                    if legal_counts_array is not None:
+                        legal_counts_array[:] = np.asarray(legal_counts, dtype=np.int16)
+                    if shared_legal_index_matrix is not None:
+                        np.copyto(shared_legal_index_matrix, legal_index_matrix)
+
+                inference_t0 = perf_counter()
+                h2d_legal_start = None
+                h2d_legal_end = None
+                wdl_start = None
+                wdl_end = None
+                gather_start = None
+                gather_end = None
+                forward_start = _cuda_event()
+                forward_end = _cuda_event()
+                if forward_start is not None:
+                    forward_start.record()
+                model_kwargs = {'apply_log_softmax': False}
+                prediction_provenance = {} if adaptive_stats is not None else None
+                if legal_index_matrix is not None and remote_legal_gather:
+                    model_kwargs['legal_index_matrix'] = (
+                        shared_legal_index_matrix
+                        if shared_legal_index_matrix is not None
+                        else legal_index_matrix
+                    )
+                    model_kwargs['legal_counts'] = (
+                        legal_counts_array
+                        if legal_counts_array is not None
+                        else np.asarray(legal_counts, dtype=np.int16)
+                    )
+                with torch.inference_mode():
+                    policy_logits_batch, values_batch, used_local_forward_runner = (
+                        self._local_model_forward(
+                            board_tensors,
+                            model_kwargs,
+                            provenance=prediction_provenance,
+                        )
+                    )
+                    if forward_end is not None:
+                        forward_end.record()
+                    compact_policy_response = (
+                        False
+                        if used_local_forward_runner
+                        else bool(getattr(self.model, 'last_response_compact_policy', False))
+                    )
+
+            with torch.inference_mode():
+                if values_batch.ndim == 2 and values_batch.shape[1] == 3:
                     wdl_start = _cuda_event()
                     wdl_end = _cuda_event()
                     if wdl_start is not None:
                         wdl_start.record()
-                    wdl_probs = torch.softmax(values_batch, dim=1)
-                    values_batch = (wdl_probs[:, 0] - wdl_probs[:, 2])
+                    values_batch = value_logits_to_scalar(values_batch)
                     if wdl_end is not None:
                         wdl_end.record()
+                else:
+                    values_batch = value_logits_to_scalar(values_batch)
 
                 # Gather only legal move logits on GPU before transferring to CPU.
                 if max_legal_count > 0:
                     if compact_policy_response:
                         legal_logits_batch = policy_logits_batch.to(dtype=torch.float16).cpu().numpy()
-                        d2h_legal_start = None
-                        d2h_legal_end = None
                     else:
                         h2d_legal_start = _cuda_event()
                         h2d_legal_end = _cuda_event()
@@ -4851,28 +8628,93 @@ class MultiGameBatchMCTS:
                         legal_logits_batch = torch.gather(policy_logits_batch, 1, legal_index_tensor)
                         if gather_end is not None:
                             gather_end.record()
+                else:
+                    legal_logits_batch = None
+
+                d2h_legal_start = None
+                d2h_legal_end = None
+                d2h_values_start = None
+                d2h_values_end = None
+                if (
+                    isinstance(legal_logits_batch, torch.Tensor)
+                    and isinstance(values_batch, torch.Tensor)
+                    and legal_logits_batch.device.type == 'cuda'
+                    and values_batch.device == legal_logits_batch.device
+                    and not remote_legal_gather
+                    and not compact_policy_response
+                ):
+                    d2h_legal_start = _cuda_event()
+                    d2h_legal_end = _cuda_event()
+                    if d2h_legal_start is not None:
+                        d2h_legal_start.record()
+                    pinned_policy, pinned_values, transfer_event = (
+                        self._local_cuda_readback_buffers(
+                            int(legal_logits_batch.shape[0]),
+                            int(legal_logits_batch.shape[1]),
+                            legal_logits_batch.device,
+                        )
+                    )
+                    legal_logits_batch, values_batch = copy_compact_policy_value_to_cpu(
+                        legal_logits_batch,
+                        values_batch,
+                        pinned_policy=pinned_policy,
+                        pinned_values=pinned_values,
+                        transfer_event=transfer_event,
+                    )
+                    if d2h_legal_end is not None:
+                        d2h_legal_end.record()
+                else:
+                    if isinstance(legal_logits_batch, torch.Tensor):
                         d2h_legal_start = _cuda_event()
                         d2h_legal_end = _cuda_event()
                         if d2h_legal_start is not None:
                             d2h_legal_start.record()
-                        legal_logits_batch = legal_logits_batch.to(dtype=torch.float16).cpu().numpy()
+                        legal_logits_batch = legal_logits_batch.to(
+                            dtype=torch.float16
+                        ).cpu().numpy()
                         if d2h_legal_end is not None:
                             d2h_legal_end.record()
-                else:
-                    legal_logits_batch = None
-                    d2h_legal_start = None
-                    d2h_legal_end = None
-                d2h_values_start = _cuda_event()
-                d2h_values_end = _cuda_event()
-                if d2h_values_start is not None:
-                    d2h_values_start.record()
-                values_batch = values_batch.float().cpu().numpy()
-                if d2h_values_end is not None:
-                    d2h_values_end.record()
+                    if isinstance(values_batch, torch.Tensor):
+                        d2h_values_start = _cuda_event()
+                        d2h_values_end = _cuda_event()
+                        if d2h_values_start is not None:
+                            d2h_values_start.record()
+                        values_batch = values_batch.float().cpu().numpy()
+                        if d2h_values_end is not None:
+                            d2h_values_end.record()
             self._profile_inc('nn_inference_calls', 1)
             self._profile_inc('nn_inference_batch_items', batch_n)
             self._profile_inc('nn_legal_move_items', sum(legal_counts))
             self._profile_add('nn_inference_time', perf_counter() - inference_t0)
+            if adaptive_stats is not None:
+                row_sources = (
+                    prediction_provenance.get('row_sources', ())
+                    if isinstance(prediction_provenance, dict)
+                    else ()
+                )
+                for row_idx, (node, gi) in enumerate(
+                    zip(non_terminal_nodes, non_terminal_game_indices)
+                ):
+                    stats = adaptive_stats[int(gi)]
+                    source = (
+                        str(row_sources[row_idx]).strip().lower()
+                        if row_idx < len(row_sources)
+                        else 'unknown'
+                    )
+                    if source not in {'fresh_nn', 'cache_hit', 'deduplicated'}:
+                        source = 'unknown'
+                    if stats is not None:
+                        if source == 'fresh_nn':
+                            stats['nn_fresh_evaluations'] += 1
+                        elif source == 'cache_hit':
+                            stats['nn_cache_hits'] += 1
+                        elif source == 'deduplicated':
+                            stats['nn_deduplicated_evaluations'] += 1
+                        else:
+                            stats['nn_unknown_rows'] += 1
+                            stats['nn_provenance_complete'] = False
+                    if node_sources is not None:
+                        node_sources[id(node)] = source
             server_batch_size = int(getattr(self.model, 'last_server_batch_size', 0) or 0)
             remote_request_seen = bool(
                 server_batch_size > 0
@@ -5087,4 +8929,6 @@ class MultiGameBatchMCTS:
         if profile_timing:
             self._profile_add('batch_expand_eval_time', perf_counter() - eval_t0)
             self._profile_inc('batch_expand_eval_calls', 1)
+        if node_sources is not None:
+            evaluation_trace['row_sources_by_node'] = node_sources
         return all_values

@@ -1,0 +1,82 @@
+# Independent v10 architecture and data contract. The se_cnn_v9 profile remains intact.
+model:
+  architecture_id: "nested_cnn_v10"
+  version: "v10"
+  # Current v10 activations are SiLU throughout the residual and policy paths.
+  activation_id: "silu_v1"
+  normalization_mode: "fixed_variance_one_bn"
+  auxiliary_soft_policy: true
+  # Match KataGo's One-BN epsilon; legacy model specs without this field retain
+  # their historical PyTorch default of 1e-5.
+  bn_epsilon: 1.0e-4
+  # The BN-normalized training branch carries 80% of the ordinary head loss;
+  # the unnormalized deployment branch carries the remaining 20%. Setting
+  # this to 0 skips the BN branch and its heads during IL; RL keeps its path.
+  bn_head_loss_weight: 0.8
+  soft_policy_temperature: 4.0
+  # Conservative chess starting value; KataGo's Go-specific weighting is not
+  # assumed to transfer unchanged.
+  soft_policy_loss_weight: 0.25
+  # The value MLP consumes LayerNorm-normalized features; use fan-in He for
+  # its hidden WDL layers rather than scaling variance with output width.
+  value_hidden_init: "fan_in_he"
+  # Zero-initialized parallel 1x1 paths add training capacity and fold into
+  # their corresponding 3x3 kernels in the eager inference copy.
+  inner_block_variant: "repvgg_1x1_v1"
+  # The reply head sees the played current action and predicts the immediate
+  # responder policy. It is used only by the training auxiliary forward.
+  reply_policy_head_id: "action_conditioned_spatial_v1"
+  # Keep bias and normalization-vector parameters out of AdamW decay in new v10
+  # IL runs. The setting is checkpointed in model_spec so resume preserves the
+  # optimizer grouping that produced its moments.
+  optimizer_no_decay_bias_norm: true
+
+  history_positions: 4
+  # Four 13-plane history frames plus a 32-plane current position.
+  input_planes: 84
+  input_encoder_id: "planes_history_v2"
+  # Fresh v10 training builds exact, position-aligned PGN repetition sidecars.
+  # Historical checkpoints keep the mode stored in their own model_spec.
+  repetition_plane_mode: "exact"
+  policy_codec_id: "lc0_1858_v1"
+  value_head_id: "wdl_search_aux_v1"
+
+  trunk_channels: 192
+  bottleneck_channels: 104
+  outer_blocks: 8
+  inner_residual_units: 1
+  # The wider bottleneck preserves the v10 trunk budget with fewer sequential
+  # convolution layers. Context is applied every two outer blocks.
+  global_pool_blocks: [2, 4, 6, 8]
+  # Chess-specific rank/file summaries add board-axis context midway through
+  # the trunk. Set [] for an otherwise identical ablation.
+  directional_context_blocks: [4]
+  # Add both length-normalized diagonal families; false selects rank/file only.
+  directional_context_diagonals: true
+
+  policy_head_channels: 96
+  # Fresh v10 runs normalize combined local and pooled deploy-policy features.
+  # Checkpoints without this field retain the legacy fixed_variance path.
+  policy_head_normalization: "group_norm_8_v1"
+  value_head_filters: 32
+  value_hidden_dim: 192
+  moves_left_hidden_dim: 128
+  # Independent training-only rates at each head's final features. Eval,
+  # inference copies and compiled deployment bypass dropout entirely.
+  dropout:
+    il:
+      policy: 0.00
+      wdl: 0.10
+      moves_left: 0.05
+      search_q: 0.00
+      soft_policy: 0.00
+      opponent_reply: 0.05
+    rl:
+      policy: 0.00
+      wdl: 0.05
+      moves_left: 0.05
+      search_q: 0.00
+      opponent_reply: 0.05
+      soft_policy: 0.00
+
+  print_summary: true
