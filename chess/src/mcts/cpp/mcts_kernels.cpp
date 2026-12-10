@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr std::int32_t kApiVersion = 25;
+constexpr std::int32_t kApiVersion = 26;
 
 inline bool valid_size(std::int32_t size) noexcept {
     return size > 0;
@@ -1468,6 +1468,113 @@ static std::int32_t write_v10_compact_stack(
         convert
     );
     return 0;
+}
+
+inline std::uint32_t read_u32_le(const std::uint8_t* value) noexcept {
+    return static_cast<std::uint32_t>(value[0])
+        | (static_cast<std::uint32_t>(value[1]) << 8U)
+        | (static_cast<std::uint32_t>(value[2]) << 16U)
+        | (static_cast<std::uint32_t>(value[3]) << 24U);
+}
+
+template <typename Output, typename Convert>
+static std::int32_t write_v10_compact_stack_batch(
+    const std::uint8_t* records,
+    const std::int64_t record_count,
+    const std::int64_t record_stride,
+    const std::int64_t* indices,
+    const std::int64_t index_count,
+    const std::int32_t history_capacity,
+    const std::uint8_t* repetitions,
+    const std::int64_t repetition_count,
+    Output* output,
+    Convert convert
+) noexcept {
+    if (records == nullptr || indices == nullptr || output == nullptr
+        || record_count <= 0 || record_stride < 52 || index_count < 0
+        || history_capacity < 0
+        || (repetitions != nullptr && repetition_count < record_count)
+        || (repetitions == nullptr && repetition_count != 0)) {
+        return -1;
+    }
+
+    constexpr std::size_t kSquares = 64U;
+    const std::size_t stack_elements =
+        static_cast<std::size_t>(13 * history_capacity + 32) * kSquares;
+    for (std::int64_t sample = 0; sample < index_count; ++sample) {
+        const std::int64_t current_index = indices[sample];
+        if (current_index < 0 || current_index >= record_count) {
+            return -1;
+        }
+        const auto* current = records + current_index * record_stride;
+        const auto current_game_id = read_u32_le(current + 38);
+        std::int32_t history_count = 0;
+        for (std::int64_t prior = current_index - 1;
+             prior >= 0 && history_count < history_capacity;
+             --prior) {
+            const auto* prior_record = records + prior * record_stride;
+            if (read_u32_le(prior_record + 38) != current_game_id) {
+                break;
+            }
+            ++history_count;
+        }
+        const auto move_index = static_cast<std::uint16_t>(current[42])
+            | (static_cast<std::uint16_t>(current[43]) << 8U);
+        const std::int32_t black_pov = static_cast<std::int32_t>(move_index & 1U);
+        const auto status = write_v10_compact_stack<Output>(
+            records,
+            record_count,
+            record_stride,
+            current_index,
+            history_count,
+            history_capacity,
+            black_pov,
+            repetitions,
+            repetition_count,
+            output + static_cast<std::size_t>(sample) * stack_elements,
+            convert
+        );
+        if (status != 0) {
+            return status;
+        }
+    }
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_compact_stack_batch_f32(
+    const std::uint8_t* records,
+    const std::int64_t record_count,
+    const std::int64_t record_stride,
+    const std::int64_t* indices,
+    const std::int64_t index_count,
+    const std::int32_t history_capacity,
+    const std::uint8_t* repetitions,
+    const std::int64_t repetition_count,
+    float* output
+) noexcept {
+    return write_v10_compact_stack_batch<float>(
+        records, record_count, record_stride, indices, index_count,
+        history_capacity, repetitions, repetition_count, output,
+        [](const float value) noexcept { return value; }
+    );
+}
+
+MCTS_API std::int32_t mcts_v10_compact_stack_batch_f16(
+    const std::uint8_t* records,
+    const std::int64_t record_count,
+    const std::int64_t record_stride,
+    const std::int64_t* indices,
+    const std::int64_t index_count,
+    const std::int32_t history_capacity,
+    const std::uint8_t* repetitions,
+    const std::int64_t repetition_count,
+    std::uint16_t* output
+) noexcept {
+    return write_v10_compact_stack_batch<std::uint16_t>(
+        records, record_count, record_stride, indices, index_count,
+        history_capacity, repetitions, repetition_count, output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
 }
 
 MCTS_API std::int32_t mcts_v10_compact_stack_f32(

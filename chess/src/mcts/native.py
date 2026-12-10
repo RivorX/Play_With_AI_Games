@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 from filelock import FileLock
 
-_API_VERSION = 25
+_API_VERSION = 26
 _INSTANCE = None
 _INSTANCE_LOCK = threading.Lock()
 
@@ -195,6 +195,21 @@ class NativeMCTSKernels:
         lib.mcts_v10_compact_stack_f32.restype = ctypes.c_int32
         lib.mcts_v10_compact_stack_f16.argtypes = compact_stack_args
         lib.mcts_v10_compact_stack_f16.restype = ctypes.c_int32
+        compact_stack_batch_args = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_void_p,
+        ]
+        lib.mcts_v10_compact_stack_batch_f32.argtypes = compact_stack_batch_args
+        lib.mcts_v10_compact_stack_batch_f32.restype = ctypes.c_int32
+        lib.mcts_v10_compact_stack_batch_f16.argtypes = compact_stack_batch_args
+        lib.mcts_v10_compact_stack_batch_f16.restype = ctypes.c_int32
         current_frame_args = [
             ctypes.c_void_p,
             ctypes.c_int32,
@@ -637,6 +652,78 @@ class NativeMCTSKernels:
         )
         if status != 0:
             raise ValueError(f"native compact v10 stack encoder failed with status {status}")
+
+    def write_v10_compact_stack_batch(
+        self,
+        records: np.ndarray,
+        indices: np.ndarray,
+        record_stride: int,
+        history_capacity: int,
+        repetitions: np.ndarray | None,
+        out: np.ndarray,
+    ) -> None:
+        """Encode a batch of selected rows, deriving history from game IDs."""
+        if (
+            not isinstance(records, np.ndarray)
+            or records.dtype != np.uint8
+            or records.ndim != 1
+            or not records.flags.c_contiguous
+            or not records.flags.aligned
+        ):
+            raise ValueError("records must be a contiguous uint8 view of packed rows")
+        record_stride = int(record_stride)
+        if record_stride < 52 or records.size % record_stride:
+            raise ValueError("records length must be divisible by a valid record_stride")
+        if (
+            not isinstance(indices, np.ndarray)
+            or indices.dtype != np.int64
+            or indices.ndim != 1
+            or not indices.flags.c_contiguous
+            or not indices.flags.aligned
+        ):
+            raise ValueError("indices must be a contiguous int64 vector of packed-row indices")
+        history_capacity = int(history_capacity)
+        if history_capacity < 0:
+            raise ValueError("history_capacity must be non-negative")
+        record_count = records.size // record_stride
+        if indices.size and (int(indices.min()) < 0 or int(indices.max()) >= record_count):
+            raise ValueError("indices reference a row outside the packed record array")
+        if repetitions is not None and (
+            not isinstance(repetitions, np.ndarray)
+            or repetitions.dtype != np.uint8
+            or repetitions.ndim != 1
+            or repetitions.size != record_count
+            or not repetitions.flags.c_contiguous
+            or not repetitions.flags.aligned
+        ):
+            raise ValueError("repetitions must be an aligned uint8 vector with one value per record")
+        expected_shape = (indices.size, 13 * history_capacity + 32, 8, 8)
+        if (
+            not isinstance(out, np.ndarray)
+            or out.shape != expected_shape
+            or out.dtype not in (np.dtype(np.float16), np.dtype(np.float32))
+            or not out.flags.c_contiguous
+            or not out.flags.aligned
+            or not out.flags.writeable
+        ):
+            raise ValueError(f"out must be a writable contiguous array shaped {expected_shape}")
+        suffix = "f16" if out.dtype == np.float16 else "f32"
+        function = getattr(self._library, f"mcts_v10_compact_stack_batch_{suffix}")
+        rep_ptr = _pointer(repetitions) if repetitions is not None else ctypes.c_void_p()
+        rep_count = repetitions.size if repetitions is not None else 0
+        status = function(
+            _pointer(records),
+            record_count,
+            record_stride,
+            _pointer(indices),
+            indices.size,
+            history_capacity,
+            rep_ptr,
+            rep_count,
+            _pointer(out),
+        )
+        if status != 0:
+            raise ValueError(f"native compact v10 batch encoder failed with status {status}")
 
     def write_v10_current_frame_planes(
         self,

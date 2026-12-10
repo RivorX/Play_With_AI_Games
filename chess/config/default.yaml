@@ -29,7 +29,7 @@ imitation_learning:
   # LR schedule
   scheduler: "wsd"             # cosine or wsd
   warmup_pct: 0.04             # fraction of epochs used for linear warmup
-  wsd_decay_fraction: 0.36     # planned WSD decay fraction; Stable uses the remaining 60%
+  wsd_decay_fraction: 0.30     # planned WSD decay fraction; Stable uses the remaining 60%
   wsd_min_stable_epochs: 15    # minimum completed stable epochs before plateau can start decay; 0 disables the gate
   min_lr_ratio: 0.005          # cosine only
   lr_plateau_decay: true       # cosine only

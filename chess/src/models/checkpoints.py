@@ -15,6 +15,93 @@ _DEPRECATED_MODEL_STATE_PREFIXES = (
     "search_value_ready",
 )
 
+_INFERENCE_CHECKPOINT_FIELDS = (
+    "epoch",
+    "loss",
+    "model_state_dict",
+    "model_spec",
+    "model_architecture",
+    "version",
+    "history_positions",
+    "input_planes",
+    "input_encoder_id",
+    "policy_codec_id",
+    "pov_enabled",
+    "il_dataset_id",
+    "v10_dataset_id",
+    "il_dataset",
+    "val_loss",
+    "val_policy_loss",
+    "val_value_loss",
+    "early_stop_monitor",
+    "early_stop_monitor_loss",
+    "val_policy_top1",
+    "val_policy_top3",
+    "val_value_mae",
+    "best_val_loss",
+    "estimated_elo",
+    "last_estimated_elo",
+    "estimated_elo_epoch",
+    "estimated_elo_nn",
+    "last_estimated_elo_nn",
+    "estimated_elo_nn_epoch",
+    "estimated_elo_nn_se",
+    "estimated_elo_nn_ci95_low",
+    "estimated_elo_nn_ci95_high",
+    "estimated_elo_nn_settings",
+    "estimated_elo_nn_source",
+    "estimated_elo_mcts",
+    "last_estimated_elo_mcts",
+    "estimated_elo_mcts_se",
+    "estimated_elo_mcts_ci95_low",
+    "estimated_elo_mcts_ci95_high",
+    "estimated_elo_mcts_simulations",
+    "estimated_elo_mcts_by_simulations",
+    "estimated_elo_mcts_adaptive_by_simulations",
+    "estimated_elo_mcts_by_time",
+    "estimated_elo_mcts_timestamp",
+    "estimated_elo_settings",
+)
+
+
+def build_inference_checkpoint(checkpoint):
+    """Return a versioned, inference-only view of a training checkpoint.
+
+    The full model spec preserves architecture, input-encoder, and policy-codec
+    compatibility. Training and resume state is intentionally excluded so the
+    artifact stays suitable for inference and transfer without masquerading as
+    a full resume point.
+    """
+    if not isinstance(checkpoint, dict):
+        raise TypeError("Inference checkpoint source must be a mapping")
+    if not isinstance(checkpoint.get("model_state_dict"), dict):
+        raise ValueError("Inference checkpoint source is missing model_state_dict")
+    model_spec = checkpoint.get("model_spec")
+    if not isinstance(model_spec, dict):
+        raise ValueError("Inference checkpoint source is missing model_spec")
+
+    result = {
+        key: checkpoint[key]
+        for key in _INFERENCE_CHECKPOINT_FIELDS
+        if key in checkpoint
+    }
+    input_spec = model_spec.get("input_spec") or {}
+    policy_spec = model_spec.get("policy_spec") or {}
+    result.setdefault("model_architecture", model_spec.get("architecture_id"))
+    result.setdefault("input_encoder_id", input_spec.get("encoder_id"))
+    result.setdefault("input_planes", input_spec.get("input_planes"))
+    result.setdefault("history_positions", input_spec.get("history_positions"))
+    result.setdefault("policy_codec_id", policy_spec.get("codec_id"))
+    dataset = result.get("il_dataset")
+    if isinstance(dataset, dict):
+        dataset_id = dataset.get("dataset_id")
+        if dataset_id is not None:
+            result.setdefault("il_dataset_id", str(dataset_id))
+            result.setdefault("v10_dataset_id", str(dataset_id))
+    result["checkpoint_role"] = "inference"
+    result["checkpoint_schema"] = 1
+    return result
+
 
 def load_checkpoint_file(checkpoint_path, device):
     """Load a tensor-only checkpoint without unsafe pickle fallback."""
@@ -160,6 +247,7 @@ def save_checkpoint(
     save_optimizer=False,
     save_dtype=None,
     extra_state=None,
+    include_rng_state=True,
 ):
     """Atomically save a checkpoint containing its mandatory model_spec."""
     state_dict = normalize_state_dict_keys(model.state_dict())
@@ -184,16 +272,34 @@ def save_checkpoint(
         "model_spec": model_spec,
         "loss": loss,
     }
-    try:
-        checkpoint["rng_state"] = capture_rng_state()
-    except Exception:
-        pass
-    if save_optimizer and optimizer is not None:
-        checkpoint["optimizer_state_dict"] = optimizer.state_dict()
+    effective_role = checkpoint.get("checkpoint_role")
+    if isinstance(metadata, dict) and "checkpoint_role" in metadata:
+        effective_role = metadata["checkpoint_role"]
+    if isinstance(extra_state, dict) and "checkpoint_role" in extra_state:
+        effective_role = extra_state["checkpoint_role"]
+
+    optimizer_saved = False
+    if effective_role != "inference":
+        if include_rng_state:
+            try:
+                checkpoint["rng_state"] = capture_rng_state()
+            except Exception:
+                pass
+        if save_optimizer and optimizer is not None:
+            checkpoint["optimizer_state_dict"] = optimizer.state_dict()
+            optimizer_saved = True
+
+    # Keep historical precedence for ordinary checkpoints: caller metadata and
+    # extra state can override captured values. Inference payloads are filtered
+    # after those merges so they cannot retain optimizer or runtime state.
     if metadata:
         checkpoint.update(metadata)
     if extra_state:
         checkpoint.update(extra_state)
+    if effective_role == "inference":
+        # A caller cannot accidentally turn an inference artifact into a
+        # partially resumable checkpoint by passing optimizer or runtime state.
+        checkpoint = build_inference_checkpoint(checkpoint)
 
     path = os.fspath(path)
     parent = os.path.dirname(path)
@@ -219,6 +325,6 @@ def save_checkpoint(
         raise last_error
 
     size_mb = os.path.getsize(path) / (1024 ** 2)
-    opt_status = "with optimizer" if save_optimizer else "without optimizer"
+    opt_status = "with optimizer" if optimizer_saved else "without optimizer"
     print(f"Checkpoint saved to {path} ({size_mb:.2f} MB, {opt_status})")
     return path

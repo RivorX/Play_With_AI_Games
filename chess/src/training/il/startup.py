@@ -3,6 +3,8 @@
 import sys
 from pathlib import Path
 
+import torch
+
 from src.model import load_checkpoint_file, resolve_model_spec, transfer_matching_weights
 from src.models.catalog import (
     load_checkpoint_metadata,
@@ -194,54 +196,6 @@ def ask_il_architecture(available_profiles, default_architecture=None, input_fn=
         except ValueError:
             pass
         print(f"Invalid choice. Enter a number from 1 to {len(architecture_ids)}.")
-
-
-def ask_il_target_positions(default_millions=15):
-    """Ask for the IL training-position target in millions, or max for all."""
-    default_is_max = isinstance(default_millions, str) and default_millions.strip().lower() in {
-        "max",
-        "all",
-        "wszystkie",
-    }
-    if default_is_max:
-        if not sys.stdin.isatty():
-            return "max"
-        default_text = "max"
-        default_millions = None
-    else:
-        try:
-            default_millions = float(default_millions)
-        except (TypeError, ValueError):
-            default_millions = 15.0
-        default_millions = max(1.0, default_millions)
-        default_text = f"{default_millions:g}"
-
-    if not sys.stdin.isatty():
-        return int(round(default_millions * 1_000_000))
-
-    _print_block_title("IL Data")
-    print("How many million positions should IL use?")
-    print("Enter a number, or max for all available positions.")
-
-    while True:
-        try:
-            raw = input(f"Target positions in millions (default {default_text}): ").strip().lower()
-        except EOFError:
-            raw = ""
-
-        if not raw:
-            raw = default_text
-        if raw in {"max", "all", "wszystkie"}:
-            return "max"
-
-        raw = raw.replace(",", ".")
-        try:
-            value = float(raw)
-            if value > 0:
-                return int(round(value * 1_000_000))
-        except ValueError:
-            pass
-        print("Invalid value. Enter a number like 15, or max.")
 
 
 def ask_transfer_freeze_epochs(default_epochs=0):
@@ -604,6 +558,24 @@ def _build_checkpoint_catalog(candidates, model, device, base_dir):
             entry["error"] = "missing model_state_dict"
             catalog.append(entry)
             continue
+        entry["checkpoint_role"] = checkpoint.get("checkpoint_role")
+        saved_il_dataset = (
+            checkpoint.get("il_dataset")
+            or checkpoint.get("v10_dataset")
+            or {}
+        )
+        if not isinstance(saved_il_dataset, dict):
+            saved_il_dataset = {}
+        entry["il_dataset_id"] = (
+            checkpoint.get("il_dataset_id")
+            or checkpoint.get("v10_dataset_id")
+            or saved_il_dataset.get("dataset_id")
+        )
+        sampler_state = checkpoint.get("adaptive_sampler_state")
+        saved_epoch_size = _safe_int(checkpoint.get("adaptive_epoch_size"))
+        if saved_epoch_size is None and isinstance(sampler_state, dict):
+            saved_epoch_size = _safe_int(sampler_state.get("epoch_size"))
+        entry["adaptive_epoch_size"] = saved_epoch_size
         optimizer_state = checkpoint.get("optimizer_state_dict")
         optimizer_policy = checkpoint.get("optimizer_policy")
         if optimizer_policy is None and isinstance(optimizer_state, dict):
@@ -638,11 +610,15 @@ def _build_checkpoint_catalog(candidates, model, device, base_dir):
                     )
                     if active_decay_start is None:
                         active_decay_start = scheduler_state.get("decay_start_epoch")
+                    active_decay_end = scheduler_state.get("active_decay_end_epoch")
+                    if active_decay_end is None:
+                        active_decay_end = (
+                            int(active_decay_start)
+                            + int(scheduler_state.get("decay_epochs"))
+                        )
                     entry["scheduler_remaining_cooldown"] = max(
                         0,
-                        int(active_decay_start)
-                        + int(scheduler_state.get("decay_epochs"))
-                        - int(scheduler_state.get("last_epoch", 0)),
+                        int(active_decay_end) - int(scheduler_state.get("last_epoch", 0)),
                     )
                 except (TypeError, ValueError, OverflowError):
                     pass
@@ -669,6 +645,8 @@ def _build_checkpoint_catalog(candidates, model, device, base_dir):
             not target_architecture or source_architecture == target_architecture
         )
         if not architecture_compatible:
+            compat["strict_resume_ok"] = False
+        if entry.get("checkpoint_role") == "inference":
             compat["strict_resume_ok"] = False
         entry.update(compat)
         entry["architecture_compatible"] = architecture_compatible
@@ -977,6 +955,15 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
     transfer_freeze_epochs = int(startup_plan.get("transfer_freeze_epochs", 0) or 0)
     transfer_trainable_param_names = list(startup_plan.get("transfer_trainable_param_names") or [])
     transfer_post_unfreeze_lr = _safe_float(startup_plan.get("transfer_post_unfreeze_lr"))
+    adaptive_sampler_state = None
+    adaptive_dataset_id = None
+    adaptive_pool_factor = None
+    adaptive_epoch_size = None
+    il_dataset_id = None
+    il_legacy_data_transition = False
+    v10_dataset_id = None
+    v10_legacy_validation = False
+    resume_rng_state = None
 
     if start_mode in {"resume", "transfer"}:
         if selected_checkpoint_label is None:
@@ -1022,8 +1009,48 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
             print(f"  checkpoint scan warning: {selected_entry['error']}")
 
         checkpoint = load_checkpoint_file(str(selected_checkpoint), device)
+        if (
+            start_mode == "resume"
+            and checkpoint.get("checkpoint_role") == "inference"
+        ):
+            raise ValueError(
+                "This is an inference-only best checkpoint and cannot resume training. "
+                "Choose the run's latest.pt checkpoint for full resume, or select Transfer."
+            )
         if "model_state_dict" not in checkpoint:
             raise KeyError(f"Checkpoint missing 'model_state_dict': {selected_checkpoint}")
+        if start_mode == "resume":
+            adaptive_sampler_state = checkpoint.get("adaptive_sampler_state")
+            adaptive_dataset_id = checkpoint.get("adaptive_dataset_id")
+            adaptive_pool_factor = _safe_float(checkpoint.get("adaptive_pool_factor"))
+            adaptive_epoch_size = _safe_int(checkpoint.get("adaptive_epoch_size"))
+            if adaptive_epoch_size is None and isinstance(adaptive_sampler_state, dict):
+                adaptive_epoch_size = _safe_int(adaptive_sampler_state.get("epoch_size"))
+            # The old V10 writer used v10_dataset_id. New shared-pipeline
+            # checkpoints write il_dataset_id for every registered encoder.
+            saved_dataset_settings = (
+                checkpoint.get("il_dataset")
+                or checkpoint.get("v10_dataset")
+                or {}
+            )
+            v10_dataset_id = checkpoint.get("v10_dataset_id")
+            il_dataset_id = (
+                checkpoint.get("il_dataset_id")
+                or v10_dataset_id
+                or saved_dataset_settings.get("dataset_id")
+            )
+            if il_dataset_id is not None:
+                il_dataset_id = str(il_dataset_id)
+            if not adaptive_dataset_id:
+                adaptive_dataset_id = il_dataset_id
+            if not adaptive_dataset_id and isinstance(adaptive_sampler_state, dict):
+                adaptive_dataset_id = adaptive_sampler_state.get("dataset_id")
+            # All old checkpoints predate the unified curated pool. Restore
+            # model/optimizer state, then start dataset and sampler continuity
+            # explicitly from the new pool.
+            il_legacy_data_transition = not bool(il_dataset_id)
+            v10_legacy_validation = il_legacy_data_transition
+            resume_rng_state = checkpoint.get("rng_state")
         if start_mode == "resume":
             target_wsd_plan = (
                 scheduler.phase_plan
@@ -1222,6 +1249,21 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
                         best_monitor_loss=best_val_loss,
                         latest_monitor_loss=checkpoint.get("early_stop_monitor_loss"),
                     )
+                if il_legacy_data_transition:
+                    # Preserve loaded model, optimizer and LR trajectory, but
+                    # establish a fresh comparison baseline for the curated
+                    # validation split used by the shared data pipeline.
+                    best_val_loss = float("inf")
+                    patience_counter = 0
+                    if getattr(scheduler, "scheduler_name", "cosine") == "wsd":
+                        scheduler.set_significant_improvement_reference(
+                            None,
+                            reset_bad_epochs=True,
+                        )
+                    print(
+                        "Resume: legacy checkpoint has no curated dataset identity. "
+                        "The validation monitor baseline was reset."
+                    )
                 if (
                     getattr(scheduler, "scheduler_name", "cosine") == "wsd"
                     and startup_plan.get("wsd_resume_schedule_choice") == "current"
@@ -1295,4 +1337,13 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
         "transfer_freeze_epochs": transfer_freeze_epochs,
         "transfer_trainable_param_names": transfer_trainable_param_names,
         "transfer_post_unfreeze_lr": transfer_post_unfreeze_lr,
+        "adaptive_sampler_state": adaptive_sampler_state,
+        "adaptive_dataset_id": adaptive_dataset_id,
+        "adaptive_pool_factor": adaptive_pool_factor,
+        "adaptive_epoch_size": adaptive_epoch_size,
+        "il_dataset_id": il_dataset_id,
+        "il_legacy_data_transition": il_legacy_data_transition,
+        "v10_dataset_id": v10_dataset_id,
+        "v10_legacy_validation": v10_legacy_validation,
+        "resume_rng_state": resume_rng_state,
     }

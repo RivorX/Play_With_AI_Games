@@ -414,7 +414,10 @@ def load_model_from_checkpoint(checkpoint_path, config, device, verbose=False):
 def _discover_models(base_dir, config):
     models_dir = base_dir / config["paths"]["models_dir"]
     all_models = list(models_dir.glob("*.pt"))
-    all_models.extend((models_dir / "IL").rglob("*.pt"))
+    all_models.extend(
+        path for path in (models_dir / "IL").rglob("*.pt")
+        if path.name.casefold() != "latest.pt" or not path.with_name("best.pt").is_file()
+    )
     all_models.extend((models_dir / "RL").rglob("*.pt"))
     all_models.sort(key=lambda path: path.stat().st_mtime, reverse=True)
     return models_dir, all_models

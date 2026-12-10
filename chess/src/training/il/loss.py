@@ -17,7 +17,13 @@ def _weighted_mean(losses, sample_weight=None):
     return (losses * weights).sum() / weights.sum().clamp_min(1.0e-8)
 
 
-def policy_cross_entropy(policy_logits, target_indices, sample_weight=None, label_smoothing=0.0):
+def policy_cross_entropy(
+    policy_logits,
+    target_indices,
+    sample_weight=None,
+    label_smoothing=0.0,
+    return_per_sample=False,
+):
     """Cross entropy for legal PGN target moves in the full policy index space."""
     target_indices = target_indices.reshape(-1).long()
     losses = F.cross_entropy(
@@ -26,7 +32,8 @@ def policy_cross_entropy(policy_logits, target_indices, sample_weight=None, labe
         reduction='none',
         label_smoothing=max(0.0, float(label_smoothing or 0.0)),
     )
-    return _weighted_mean(losses, sample_weight)
+    weighted_loss = _weighted_mean(losses, sample_weight)
+    return (weighted_loss, losses) if return_per_sample else weighted_loss
 
 
 def sparse_policy_cross_entropy(
@@ -35,6 +42,7 @@ def sparse_policy_cross_entropy(
     target_policy_values,
     sample_weight=None,
     label_smoothing=0.0,
+    return_per_sample=False,
 ):
     """Sparse empirical policy CE in the full policy index space."""
     num_classes = int(policy_logits.size(1))
@@ -82,7 +90,12 @@ def sparse_policy_cross_entropy(
         losses = sparse_loss.mul(1.0 - smoothing).add(uniform_losses, alpha=smoothing)
     else:
         losses = sparse_loss
-    return _weighted_mean(losses, sample_weight)
+    weighted_loss = _weighted_mean(losses, sample_weight)
+    # Sampler feedback needs cross-entropy against the empirical target before
+    # label smoothing.  Smoothing is useful for optimizer regularization, but
+    # subtracting empirical target entropy from a smoothed CE would not be a
+    # KL/excess-loss estimate.
+    return (weighted_loss, sparse_loss) if return_per_sample else weighted_loss
 
 
 class WDLLoss(nn.Module):
@@ -188,13 +201,19 @@ class CombinedLoss(nn.Module):
     2. Value: WDL classification (Win/Draw/Loss)
     """
     
-    def __init__(self, config, capture_task_objectives=False):
+    def __init__(
+        self,
+        config,
+        capture_task_objectives=False,
+        capture_sampler_feedback=False,
+    ):
         """
         Args:
             config: Training configuration dict
         """
         super().__init__()
         self.capture_task_objectives = bool(capture_task_objectives)
+        self.capture_sampler_feedback = bool(capture_sampler_feedback)
         
         # Extract weights
         self.policy_weight = config['imitation_learning']['policy_loss_weight']
@@ -254,21 +273,66 @@ class CombinedLoss(nn.Module):
         sample_weight = targets.get('sample_weight')
         policy_sample_weight = targets.get('policy_sample_weight', sample_weight)
         value_sample_weight = targets.get('value_sample_weight', sample_weight)
+        sampler_policy_gap = None
+        sampler_value_gap = None
         if targets.get('policy_indices') is not None and targets.get('policy_values') is not None:
-            policy_loss = sparse_policy_cross_entropy(
+            policy_result = sparse_policy_cross_entropy(
                 predictions['policy'],
                 targets['policy_indices'],
                 targets['policy_values'],
                 sample_weight=policy_sample_weight,
                 label_smoothing=self.policy_label_smoothing,
+                return_per_sample=self.capture_sampler_feedback,
             )
+            if self.capture_sampler_feedback:
+                policy_loss, policy_losses = policy_result
+                policy_targets = targets['policy_values'].to(
+                    device=policy_losses.device, dtype=torch.float32
+                ).clamp_min(0.0)
+                policy_indices = targets['policy_indices'].to(
+                    device=policy_losses.device, dtype=torch.long
+                )
+                policy_valid = (
+                    (policy_indices >= 0)
+                    & (policy_indices < predictions['policy'].size(1))
+                    & (policy_targets > 0.0)
+                )
+                policy_mass = torch.where(
+                    policy_valid, policy_targets, torch.zeros_like(policy_targets)
+                ).sum(dim=1, keepdim=True).clamp_min(1.0e-8)
+                policy_probabilities = torch.where(
+                    policy_valid, policy_targets, torch.zeros_like(policy_targets)
+                ) / policy_mass
+                policy_entropy = -(
+                    policy_probabilities
+                    * policy_probabilities.clamp_min(1.0e-12).log()
+                ).sum(dim=1)
+                sampler_policy_gap = (policy_losses - policy_entropy).clamp_min(0.0)
+            else:
+                policy_loss = policy_result
         else:
-            policy_loss = policy_cross_entropy(
+            policy_result = policy_cross_entropy(
                 predictions['policy'],
                 targets['moves'],
                 sample_weight=policy_sample_weight,
                 label_smoothing=self.policy_label_smoothing,
+                return_per_sample=self.capture_sampler_feedback,
             )
+            if self.capture_sampler_feedback:
+                policy_loss, policy_losses = policy_result
+                if self.policy_label_smoothing > 0.0:
+                    # Preserve the label-smoothed training objective while
+                    # measuring feedback against the actual hard move target.
+                    sampler_policy_losses = F.cross_entropy(
+                        predictions['policy'].float(),
+                        targets['moves'].reshape(-1).long(),
+                        reduction='none',
+                    )
+                else:
+                    sampler_policy_losses = policy_losses
+                sampler_policy_gap = sampler_policy_losses.clamp_min(0.0)
+            else:
+                policy_loss = policy_result
         
         target_wdl = targets.get('value_wdl')
         scalar_target_wdl = None
@@ -285,9 +349,20 @@ class CombinedLoss(nn.Module):
             value_log_probs = F.log_softmax(predictions['value'].float(), dim=1)
             value_losses = -(target_wdl.to(value_log_probs.dtype) * value_log_probs).sum(dim=1)
             value_loss = _weighted_mean(value_losses, value_sample_weight)
+            if self.capture_sampler_feedback:
+                value_entropy = -(
+                    scalar_target_wdl
+                    * scalar_target_wdl.clamp_min(1.0e-12).log()
+                ).sum(dim=1)
+                empirical_value_losses = -(
+                    scalar_target_wdl.to(value_log_probs.dtype) * value_log_probs
+                ).sum(dim=1)
+                sampler_value_gap = (
+                    empirical_value_losses - value_entropy
+                ).clamp_min(0.0)
         else:
             target_classes = self.value_loss_fn.targets_to_classes(targets['values'])
-            if value_sample_weight is not None:
+            if self.capture_sampler_feedback or value_sample_weight is not None:
                 if self.value_loss_fn.label_smoothing > 0:
                     smoothing = max(0.0, min(1.0, float(self.value_loss_fn.label_smoothing)))
                     hard_wdl = F.one_hot(target_classes, num_classes=3).to(
@@ -298,8 +373,18 @@ class CombinedLoss(nn.Module):
                     value_log_probs = F.log_softmax(predictions['value'].float(), dim=1)
                     value_losses = -(hard_wdl.to(value_log_probs.dtype) * value_log_probs).sum(dim=1)
                 else:
-                    value_losses = F.cross_entropy(predictions['value'], target_classes, reduction='none')
+                    value_losses = F.cross_entropy(
+                        predictions['value'], target_classes, reduction='none'
+                    )
                 value_loss = _weighted_mean(value_losses, value_sample_weight)
+                if self.capture_sampler_feedback:
+                    if self.value_loss_fn.label_smoothing > 0:
+                        sampler_value_losses = -value_log_probs.gather(
+                            1, target_classes.unsqueeze(1)
+                        ).squeeze(1)
+                    else:
+                        sampler_value_losses = value_losses
+                    sampler_value_gap = sampler_value_losses.clamp_min(0.0)
             else:
                 value_loss = self.value_loss_fn(
                     predictions['value'],
@@ -370,6 +455,9 @@ class CombinedLoss(nn.Module):
                 self.value_weight * value_loss
                 + self.moves_left_weight * moves_left_loss
             )
+            if self.capture_sampler_feedback:
+                loss_dict['_sampler_policy_gap'] = sampler_policy_gap.detach()
+                loss_dict['_sampler_value_gap'] = sampler_value_gap.detach()
         
         if include_scalar_metrics:
             loss_dict['total'] = total_loss.item()

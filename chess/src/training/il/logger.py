@@ -41,6 +41,199 @@ IL_GRADIENT_METRIC_KEYS = (
     'grad_policy_value_cosine',
 )
 IL_GRADIENT_COLUMNS = tuple(f'train_{key}' for key in IL_GRADIENT_METRIC_KEYS)
+IL_SAMPLER_PROGRESS_METRIC_KEYS = (
+    'sampler_observed_progress_mean',
+    'sampler_observed_progress_top10_mean',
+    'sampler_observed_progress_positive_fraction',
+    'sampler_observed_progress_rows',
+)
+IL_SAMPLER_PROGRESS_COLUMNS = IL_SAMPLER_PROGRESS_METRIC_KEYS
+IL_PHASE_NAMES = ("opening", "middlegame", "endgame")
+IL_PHASE_METRIC_COLUMNS = tuple(
+    f"sampler_phase_{phase}_{metric}"
+    for phase in IL_PHASE_NAMES
+    for metric in ("share", "mean_exposure", "soft_fraction", "learning_progress")
+)
+
+
+def _il_header_number(summary, key):
+    value = (summary or {}).get(key)
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not isfinite(value):
+        return None
+    return value
+
+
+def _il_header_count(summary, key):
+    value = _il_header_number(summary, key)
+    if value is None or value < 0:
+        return None
+    return _format_million_count(value)
+
+
+def _il_header_percent(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not isfinite(value):
+        return None
+    return f"{100.0 * value:.1f}%"
+
+
+def _il_header_soft_metrics(summary):
+    soft_stats = (summary or {}).get("soft_stats") or {}
+    train = soft_stats.get("train") or {}
+    val = soft_stats.get("val") or {}
+    parts = []
+    train_rate = _il_header_percent(train.get("policy_soft_rate"))
+    val_rate = _il_header_percent(val.get("policy_soft_rate"))
+    if train_rate is not None or val_rate is not None:
+        parts.append(
+            f"multi-move policy T/V={train_rate or '—'}/{val_rate or '—'}"
+        )
+
+    train_effective = _il_header_number(train, "policy_target_effective_moves")
+    val_effective = _il_header_number(val, "policy_target_effective_moves")
+    if train_effective is not None or val_effective is not None:
+        left = f"{train_effective:.2f}" if train_effective is not None else "—"
+        right = f"{val_effective:.2f}" if val_effective is not None else "—"
+        parts.append(f"effective moves T/V={left}/{right}")
+
+    train_mass = _il_header_number(train, "policy_mass_kept_avg")
+    val_mass = _il_header_number(val, "policy_mass_kept_avg")
+    if train_mass is not None or val_mass is not None:
+        left = f"{train_mass:.3f}" if train_mass is not None else "—"
+        right = f"{val_mass:.3f}" if val_mass is not None else "—"
+        parts.append(f"retained mass T/V={left}/{right}")
+
+    train_occ = _il_header_number(train, "policy_occ_avg")
+    val_occ = _il_header_number(val, "policy_occ_avg")
+    if train_occ is not None or val_occ is not None:
+        left = f"{train_occ:.2f}" if train_occ is not None else "—"
+        right = f"{val_occ:.2f}" if val_occ is not None else "—"
+        parts.append(f"mean observations T/V={left}/{right}")
+    return parts
+
+
+def _il_header_card(summary, title, *, current=False):
+    summary = summary if isinstance(summary, dict) else {}
+    rows = []
+
+    source_count = summary.get("source_count")
+    if source_count is None:
+        source_count = summary.get("pgn_files")
+    try:
+        source_count = int(source_count) if source_count is not None else None
+    except (TypeError, ValueError, OverflowError):
+        source_count = None
+    dataset_settings = (
+        summary.get("il_dataset")
+        or summary.get("v10_dataset")
+        or {}
+    )
+    is_curated = bool(
+        dataset_settings.get("enabled")
+        or dataset_settings.get("dataset_id")
+    )
+    source_parts = []
+    if source_count is not None and (source_count > 0 or not is_curated):
+        source_parts.append(f"{source_count:,} PGN sources")
+    elif is_curated:
+        source_parts.append("source count not recorded")
+    dataset_id = dataset_settings.get("dataset_id")
+    if dataset_id:
+        source_parts.append(f"dataset {str(dataset_id)[-12:]}")
+    if source_parts:
+        rows.append(("Source", " · ".join(source_parts)))
+
+    raw = _il_header_count(summary, "raw_positions")
+    ppg = _il_header_count(summary, "positions_per_game_positions")
+    dedup = _il_header_count(summary, "sample_dedup_positions")
+    stages = []
+    if raw is not None:
+        stages.append(f"raw {raw}")
+    if ppg is not None:
+        stages.append(f"after game sampling {ppg}")
+    if dedup is not None:
+        stages.append(f"after deduplication {dedup}")
+    if stages:
+        rows.append(("Preparation", " → ".join(stages)))
+
+    epoch_count = _il_header_count(summary, "train_epoch_positions")
+    epoch_total = _il_header_count(summary, "total_epoch_positions")
+    validation_count = _il_header_count(summary, "val_positions")
+    epoch_parts = []
+    if epoch_count is not None:
+        epoch_parts.append(f"{epoch_count} train / epoch")
+    if validation_count is not None:
+        epoch_parts.append(f"{validation_count} validation")
+    if epoch_total is not None:
+        epoch_parts.append(f"{epoch_total} total positions / epoch")
+    if epoch_parts:
+        rows.append(("Training", " · ".join(epoch_parts)))
+
+    train_pool = _il_header_count(summary, "train_positions")
+    val_pool = _il_header_count(summary, "val_positions")
+    total_pool = _il_header_count(summary, "total_pool_positions")
+    pool_parts = []
+    if train_pool is not None:
+        pool_parts.append(f"train candidates {train_pool}")
+    if val_pool is not None:
+        pool_parts.append(f"validation {val_pool}")
+    if total_pool is not None:
+        pool_parts.append(f"total {total_pool}")
+    if pool_parts:
+        rows.append(("Candidate pool", " · ".join(pool_parts)))
+
+    soft_cfg = summary.get("soft_targets") or {}
+    soft_enabled = soft_cfg.get("enabled")
+    soft_parts = _il_header_soft_metrics(summary)
+    if soft_enabled is False:
+        rows.append(("Soft targets", "Off"))
+    elif soft_enabled is True or soft_parts:
+        mode = soft_cfg.get("mode")
+        if mode:
+            soft_parts.insert(0, str(mode).replace("_", " "))
+        rows.append((
+            "Soft targets",
+            " · ".join(soft_parts) if soft_parts else "Enabled · detail not recorded",
+        ))
+
+    sampling = summary.get("train_sampling") or {}
+    dataset_settings = (
+        summary.get("il_dataset")
+        or summary.get("v10_dataset")
+        or {}
+    )
+    sampler_enabled = bool(sampling.get("enabled") or dataset_settings.get("enabled"))
+    if sampler_enabled:
+        sampler_parts = []
+        sampler_mode = sampling.get("mode") or dataset_settings.get("pool_mode")
+        if sampler_mode:
+            sampler_parts.append(str(sampler_mode).replace("_", " "))
+        train_pool_value = _il_header_number(summary, "train_positions")
+        epoch_value = _il_header_number(summary, "train_epoch_positions")
+        if train_pool_value is not None and epoch_value and epoch_value > 0:
+            sampler_parts.append(f"actual pool/epoch={train_pool_value / epoch_value:.2f}×")
+        target_exposure = dataset_settings.get("target_mean_exposure")
+        try:
+            if target_exposure is not None and float(target_exposure) > 0:
+                sampler_parts.append(f"target exposure={float(target_exposure):g}×")
+        except (TypeError, ValueError, OverflowError):
+            pass
+        if sampler_parts:
+            rows.append(("Sampler", " · ".join(sampler_parts)))
+
+    version = summary.get("version")
+    if version:
+        title = f"{title} · {version}"
+    if not rows:
+        rows.append(("Data", "Summary fields were not saved for this run"))
+    return {"title": title, "rows": rows, "current": bool(current)}
 
 
 class ILLoggerMixin:
@@ -99,14 +292,18 @@ class ILLoggerMixin:
 
         # Older runs predate optimizer telemetry.  Extend both the copied
         # header and historical rows so resumed epochs remain column-aligned.
-        missing_gradient_columns = [column for column in IL_GRADIENT_COLUMNS if column not in header]
-        if missing_gradient_columns:
+        missing_telemetry_columns = [
+            column
+            for column in (*IL_GRADIENT_COLUMNS, *IL_SAMPLER_PROGRESS_COLUMNS, *IL_PHASE_METRIC_COLUMNS)
+            if column not in header
+        ]
+        if missing_telemetry_columns:
             old_width = len(header)
-            header.extend(missing_gradient_columns)
+            header.extend(missing_telemetry_columns)
             for row in kept_rows:
                 if len(row) < old_width:
                     row.extend([''] * (old_width - len(row)))
-                row.extend([''] * len(missing_gradient_columns))
+                row.extend([''] * len(missing_telemetry_columns))
 
         try:
             shutil.copy2(source_csv_path, self.csv_path.with_suffix(self.csv_path.suffix + ".pre_resume_copy"))
@@ -215,6 +412,8 @@ class ILLoggerMixin:
             'train_soft_policy_mass_kept_avg', 'train_soft_policy_mass_kept_min',
             'val_soft_occurrence_avg', 'val_soft_occurrence_max', 'val_soft_sample_weight_avg',
             'val_soft_policy_mass_kept_avg', 'val_soft_policy_mass_kept_min',
+            *IL_SAMPLER_PROGRESS_COLUMNS,
+            *IL_PHASE_METRIC_COLUMNS,
         ]:
             setattr(self, name, [])
         self.estimated_elos = []
@@ -222,6 +421,10 @@ class ILLoggerMixin:
         self.il_mode_elo_markers = []
         for key in IL_GRADIENT_METRIC_KEYS:
             setattr(self, f'train_{key}', [])
+        for column in IL_SAMPLER_PROGRESS_COLUMNS:
+            setattr(self, column, [])
+        for column in IL_PHASE_METRIC_COLUMNS:
+            setattr(self, column, [])
 
     def _load_il_plot_history(self, rows):
         for row in rows:
@@ -287,6 +490,10 @@ class ILLoggerMixin:
             self._ensure_il_gradient_storage()
             for key, column in zip(IL_GRADIENT_METRIC_KEYS, IL_GRADIENT_COLUMNS):
                 getattr(self, f'train_{key}').append(_csv_float(row, column, None))
+            for column in IL_SAMPLER_PROGRESS_COLUMNS:
+                getattr(self, column).append(_csv_float(row, column, None))
+            for column in IL_PHASE_METRIC_COLUMNS:
+                getattr(self, column).append(_csv_float(row, column, None))
             # Older CSVs lack a validity marker, so all-zero probe triplets
             # cannot be distinguished from unsupported probes. Treat them as
             # missing instead of presenting them as evidence of neutral gradients.
@@ -863,6 +1070,37 @@ class ILLoggerMixin:
     def _plot_il(self):
         """Plot IL training progress"""
         context_lines = self._build_plot_context_lines(wrap_width=150)
+        model_line = next(
+            (line for line in context_lines if str(line).startswith("Model:")), ""
+        )
+        run_line = next(
+            (line for line in context_lines if str(line).startswith("Run:")), ""
+        )
+        header_cards = []
+        previous_summary = self.resume_source_summary
+        if isinstance(previous_summary, dict) and previous_summary:
+            header_cards.append(_il_header_card(
+                previous_summary, "Previous run", current=False
+            ))
+        elif (
+            str((self.run_summary_metadata or {}).get("start_mode", "")).lower() == "resume"
+            or "resumed" in str(run_line).lower()
+        ):
+            header_cards.append({
+                "title": "Previous run",
+                "rows": [("Data", "Previous data summary is unavailable")],
+                "current": False,
+            })
+        if isinstance(self.run_summary_metadata, dict):
+            header_cards.append(_il_header_card(
+                self.run_summary_metadata, "Current run", current=True
+            ))
+        else:
+            header_cards.append({
+                "title": "Current run",
+                "rows": [("Data", "Current dataset summary has not been loaded yet")],
+                "current": True,
+            })
         elo_points, elo_epoch_markers, elo_mode_markers = self._il_elo_visual_data()
 
         def _is_finite(value):
@@ -1120,6 +1358,19 @@ class ILLoggerMixin:
             self.val_soft_policy_mass_kept_avg, self.val_soft_policy_mass_kept_min,
         )
         outcome_panels = [(5, 0)] if _has_finite_values(*soft_panel_series) else []
+        sampler_progress_series = tuple(
+            getattr(self, key) for key in IL_SAMPLER_PROGRESS_METRIC_KEYS[:3]
+        )
+        sampler_panels = (
+            [(6, 0)] if _has_finite_values(*sampler_progress_series) else []
+        )
+        phase_metric_series = tuple(
+            getattr(self, column) for column in IL_PHASE_METRIC_COLUMNS
+        )
+        phase_panels = (
+            [(7, 0), (7, 1), (7, 2), (7, 3)]
+            if _has_finite_values(*phase_metric_series) else []
+        )
         has_finite_elo = any(
             _is_finite(epoch) and _is_finite(value) for epoch, value in elo_points
         ) or any(
@@ -1145,6 +1396,8 @@ class ILLoggerMixin:
             ('Moves-Left Auxiliary Task', moves_left_panels, _section_columns(len(moves_left_panels), 3)),
             ('Optimizer Diagnostics', optimizer_panels, _section_columns(len(optimizer_panels), 3)),
             ('Data Diagnostics and Outcomes', outcome_panels, _section_columns(len(outcome_panels), 3)),
+            ('Sampler Learning Progress', sampler_panels, 1),
+            ('Dataset Phase Distribution · phase estimated by pieces on board', phase_panels, 2),
         ]
         fig, axes = create_dashboard(sections, width=19.0, panel_height=3.5)
 
@@ -1793,11 +2046,112 @@ class ILLoggerMixin:
                 continue
             _draw_resume_markers(marker_ax, annotate=(panel_key == (0, 0)))
 
+        if (6, 0) in axes:
+            ax = axes[6, 0]
+            progress_lines = (
+                ('Mean across revisits', self.sampler_observed_progress_mean, '#2563EB', '-'),
+                ('Top 10% mean', self.sampler_observed_progress_top10_mean, '#7C3AED', '--'),
+                ('Share improving', self.sampler_observed_progress_positive_fraction, '#16A34A', ':'),
+            )
+            for label, series, color, style in progress_lines:
+                plot_xs = []
+                plot_ys = []
+                for x_value, y_value in zip(self.iterations, series):
+                    if not _is_finite(x_value):
+                        continue
+                    plot_xs.append(float(x_value))
+                    plot_ys.append(
+                        float(y_value) if _is_finite(y_value) else float('nan')
+                    )
+                if any(_is_finite(value) for value in series):
+                    ax.plot(
+                        plot_xs, plot_ys, label=label, color=color,
+                        linestyle=style, marker='o', linewidth=2.0,
+                        markersize=4, alpha=0.92,
+                    )
+            _style_axis(
+                ax,
+                'Repeat-only Loss-drop Proxy',
+                'Normalized progress',
+                percent=True,
+            )
+            _set_percent_ylim(
+                ax,
+                [value for series in sampler_progress_series for value in series],
+                min_pad=0.02,
+                include=[0.0],
+            )
+            ax.axhline(0.0, color=colors['muted'], linestyle=':', linewidth=1.0)
+            observed_rows = _latest_finite(self.sampler_observed_progress_rows)
+            if observed_rows is not None:
+                ax.text(
+                    0.99, 0.97, f'Latest measured revisits: {observed_rows:,.0f}',
+                    transform=ax.transAxes, ha='right', va='top', fontsize=8,
+                    color='#334155',
+                    bbox=dict(boxstyle='round,pad=0.25', fc='white', ec='#CBD5E1', alpha=0.9),
+                )
+            _legend_below(ax, ncol=3)
+
+        if phase_panels:
+            phase_colors = {
+                "opening": "#0F766E",
+                "middlegame": "#2563EB",
+                "endgame": "#C2410C",
+            }
+            phase_labels = {
+                "opening": "Opening · ≥22 pieces",
+                "middlegame": "Middlegame · 12–21 pieces",
+                "endgame": "Endgame · ≤11 pieces",
+            }
+
+            def plot_phase_metric(axis_key, metric, title, ylabel, percent=False):
+                ax = axes[axis_key]
+                all_values = []
+                for phase in IL_PHASE_NAMES:
+                    values = getattr(self, f"sampler_phase_{phase}_{metric}")
+                    plot_xs = []
+                    plot_ys = []
+                    for x_value, y_value in zip(self.iterations, values):
+                        if not _is_finite(x_value):
+                            continue
+                        plot_xs.append(float(x_value))
+                        plot_ys.append(
+                            float(y_value) if _is_finite(y_value) else float("nan")
+                        )
+                    if any(_is_finite(value) for value in values):
+                        ax.plot(
+                            plot_xs,
+                            plot_ys,
+                            label=phase_labels[phase],
+                            color=phase_colors[phase],
+                            marker="o",
+                            linewidth=2.0,
+                            markersize=3.5,
+                        )
+                    all_values.extend(values)
+                _style_axis(ax, title, ylabel, percent=percent)
+                if percent:
+                    _set_percent_ylim(ax, all_values, min_pad=0.02, include=[0.0])
+                _legend_below(ax, ncol=1)
+
+            plot_phase_metric((7, 0), "share", "Sampled Position Mix", "Epoch share", percent=True)
+            axes[7, 0].set_ylim(0.0, 1.0)
+            plot_phase_metric((7, 1), "mean_exposure", "Mean Prior Exposures", "Exposure count")
+            axes[7, 1].set_ylim(bottom=0.0)
+            plot_phase_metric((7, 2), "soft_fraction", "Soft Target Share", "Samples with soft targets", percent=True)
+            axes[7, 2].set_ylim(0.0, 1.0)
+            plot_phase_metric((7, 3), "learning_progress", "Learning Progress by Phase", "Observed progress", percent=True)
+            axes[7, 3].axhline(0.0, color=colors["muted"], linestyle=":", linewidth=1.0)
+
         finish_dashboard(
             fig,
             self.plot_path,
             'IL Training Progress',
-            context_lines[:4],
+            header={
+                "model": model_line,
+                "run": run_line,
+                "cards": header_cards,
+            },
         )
 
         print(f"Plot saved to: {self.plot_path}")
@@ -1985,6 +2339,14 @@ class ILLoggerMixin:
             train_metrics.get(key, '') if train_metrics else ''
             for key in IL_GRADIENT_METRIC_KEYS
         ])
+        row.extend([
+            train_metrics.get(column, '') if train_metrics else ''
+            for column in IL_SAMPLER_PROGRESS_COLUMNS
+        ])
+        row.extend([
+            train_metrics.get(column, '') if train_metrics else ''
+            for column in IL_PHASE_METRIC_COLUMNS
+        ])
 
         # Store for plotting
         self.iterations.append(iteration)
@@ -1996,6 +2358,14 @@ class ILLoggerMixin:
         for key in IL_GRADIENT_METRIC_KEYS:
             getattr(self, f'train_{key}').append(
                 train_metrics.get(key) if train_metrics else None
+            )
+        for column in IL_SAMPLER_PROGRESS_COLUMNS:
+            getattr(self, column).append(
+                train_metrics.get(column) if train_metrics else None
+            )
+        for column in IL_PHASE_METRIC_COLUMNS:
+            getattr(self, column).append(
+                train_metrics.get(column) if train_metrics else None
             )
 
         if train_metrics:

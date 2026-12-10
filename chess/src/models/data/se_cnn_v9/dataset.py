@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from filelock import FileLock
 from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.data._utils.collate import default_collate
 from tqdm import tqdm
@@ -4240,6 +4241,7 @@ def _build_index_cache_paths(metadata, config):
         'train_soft_value_sample_weight': cache_dir / f"il_soft_{soft_digest}_train_value_sample_weight.npy",
         'train_soft_moves_left_log': cache_dir / f"il_soft_{soft_digest}_train_moves_left_log.npy",
         'train_soft_policy_mass_kept': cache_dir / f"il_soft_{soft_digest}_train_policy_mass_kept.npy",
+        'train_sampler_features': cache_dir / f"il_sampler_v1_{index_digest}_{soft_digest}_train.npy",
         'val_soft_policy_indices': cache_dir / f"il_soft_{soft_digest}_val_policy_indices.npy",
         'val_soft_policy_values': cache_dir / f"il_soft_{soft_digest}_val_policy_values.npy",
         'val_soft_value_wdl': cache_dir / f"il_soft_{soft_digest}_val_value_wdl.npy",
@@ -4249,6 +4251,7 @@ def _build_index_cache_paths(metadata, config):
         'val_soft_value_sample_weight': cache_dir / f"il_soft_{soft_digest}_val_value_sample_weight.npy",
         'val_soft_moves_left_log': cache_dir / f"il_soft_{soft_digest}_val_moves_left_log.npy",
         'val_soft_policy_mass_kept': cache_dir / f"il_soft_{soft_digest}_val_policy_mass_kept.npy",
+        'val_sampler_features': cache_dir / f"il_sampler_v1_{index_digest}_{soft_digest}_val.npy",
         'legacy_train_soft_digest': legacy_final_digests[0],
         'legacy_val_soft_digest': legacy_final_digests[0],
         'legacy_soft_digests': legacy_final_digests,
@@ -4673,6 +4676,15 @@ class BinaryChessDataset(Dataset):
             return indices
 
         cache_path = Path(self.index_cache_path)
+        # V10 passes the already opened immutable indices mmap from its
+        # manifest loader. Reuse it instead of opening the same multi-GB file
+        # a second time; keep the path so spawned workers can reopen it.
+        if isinstance(indices, np.memmap) and indices.dtype == np.dtype(np.uint32):
+            try:
+                if Path(indices.filename).resolve() == cache_path.resolve():
+                    return indices
+            except (OSError, TypeError, ValueError):
+                pass
         if cache_path.exists():
             cached = None
             try:
@@ -4775,6 +4787,26 @@ class BinaryChessDataset(Dataset):
             batch_boards = np.empty(batch_shape, dtype=self.board_np_dtype)
 
         batched_soft_targets = self._gather_soft_target_batch(indices)
+        selected_rows = np.asarray(indices, dtype=np.intp)
+        raw_indices = np.asarray(self.indices[selected_rows], dtype=np.int64)
+        if not raw_indices.flags.c_contiguous or not raw_indices.flags.aligned:
+            raw_indices = np.ascontiguousarray(raw_indices, dtype=np.int64)
+        self._ensure_mmap()
+        from src.mcts.native import get_native_mcts
+
+        packed_rows = np.frombuffer(self._mmap, dtype=np.uint8)
+        repetition_rows = (
+            np.frombuffer(self._repetition_mmap, dtype=np.uint8)
+            if self.repetition_plane_mode == 'exact' else None
+        )
+        get_native_mcts().write_v10_compact_stack_batch(
+            packed_rows,
+            raw_indices,
+            self.position_size,
+            self.history_positions,
+            repetition_rows,
+            batch_boards,
+        )
         samples = (
             _ILPreallocatedBatch(board_tensor, batched_soft_targets)
             if board_tensor is not None or batched_soft_targets is not None
@@ -4784,6 +4816,7 @@ class BinaryChessDataset(Dataset):
             self._get_item(
                 idx,
                 board_out=batch_boards[batch_idx],
+                v10_board_preencoded=True,
                 soft_target_batch=batched_soft_targets,
                 soft_target_batch_idx=batch_idx,
             )
@@ -4836,6 +4869,7 @@ class BinaryChessDataset(Dataset):
         idx,
         *,
         board_out=None,
+        v10_board_preencoded=False,
         soft_target_batch=None,
         soft_target_batch_idx=None,
     ):
@@ -4945,7 +4979,7 @@ class BinaryChessDataset(Dataset):
         history_tensors = []
         v10_history_count = 0
         
-        if self.history_positions > 0:
+        if self.history_positions > 0 and not v10_board_preencoded:
             current_offset = position_idx - 1
             collected_history = 0
             
@@ -4979,7 +5013,7 @@ class BinaryChessDataset(Dataset):
                 while len(history_tensors) < self.history_positions:
                     history_tensors.insert(0, self._empty_history_tensor)
 
-        if self.input_encoder_id == 'planes_history_v2':
+        if self.input_encoder_id == 'planes_history_v2' and not v10_board_preencoded:
             # The history rows and current row are contiguous in the mmap.
             # One native call decodes them directly into the final sample.
             from src.mcts.native import get_native_mcts
@@ -5400,6 +5434,249 @@ def _load_informative_soft_rows(path, total_rows, dtype):
         return np.asarray(rows, dtype=dtype)
     except (OSError, ValueError):
         return None
+
+
+_ADAPTIVE_SAMPLER_FEATURE_DTYPE = np.dtype([
+    ('game', '<u4'),
+    ('position', '<u8'),
+    ('bucket', 'u1'),
+    ('quality', '<f4'),
+    ('rarity', '<f4'),
+    ('soft_score', '<f4'),
+])
+
+
+def _adaptive_position_hashes(board_bytes, turn_parity):
+    """Hash compact board state plus side-to-move without clocks/history."""
+    count = int(len(board_bytes))
+    words = np.zeros((count, 5), dtype=np.uint64)
+    packed_bytes = words.view(np.uint8).reshape(count, 40)
+    packed_bytes[:, :34] = board_bytes[:, :34]
+    packed_bytes[:, 34] = turn_parity
+    result = np.full(count, np.uint64(0xCBF29CE484222325), dtype=np.uint64)
+    prime = np.uint64(0x100000001B3)
+    with np.errstate(over='ignore'):
+        for column in range(words.shape[1]):
+            result ^= words[:, column]
+            result *= prime
+        result ^= result >> np.uint64(33)
+        result *= np.uint64(0xFF51AFD7ED558CCD)
+        result ^= result >> np.uint64(33)
+        result *= np.uint64(0xC4CEB9FE1A85EC53)
+        result ^= result >> np.uint64(33)
+    return result
+
+
+def _load_or_build_adaptive_features(
+    binary_file,
+    position_size,
+    indices,
+    soft_targets,
+    feature_path,
+    *,
+    chunk_size=250_000,
+):
+    """Load or build compact, deterministic features aligned with train rows."""
+    feature_path = Path(feature_path)
+    expected_count = len(indices)
+    cached = _load_adaptive_feature_cache(feature_path, expected_count)
+    if cached is not None:
+        return cached
+
+    with FileLock(str(feature_path) + '.lock', timeout=600):
+        cached = _load_adaptive_feature_cache(feature_path, expected_count)
+        if cached is not None:
+            return cached
+        return _build_adaptive_feature_file(
+            binary_file,
+            position_size,
+            indices,
+            soft_targets,
+            feature_path,
+            chunk_size=chunk_size,
+        )
+
+
+def _load_adaptive_feature_cache(feature_path, expected_count):
+    if not Path(feature_path).is_file():
+        return None
+    try:
+        cached = np.load(feature_path, mmap_mode='r', allow_pickle=False)
+        if (
+            cached.ndim == 1
+            and len(cached) == expected_count
+            and cached.dtype == _ADAPTIVE_SAMPLER_FEATURE_DTYPE
+        ):
+            return cached
+        _close_numpy_mmap(cached)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _build_adaptive_feature_file(
+    binary_file,
+    position_size,
+    indices,
+    soft_targets,
+    feature_path,
+    *,
+    chunk_size,
+):
+    feature_path = Path(feature_path)
+    expected_count = len(indices)
+
+    feature_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = feature_path.with_name(
+        f'.{feature_path.name}.{os.getpid()}.tmp'
+    )
+    rows = np.memmap(
+        binary_file,
+        dtype=np.dtype({
+            'names': ['board', 'game', 'move_idx'],
+            'formats': [('u1', (34,)), '<u4', '<u2'],
+            'offsets': [0, 38, 42],
+            'itemsize': int(position_size),
+        }),
+        mode='r',
+        shape=(Path(binary_file).stat().st_size // int(position_size),),
+    )
+    output = None
+    try:
+        output = np.lib.format.open_memmap(
+            temporary_path,
+            mode='w+',
+            dtype=_ADAPTIVE_SAMPLER_FEATURE_DTYPE,
+            shape=(expected_count,),
+        )
+        occurrences = (soft_targets or {}).get('occurrence_count')
+        policy_values = (soft_targets or {}).get('policy_values')
+        policy_mass = (soft_targets or {}).get('policy_mass_kept')
+        sample_weights = (soft_targets or {}).get('sample_weight')
+        max_occurrence = (
+            max(1.0, float(np.max(occurrences)))
+            if occurrences is not None and len(occurrences)
+            else 1.0
+        )
+        rarity_denominator = max(1.0, math.log1p(max_occurrence))
+        piece_count_lookup = _COMPACT_PIECE_COUNT_LOOKUP
+
+        for start in range(0, expected_count, max(1, int(chunk_size))):
+            stop = min(expected_count, start + max(1, int(chunk_size)))
+            pool_rows = np.asarray(indices[start:stop], dtype=np.int64)
+            compact_rows = rows[pool_rows]
+            board_bytes = compact_rows['board']
+            game_ids = np.asarray(compact_rows['game'], dtype=np.uint32)
+            move_indices = np.asarray(compact_rows['move_idx'], dtype=np.uint16)
+            output['game'][start:stop] = game_ids
+            output['position'][start:stop] = _adaptive_position_hashes(
+                board_bytes,
+                (move_indices & np.uint16(1)).astype(np.uint8),
+            )
+            piece_count = piece_count_lookup[board_bytes[:, :32]].sum(axis=1)
+            output['bucket'][start:stop] = np.where(
+                piece_count >= 22,
+                0,
+                np.where(piece_count >= 12, 1, 2),
+            ).astype(np.uint8)
+
+            if sample_weights is not None and len(sample_weights) == expected_count:
+                quality = np.asarray(sample_weights[start:stop], dtype=np.float32)
+                output['quality'][start:stop] = np.clip(quality, 0.0, 1.0)
+            else:
+                output['quality'][start:stop] = 1.0
+
+            if occurrences is not None and len(occurrences) == expected_count:
+                occurrence = np.asarray(occurrences[start:stop], dtype=np.float32)
+                output['rarity'][start:stop] = 1.0 / (
+                    1.0 + np.log1p(np.maximum(0.0, occurrence)) / rarity_denominator
+                )
+            else:
+                occurrence = np.zeros(stop - start, dtype=np.float32)
+                output['rarity'][start:stop] = 1.0
+
+            soft_score = np.zeros(stop - start, dtype=np.float32)
+            if (
+                policy_values is not None
+                and len(policy_values) == expected_count
+                and policy_mass is not None
+                and len(policy_mass) == expected_count
+            ):
+                probabilities = np.asarray(policy_values[start:stop], dtype=np.float32)
+                positive = probabilities > 0.0
+                support = np.count_nonzero(positive, axis=1)
+                entropy = -np.sum(
+                    np.where(
+                        positive,
+                        probabilities * np.log(np.maximum(probabilities, 1.0e-12)),
+                        0.0,
+                    ),
+                    axis=1,
+                )
+                normalized_entropy = np.clip(
+                    entropy / np.log(np.maximum(2, support)), 0.0, 1.0
+                )
+                support_confidence = 1.0 - np.exp(
+                    -np.maximum(0.0, occurrence - 1.0) / 2.0
+                )
+                kept_mass = np.clip(
+                    np.asarray(policy_mass[start:stop], dtype=np.float32), 0.0, 1.0
+                )
+                soft_score = np.where(
+                    support >= 2,
+                    normalized_entropy * support_confidence * kept_mass,
+                    0.0,
+                ).astype(np.float32)
+            output['soft_score'][start:stop] = soft_score
+
+        output.flush()
+        _close_numpy_mmap(output)
+        output = None
+        os.replace(temporary_path, feature_path)
+    finally:
+        if output is not None:
+            _close_numpy_mmap(output)
+        del rows
+        if temporary_path.exists():
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
+    return np.load(feature_path, mmap_mode='r', allow_pickle=False)
+
+
+class _AdaptiveSampleIdDataset(Dataset):
+    """Add stable candidate-pool row IDs for adaptive feedback only."""
+
+    def __init__(self, dataset, dataset_id, pool_factor):
+        self._dataset = dataset
+        self.dataset_id = str(dataset_id)
+        self.adaptive_pool_factor = float(pool_factor)
+
+    def __len__(self):
+        return len(self._dataset)
+
+    def _sample_id(self, index):
+        if self._dataset.return_numpy:
+            return np.int64(index)
+        return torch.tensor(int(index), dtype=torch.int64)
+
+    def __getitem__(self, index):
+        sample = self._dataset[index]
+        sample['sample_id'] = self._sample_id(index)
+        return sample
+
+    def __getitems__(self, indices):
+        samples = self._dataset.__getitems__(indices)
+        for index, sample in zip(indices, samples):
+            sample['sample_id'] = self._sample_id(index)
+        return samples
+
+    def __getattr__(self, name):
+        dataset = self.__dict__.get('_dataset')
+        if dataset is None:
+            raise AttributeError(name)
+        return getattr(dataset, name)
 
 
 class SmartEpochSampler(Sampler):
@@ -6032,6 +6309,48 @@ def create_dataloaders(metadata, config):
     target_selection_cfg.setdefault('workers', data_cfg.get('soft_target_workers', 'auto'))
     target_selection_cfg.setdefault('chunk_size', data_cfg.get('soft_target_chunk_size', 'auto'))
     train_sampling_cfg = dict(data_cfg.get('train_sampling', {}) or {})
+    train_sampling_mode = str(
+        train_sampling_cfg.get('mode', 'smart_epoch') or 'smart_epoch'
+    ).strip().lower()
+    adaptive_sampling_enabled = (
+        bool(train_sampling_cfg.get('enabled', False))
+        and train_sampling_mode == 'adaptive'
+    )
+    adaptive_pool_budget = None
+    if adaptive_sampling_enabled:
+        from src.training.il.pool_budget import resolve_pool_budget
+
+        requested_total = _resolve_target_positions(data_cfg.get('target_positions', 'max'))
+        if requested_total is None:
+            requested_total = int(total_positions)
+        train_split = min(
+            0.99,
+            max(0.01, float(data_cfg.get('train_split', 0.85) or 0.85)),
+        )
+        estimated_epoch_positions = max(
+            1,
+            min(int(total_positions), int(round(int(requested_total) * train_split))),
+        )
+        total_epochs = int(
+            (config.get('imitation_learning', {}) or {}).get('epochs', 1) or 1
+        )
+        adaptive_pool_budget = resolve_pool_budget(
+            {
+                'epoch_positions': estimated_epoch_positions,
+                'sampling': data_cfg.get('sampling', {}) or {},
+                'train_pool_multiplier': target_selection_cfg.get('train_pool_multiplier'),
+            },
+            total_epochs,
+        )
+        # Resolve the shared auto budget before building cache identities; the
+        # selected candidate pool and its feature mmap then stay stable on reuse.
+        target_selection_cfg['train_pool_multiplier'] = float(
+            adaptive_pool_budget['pool_factor']
+        )
+        data_cfg['target_selection'] = {
+            **dict(data_cfg.get('target_selection', {}) or {}),
+            'train_pool_multiplier': float(adaptive_pool_budget['pool_factor']),
+        }
     positions_per_game_enabled = bool(positions_per_game_cfg.get('enabled', False))
     train_soft_targets = None
     val_soft_targets = None
@@ -6359,6 +6678,20 @@ def create_dataloaders(metadata, config):
     # Get configuration
     position_size = metadata.get('position_size')
     
+    pinned_epoch_count = train_sampling_cfg.get('samples_per_epoch')
+    if adaptive_sampling_enabled and pinned_epoch_count is not None:
+        try:
+            pinned_epoch_count = int(pinned_epoch_count)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                'data.train_sampling.samples_per_epoch must be a positive integer'
+            ) from exc
+        if pinned_epoch_count <= 0:
+            raise ValueError(
+                'data.train_sampling.samples_per_epoch must be a positive integer'
+            )
+        epoch_train_count = pinned_epoch_count
+
     selected_total = int(len(train_indices) + len(val_indices))
     epoch_train_print = int(epoch_train_count) if epoch_train_count is not None else int(len(train_indices))
     epoch_val_print = int(epoch_val_count) if epoch_val_count is not None else int(len(val_indices))
@@ -6431,11 +6764,18 @@ def create_dataloaders(metadata, config):
     else:
         print("  Soft     : off")
     if train_sampling_cfg.get('enabled', False):
+        sampler_label = 'adaptive' if adaptive_sampling_enabled else train_sampling_mode
         print(
-            f"  Sampler  : smart_epoch, "
-            f"soft_once_per_epoch=on, "
+            f"  Sampler  : {sampler_label}, "
+            f"soft_targets={'quality-aware' if adaptive_sampling_enabled else 'capped'}, "
             f"soft_cap={100.0 * float(train_sampling_cfg.get('soft_max_fraction', 0.28)):.0f}%"
         )
+        if adaptive_pool_budget is not None:
+            print(
+                f"             pool_factor={adaptive_pool_budget['pool_factor']:.3f}x, "
+                f"target_pool={adaptive_pool_budget['candidate_pool_target']:,}, "
+                f"planned_exposure={adaptive_pool_budget['target_mean_exposure']}"
+            )
     else:
         print("  Sampler  : default shuffle")
     if split_by_game and game_count is not None:
@@ -6494,6 +6834,33 @@ def create_dataloaders(metadata, config):
     if epoch_train_count is not None:
         train_dataset.epoch_sample_count = max(1, min(len(train_dataset), int(epoch_train_count)))
         train_dataset.filter_stats['epoch_sample_count'] = int(train_dataset.epoch_sample_count)
+    adaptive_sampler_features = None
+    adaptive_dataset_id = None
+    if adaptive_sampling_enabled:
+        adaptive_dataset_id = (
+            f"v9-{index_cache_paths['selection_cache_digest']}-{len(train_dataset):x}"
+        )
+        train_dataset.dataset_id = adaptive_dataset_id
+        train_dataset.adaptive_pool_factor = float(adaptive_pool_budget['pool_factor'])
+        train_dataset.filter_stats['dataset_id'] = adaptive_dataset_id
+        train_dataset.filter_stats['adaptive_pool_factor'] = float(
+            adaptive_pool_budget['pool_factor']
+        )
+        adaptive_sampler_features = _load_or_build_adaptive_features(
+            metadata['binary_file'],
+            position_size,
+            train_dataset.indices,
+            train_soft_targets,
+            index_cache_paths['train_sampler_features'],
+        )
+        train_dataset = _AdaptiveSampleIdDataset(
+            train_dataset,
+            adaptive_dataset_id,
+            adaptive_pool_budget['pool_factor'],
+        )
+        print(
+            f"  Adaptive features: {len(adaptive_sampler_features):,} cached rows"
+        )
     val_dataset = BinaryChessDataset(
         metadata['binary_file'], 
         val_indices,
@@ -6563,9 +6930,58 @@ def create_dataloaders(metadata, config):
     val_in_order = bool(hw_cfg.get('dataloader_val_in_order', True))
     train_sampler = None
     train_sampling_label = "shuffle"
-    train_sampling_mode = str(train_sampling_cfg.get('mode', 'smart_epoch') or 'smart_epoch').strip().lower()
+    train_drop_last = True
+    train_generator = None
+    val_generator = None
     print("Creating train sampler...")
-    if bool(train_sampling_cfg.get('enabled', False)) and train_sampling_mode == 'smart_epoch':
+    if adaptive_sampling_enabled:
+        from src.training.il.adaptive_sampling import AdaptiveEpochSampler
+
+        requested_epoch_samples = int(
+            getattr(train_dataset, 'epoch_sample_count', len(train_dataset))
+            or len(train_dataset)
+        )
+        epoch_samples = min(len(train_dataset), max(1, requested_epoch_samples))
+        allow_partial_epoch_batch = bool(
+            train_sampling_cfg.get('allow_partial_epoch_batch', False)
+        )
+        train_batch_size = min(train_batch_size, epoch_samples)
+        if not allow_partial_epoch_batch and epoch_samples > train_batch_size:
+            epoch_samples -= epoch_samples % train_batch_size
+        if epoch_samples <= 0:
+            raise ValueError(
+                'Adaptive V9 epoch is smaller than one full training batch: '
+                f'epoch_positions={requested_epoch_samples}, batch_size={train_batch_size}'
+            )
+        train_dataset.epoch_sample_count = epoch_samples
+        train_dataset.filter_stats['epoch_sample_count'] = epoch_samples
+        train_dataset.filter_stats['requested_epoch_count'] = requested_epoch_samples
+        train_dataset.filter_stats['dropped_for_batch_alignment'] = (
+            min(len(train_dataset), requested_epoch_samples) - epoch_samples
+        )
+        train_drop_last = not allow_partial_epoch_batch
+        train_in_order = True
+        train_sampler = AdaptiveEpochSampler(
+            adaptive_sampler_features,
+            epoch_samples,
+            dataset_id=adaptive_dataset_id,
+            seed=int(config.get('seed', 0) or 0),
+        )
+        train_sampling_label = 'adaptive'
+        summary = train_sampler.stats()
+        print(
+            f"Train sampler: adaptive, pool={len(train_dataset):,}, "
+            f"epoch_samples={len(train_sampler):,}, "
+            f"pool_factor={train_dataset.adaptive_pool_factor:.3f}x, "
+            f"dataset_id={adaptive_dataset_id}"
+        )
+        print(f"  adaptive coverage: {summary}")
+        loader_seed = int(config.get('seed', 0) or 0) & ((1 << 63) - 1)
+        train_generator = torch.Generator()
+        train_generator.manual_seed((loader_seed + 0x13579BDF) & ((1 << 63) - 1))
+        val_generator = torch.Generator()
+        val_generator.manual_seed((loader_seed + 0x2468ACE0) & ((1 << 63) - 1))
+    elif bool(train_sampling_cfg.get('enabled', False)) and train_sampling_mode == 'smart_epoch':
         try:
             epoch_samples = int(getattr(train_dataset, 'epoch_sample_count', len(train_dataset)) or len(train_dataset))
             train_sampler = SmartEpochSampler(
@@ -6618,7 +7034,7 @@ def create_dataloaders(metadata, config):
     train_loader = DataLoader(
         train_dataset,
         batch_size=train_batch_size,
-        drop_last=True,
+        drop_last=train_drop_last,
         shuffle=(train_sampler is None),
         sampler=train_sampler,
         num_workers=train_num_workers,
@@ -6626,6 +7042,7 @@ def create_dataloaders(metadata, config):
         persistent_workers=train_persistent_workers,
         prefetch_factor=train_prefetch_factor if train_num_workers > 0 else None,
         in_order=train_in_order if train_num_workers > 0 else True,
+        generator=train_generator,
         collate_fn=il_collate_fn,
         worker_init_fn=il_worker_init_fn if train_num_workers > 0 else None,
     )
@@ -6641,6 +7058,7 @@ def create_dataloaders(metadata, config):
         persistent_workers=val_persistent_workers,
         prefetch_factor=val_prefetch_factor if val_num_workers > 0 else None,
         in_order=val_in_order if val_num_workers > 0 else True,
+        generator=val_generator,
         collate_fn=il_collate_fn,
         worker_init_fn=il_worker_init_fn if val_num_workers > 0 else None,
     )

@@ -5,7 +5,12 @@ import textwrap
 from datetime import datetime
 from pathlib import Path
 
-from src.training.il.logger import IL_GRADIENT_COLUMNS, ILLoggerMixin
+from src.training.il.logger import (
+    IL_GRADIENT_COLUMNS,
+    IL_SAMPLER_PROGRESS_COLUMNS,
+    IL_PHASE_METRIC_COLUMNS,
+    ILLoggerMixin,
+)
 from src.training.rl.log_schema import (
     RL_DATA_QUALITY_COLUMNS,
     RL_MAIN_COLUMNS,
@@ -126,6 +131,8 @@ class TrainingLogger(RLLoggerMixin, ILLoggerMixin):
                     'best_val_policy_top1_so_far',
                     'best_val_value_mae_so_far',
                     *IL_GRADIENT_COLUMNS,
+                    *IL_SAMPLER_PROGRESS_COLUMNS,
+                    *IL_PHASE_METRIC_COLUMNS,
                 ]
             
             else:  # RL mode
@@ -231,6 +238,10 @@ class TrainingLogger(RLLoggerMixin, ILLoggerMixin):
         self.val_soft_policy_mass_kept_avg = []
         self.val_soft_policy_mass_kept_min = []
         self._ensure_il_gradient_storage()
+        for column in IL_SAMPLER_PROGRESS_COLUMNS:
+            setattr(self, column, [])
+        for column in IL_PHASE_METRIC_COLUMNS:
+            setattr(self, column, [])
         
         # Elo estimation storage
         self.estimated_elos = []  # (epoch, elo) tuples

@@ -45,9 +45,10 @@ from src.model import (
     save_checkpoint,
 )
 from src.models.data import create_dataloaders, process_pgn_files, get_input_encoder
-from src.models.data.se_cnn_v9.helpers import ACTION_SIZE, get_position_size
+from src.models.data.se_cnn_v9.helpers import ACTION_SIZE
 from src.config import default_config_path, load_project_config
 from src.models.catalog import load_checkpoint_metadata
+from src.models.checkpoints import restore_rng_state
 
 # Import training modules
 from src.common.logger import TrainingLogger
@@ -64,7 +65,6 @@ from src.training.il.startup import (
     plan_il_startup,
     apply_il_startup_plan,
     ask_resume_additional_epochs,
-    ask_il_target_positions,
     ask_il_hyperparam_source,
     ask_il_start_mode,
     has_il_checkpoints,
@@ -295,17 +295,6 @@ def _format_duration(seconds):
     return f"{seconds:.2f}s"
 
 
-def _target_positions_default_millions(data_cfg, default=15):
-    raw = (data_cfg or {}).get('target_positions', int(default * 1_000_000))
-    if isinstance(raw, str) and raw.strip().lower() in {"max", "all"}:
-        return "max"
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return default
-    return max(1, int(round(value / 1_000_000)))
-
-
 def _format_target_positions(value):
     if isinstance(value, str) and value.strip().lower() in {"max", "all"}:
         return "max"
@@ -335,39 +324,162 @@ def _format_plot_million_positions(value):
     return f"{value / 1000.0:.0f}k"
 
 
-def _format_il_data_volume_plan(config, target_positions):
-    data_cfg = config.get('data', {}) or {}
-    split = _safe_float(data_cfg.get('train_split', 0.85), default=0.85)
-    split = min(0.999, max(0.001, split))
-    selection_cfg = data_cfg.get('target_selection', {}) or {}
+def _format_il_plan_count(value):
+    """Format exact position counts without rounding away fractional millions."""
     try:
-        pool_multiplier = max(1.0, float(selection_cfg.get('train_pool_multiplier', 1.0) or 1.0))
-    except (TypeError, ValueError):
-        pool_multiplier = 1.0
+        count = max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return "n/a"
+    whole_millions, remainder = divmod(count, 1_000_000)
+    if remainder:
+        fractional = f"{remainder:06d}".rstrip("0")
+        return f"{whole_millions}.{fractional}M"
+    if whole_millions:
+        return f"{whole_millions}M"
+    return f"{count:,}"
 
-    if isinstance(target_positions, str) and target_positions.strip().lower() in {'max', 'all', 'wszystkie'}:
-        return (
-            "IL data plan: per-epoch samples=max; actual train pool will be shown "
-            "after cache/dedup selection."
-        )
 
-    try:
-        target_total = max(1, int(target_positions))
-    except (TypeError, ValueError):
-        return None
-
-    train_epoch = max(1, int(round(target_total * split)))
-    val_count = max(0, target_total - train_epoch)
-    planned_train_pool = int(round(train_epoch * pool_multiplier))
-    planned_total_pool = planned_train_pool + val_count
-    return (
-        "IL data plan: "
-        f"per epoch={_format_plot_million_positions(target_total)} "
-        f"(train={_format_plot_million_positions(train_epoch)}, "
-        f"val={_format_plot_million_positions(val_count)}); "
-        f"pool up to={_format_plot_million_positions(planned_total_pool)} "
-        f"(train x{pool_multiplier:g}, capped by dedup/cache)."
+def _format_il_data_volume_plan(config, total_epochs, *, resume_entry=None):
+    """Build a truthful pre-load plan from the shared curation budget resolver."""
+    from src.models.data.il_dataset.curation import (
+        open_curated_dataset,
+        resolve_curated_pool_plan,
     )
+
+    total_epochs = max(1, int(total_epochs))
+    resume_entry = resume_entry if isinstance(resume_entry, dict) else {}
+    data_cfg = config.get("data", {}) or {}
+    il_dataset_cfg = data_cfg.get("il_dataset", {}) or {}
+    checkpoint_dataset_id = resume_entry.get("il_dataset_id")
+    configured_dataset_id = il_dataset_cfg.get("dataset_id")
+    pinned_dataset_id = checkpoint_dataset_id or configured_dataset_id
+    completed_epochs = 0
+    try:
+        completed_epochs = max(0, int(resume_entry.get("epoch", -1)) + 1)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    remaining_epochs = max(0, total_epochs - completed_epochs) if resume_entry else total_epochs
+    saved_epoch_size = resume_entry.get("adaptive_epoch_size")
+    epoch_positions = _safe_int(
+        saved_epoch_size or il_dataset_cfg.get("epoch_positions"),
+        default=17_000_000,
+    )
+
+    # Legacy resumes can pin their epoch budget even when they predate dataset
+    # IDs. Match that setting in the preview and in the loader configuration.
+    plan_config = config
+    if resume_entry and saved_epoch_size is not None:
+        plan_config = dict(config)
+        plan_config["data"] = dict(data_cfg)
+        plan_config["data"]["il_dataset"] = dict(il_dataset_cfg)
+        plan_config["data"]["il_dataset"]["epoch_positions"] = epoch_positions
+
+    if pinned_dataset_id:
+        rows = [
+            (
+                "Data continuity",
+                "checkpoint dataset pinned" if checkpoint_dataset_id else "configured immutable dataset pinned",
+            ),
+            ("Pinned dataset ID", str(pinned_dataset_id)),
+            ("Run horizon", f"{total_epochs:,} total epochs"),
+            (
+                "Train samples / epoch",
+                f"{_format_il_plan_count(epoch_positions)} target; loader may align to full batches",
+            ),
+        ]
+        if not checkpoint_dataset_id:
+            rows.append((
+                "Validation target/cap",
+                f"{_format_il_plan_count(_safe_int(il_dataset_cfg.get('validation_positions'), 200_000))}; "
+                "actual count comes from the pinned manifest",
+            ))
+        actual_train = actual_validation = None
+        try:
+            # This reads the existing manifest and validates paths only; it
+            # does not map or scan the candidate arrays.
+            pinned = open_curated_dataset(str(pinned_dataset_id), config)
+            pinned_stats = pinned.get("stats", {}) or {}
+            actual_train = (pinned_stats.get("train_pool", {}) or {}).get("pool_rows")
+            actual_validation = (pinned_stats.get("validation_pool", {}) or {}).get("pool_rows")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if actual_train is not None and actual_validation is not None:
+            actual_train = int(actual_train)
+            actual_validation = int(actual_validation)
+            rows.append((
+                "Pinned actual unique pool",
+                f"train={_format_il_plan_count(actual_train)} + "
+                f"validation={_format_il_plan_count(actual_validation)} = "
+                f"{_format_il_plan_count(actual_train + actual_validation)}",
+            ))
+        else:
+            rows.append((
+                "Pinned pool counts",
+                "manifest counts unavailable before load; actual counts follow after loader setup",
+            ))
+        if saved_epoch_size is not None:
+            rows.append((
+                "Checkpoint train samples / epoch",
+                f"{_format_il_plan_count(saved_epoch_size)} actual sampler rows",
+            ))
+        rows.append((
+            "Expected train draws",
+            f"{_format_il_plan_count(epoch_positions * remaining_epochs)} "
+            f"over {remaining_epochs} remaining epoch(s)",
+        ))
+        if resume_entry:
+            rows.append((
+                "Resume extension",
+                "reuses the pinned pool; extra epochs increase exposure, not pool size",
+            ))
+        return rows
+
+    plan = resolve_curated_pool_plan(plan_config, total_epochs)
+    epoch_positions = int(plan["epoch_positions"])
+    validation_target = int(plan["validation_positions"])
+    train_pool_target = int(plan["candidate_pool_target"])
+    total_unique_target = train_pool_target + validation_target
+    pool_factor = float(plan["pool_factor"])
+    mean_exposure = plan.get("target_mean_exposure")
+    exposure_label = (
+        f"target mean exposure {float(mean_exposure):g}×"
+        if mean_exposure is not None
+        else "configured fixed pool budget"
+    )
+    continuity = (
+        "legacy checkpoint has no dataset ID; new pool and sampler history start fresh"
+        if resume_entry
+        else "new curated pool planned from the current configuration"
+    )
+    rows = [
+        ("Data continuity", continuity),
+        ("Run horizon", f"{total_epochs:,} total epochs"),
+        (
+            "Nominal train samples / epoch",
+            f"{_format_il_plan_count(epoch_positions)}; loader may align to full batches",
+        ),
+        (
+            "Fixed validation target/cap",
+            f"{_format_il_plan_count(validation_target)}; one held-out pool, actual may be lower",
+        ),
+        (
+            "Train candidate-pool target",
+            f"up to {_format_il_plan_count(train_pool_target)} "
+            f"({pool_factor:g}× epoch target; {exposure_label})",
+        ),
+        (
+            "Total unique target",
+            f"up to {_format_il_plan_count(total_unique_target)} "
+            "(train candidates + validation cap; actual may be lower)",
+        ),
+    ]
+    draws_label = "Upcoming draws on new pool" if resume_entry else "Nominal train sample draws"
+    rows.append((
+        draws_label,
+        f"{_format_il_plan_count(epoch_positions * remaining_epochs)} "
+        f"over {remaining_epochs} epoch(s); repeated exposures included",
+    ))
+    return rows
 
 
 def _checkpoint_resume_tag(checkpoint_path, model=None, checkpoint_root=None):
@@ -473,14 +585,19 @@ def _build_il_run_summary(config, *, model_version=None, start_mode=None, source
                           pgn_count=None, train_count=None, val_count=None,
                           train_epoch_count=None, total_epoch_count=None,
                           total_pool_count=None, batch_size=None,
-                          soft_train=None, soft_val=None):
+                          soft_train=None, soft_val=None, source_count=None,
+                          raw_count=None, positions_per_game_count=None,
+                          dedup_count=None):
     data_cfg = config.get('data', {}) or {}
     model_cfg = config.get('model', {}) or {}
     il_cfg = config.get('imitation_learning', {}) or {}
-    ppg_cfg = data_cfg.get('positions_per_game', {}) or {}
-    dedup_cfg = data_cfg.get('sample_dedup', {}) or {}
-    soft_cfg = data_cfg.get('soft_targets', {}) or {}
-    sampler_cfg = data_cfg.get('train_sampling', {}) or {}
+    il_dataset_cfg = (
+        data_cfg.get('il_dataset') or data_cfg.get('v10_dataset') or {}
+    )
+    sampling_cfg = {
+        **(data_cfg.get('sampling', {}) or {}),
+        **(il_dataset_cfg.get('sampling', {}) or {}),
+    }
 
     def _clean(value):
         if value is None:
@@ -499,8 +616,14 @@ def _build_il_run_summary(config, *, model_version=None, start_mode=None, source
         'version': model_version or model_cfg.get('version'),
         'start_mode': start_mode,
         'source': source_label,
-        'target_positions': data_cfg.get('target_positions', 'max'),
+        'target_positions': il_dataset_cfg.get(
+            'epoch_positions', data_cfg.get('target_positions', 'max')
+        ),
         'pgn_files': pgn_count,
+        'source_count': source_count,
+        'raw_positions': raw_count,
+        'positions_per_game_positions': positions_per_game_count,
+        'sample_dedup_positions': dedup_count,
         'train_positions': train_count,
         'val_positions': val_count,
         'train_epoch_positions': train_epoch_count,
@@ -508,34 +631,26 @@ def _build_il_run_summary(config, *, model_version=None, start_mode=None, source
         'total_pool_positions': total_pool_count,
         'batch_size': batch_size or il_cfg.get('batch_size'),
         'history_positions': model_cfg.get('history_positions'),
-        'positions_per_game': {
-            'enabled': bool(ppg_cfg.get('enabled', False)),
-            'mode': ppg_cfg.get('mode'),
-            'max_total': ppg_cfg.get('max_total'),
-            'min_distance': ppg_cfg.get('min_distance'),
-            'auto_relax_min_distance': ppg_cfg.get('auto_relax_min_distance'),
+        'il_dataset': {
+            'enabled': True,
+            'dataset_id': il_dataset_cfg.get('dataset_id'),
+            'epoch_positions': il_dataset_cfg.get('epoch_positions'),
+            'pool_mode': sampling_cfg.get('pool_mode'),
+            'target_mean_exposure': sampling_cfg.get('target_mean_exposure'),
+            'pool_factor': il_dataset_cfg.get(
+                'pool_factor', sampling_cfg.get('pool_factor')
+            ),
+            'planned_total_epochs': il_cfg.get('epochs'),
+            'validation_fraction': il_dataset_cfg.get('validation_fraction'),
         },
-        'sample_dedup': {
-            'enabled': bool(dedup_cfg.get('enabled', False)),
-            'mode': dedup_cfg.get('mode'),
-            'max_count': dedup_cfg.get('max_count'),
-            'include_history': dedup_cfg.get('include_history'),
-        },
+        'positions_per_game': {'enabled': False, 'mode': 'deferred_to_curated_dataset'},
+        'sample_dedup': {'enabled': True, 'mode': 'position_and_full_model_input'},
         'soft_targets': {
-            'enabled': bool(soft_cfg.get('enabled', False)),
-            'mode': soft_cfg.get('mode'),
-            'include_turn': soft_cfg.get('include_turn'),
-            'include_history': soft_cfg.get('include_history'),
-            'max_policy_moves': soft_cfg.get('max_policy_moves'),
-            'policy_mass_threshold': soft_cfg.get('policy_mass_threshold'),
+            'enabled': True,
+            'mode': 'cross_game_policy_and_wdl',
+            'max_policy_moves': il_dataset_cfg.get('policy_top_k'),
         },
-        'train_sampling': {
-            'enabled': bool(sampler_cfg.get('enabled', False)),
-            'mode': sampler_cfg.get('mode'),
-            'source': sampler_cfg.get('source'),
-            'weight_power': sampler_cfg.get('weight_power'),
-            'opening_floor': sampler_cfg.get('opening_floor'),
-        },
+        'train_sampling': {'enabled': True, 'mode': 'adaptive_epoch'},
         'soft_stats': {
             'train': soft_train,
             'val': soft_val,
@@ -1017,6 +1132,10 @@ def _main_impl(argv=None, runtime_context=None):
             "model.architecture_id override or select its matching profile."
         )
 
+    from src.models.data.il_dataset.pipeline import normalize_il_dataset_config
+
+    config = normalize_il_dataset_config(config)
+
     il_scheduler_cfg = config.setdefault("imitation_learning", {})
     il_optimizer_name = normalize_optimizer_name(il_scheduler_cfg.get("optimizer", "adamw"))
     il_scheduler_cfg["optimizer"] = il_optimizer_name
@@ -1134,9 +1253,10 @@ def _main_impl(argv=None, runtime_context=None):
     
     # Get configuration
     history_positions = config['model'].get('history_positions', 0)
-    positions_per_game_cfg = config.get('data', {}).get('positions_per_game', {}) or {}
-    sample_dedup_cfg = config.get('data', {}).get('sample_dedup', {}) or {}
-    soft_targets_cfg = config.get('data', {}).get('soft_targets', {}) or {}
+    data_config = config.setdefault('data', {})
+    # Config normalization above moves legacy V10 overrides into this one
+    # canonical section before resume pins the immutable dataset identity.
+    il_dataset_cfg = dict(data_config.get('il_dataset') or {})
     
     # 🆕 v4.5 FIXED: Calculate expected input planes with chess metadata
     input_encoder = get_input_encoder(config['model'].get('input_encoder_id', 'planes_history_v1'))
@@ -1179,14 +1299,6 @@ def _main_impl(argv=None, runtime_context=None):
             fallback_best_paths=(legacy_best_model_path,),
         )
     )
-    target_positions = ask_il_target_positions(
-        default_millions=_target_positions_default_millions(config.get('data', {}), default=15)
-    )
-    config.setdefault('data', {})['target_positions'] = target_positions
-    data_volume_plan = _format_il_data_volume_plan(config, target_positions)
-    if data_volume_plan:
-        print(data_volume_plan)
-
     startup_plan = plan_il_startup(
         model=model,
         device=device,
@@ -1330,6 +1442,20 @@ def _main_impl(argv=None, runtime_context=None):
                 )
                 return
 
+    resume_entry_for_data_plan = (
+        (startup_plan.get("selected_entry") or {})
+        if startup_plan.get("start_mode") == "resume"
+        else None
+    )
+    print_status_table(
+        "IL Data",
+        _format_il_data_volume_plan(
+            config,
+            config['imitation_learning']['epochs'],
+            resume_entry=resume_entry_for_data_plan,
+        ),
+    )
+
     compile_requested = bool(
         config.get("hardware", {}).get("use_compile", False)
         and device.type == "cuda"
@@ -1418,7 +1544,7 @@ def _main_impl(argv=None, runtime_context=None):
             f.write(f"Batch size: {config['imitation_learning']['batch_size']}\n")
             f.write(f"Learning rate: {config['imitation_learning']['learning_rate']}\n")
             f.write(f"History positions: {history_positions} (dynamic)\n")
-            f.write(f"Positions per game: {positions_per_game_cfg}\n")
+            f.write(f"Curated IL dataset: {il_dataset_cfg}\n")
             f.write(f"Input contract: {config['model'].get('input_encoder_id', 'planes_history_v1')} ({expected_input_planes} planes)\n")
             f.write("WDL Value: True (forced)\n")
             f.write("POV enabled: True\n")
@@ -1613,6 +1739,67 @@ def _main_impl(argv=None, runtime_context=None):
     transfer_trainable_param_names = startup_state.get('transfer_trainable_param_names') or []
     transfer_post_unfreeze_lr = startup_state.get('transfer_post_unfreeze_lr')
     transfer_post_unfreeze_lr_active = False
+    resume_adaptive_sampler_state = startup_state.get('adaptive_sampler_state')
+    resume_il_dataset_id = (
+        startup_state.get('il_dataset_id')
+        or startup_state.get('v10_dataset_id')
+    )
+    resume_adaptive_dataset_id = startup_state.get('adaptive_dataset_id') or resume_il_dataset_id
+    resume_adaptive_pool_factor = startup_state.get('adaptive_pool_factor')
+    resume_adaptive_epoch_size = startup_state.get('adaptive_epoch_size')
+    resume_rng_state = startup_state.get('resume_rng_state')
+    if start_mode == 'resume' and resume_il_dataset_id:
+        requested_dataset_id = il_dataset_cfg.get('dataset_id')
+        if requested_dataset_id and str(requested_dataset_id) != str(resume_il_dataset_id):
+            raise ValueError(
+                "Resume dataset mismatch: the checkpoint references "
+                f"{resume_il_dataset_id!r}, but the config requests {requested_dataset_id!r}."
+            )
+        if isinstance(resume_adaptive_sampler_state, dict):
+            saved_epoch_size = int(
+                resume_adaptive_epoch_size
+                or resume_adaptive_sampler_state.get('epoch_size', 0)
+                or 0
+            )
+            if saved_epoch_size > 0:
+                previous_epoch_size = int(
+                    il_dataset_cfg.get('epoch_positions', saved_epoch_size)
+                )
+                il_dataset_cfg['epoch_positions'] = saved_epoch_size
+                resume_batch_size = max(
+                    1,
+                    int(config['imitation_learning'].get('batch_size', 1) or 1),
+                )
+                il_dataset_cfg['allow_partial_epoch_batch'] = (
+                    saved_epoch_size % resume_batch_size != 0
+                )
+                if previous_epoch_size != saved_epoch_size:
+                    print(
+                        "IL resume: keeping the checkpoint's per-epoch sample budget "
+                        f"({saved_epoch_size:,}) instead of the current default "
+                        f"({previous_epoch_size:,})."
+                    )
+        il_dataset_cfg['dataset_id'] = str(resume_il_dataset_id)
+        config.setdefault('data', {})['il_dataset'] = il_dataset_cfg
+        print(
+            "IL resume: reopening the checkpoint's immutable dataset version "
+            f"{resume_il_dataset_id}."
+        )
+    elif start_mode == 'resume' and startup_state.get('il_legacy_data_transition'):
+        print(
+            "Legacy IL resume: model and optimizer state will continue on the curated "
+            "dataset, with sampler history starting fresh."
+        )
+    if start_mode == 'resume' and resume_adaptive_epoch_size is not None:
+        saved_epoch_size = int(resume_adaptive_epoch_size)
+        if saved_epoch_size > 0 and not resume_il_dataset_id:
+            # Keep the run's epoch budget when a pre-curation checkpoint
+            # transitions to the new pool, while starting fresh sampler state.
+            il_dataset_cfg['epoch_positions'] = saved_epoch_size
+            print(
+                "IL resume: retaining the previous epoch budget while building a "
+                "new curated dataset."
+            )
 
     source_label = "new (scratch)"
     if start_mode in {"resume", "transfer"}:
@@ -1749,9 +1936,10 @@ def _main_impl(argv=None, runtime_context=None):
 
     # Load data with multi-phase processing
     data_dir = script_dir.parent / config['paths']['data_dir']
-    pgn_files = sorted(data_dir.glob('*.pgn'))
+    selected_il_dataset = bool(il_dataset_cfg.get('dataset_id'))
+    pgn_files = [] if selected_il_dataset else sorted(data_dir.glob('*.pgn'))
 
-    if not pgn_files:
+    if not pgn_files and not selected_il_dataset:
         raise FileNotFoundError(f"No PGN files found in {data_dir}")
 
     logger.set_run_summary_metadata(_build_il_run_summary(
@@ -1767,10 +1955,10 @@ def _main_impl(argv=None, runtime_context=None):
         "Loading Data (IL)",
         [
             ("Data dir", str(data_dir)),
-            ("PGN files", f"{len(pgn_files):,}"),
+            ("PGN files", f"{len(pgn_files):,}" if pgn_files else "cached dataset version"),
             ("History positions", history_positions),
-            ("Positions/game", positions_per_game_cfg.get('max_total', 'all')),
-            ("Target samples", _format_target_positions(config.get('data', {}).get('target_positions', 'max'))),
+            ("Positions/game", "deferred"),
+            ("Target samples", f"{il_dataset_cfg.get('epoch_positions', 17000000):,}"),
             ("Debug mode", "on" if debug_enabled else "off"),
         ],
     )
@@ -1778,46 +1966,138 @@ def _main_impl(argv=None, runtime_context=None):
         for pgn in pgn_files:
             print(f"  - {pgn.name}")
 
-    # Convert relative paths in config to absolute paths to keep preprocessing under chess/data.
+    # Resolve relative data paths from the chess project root.
     config_with_absolute_paths = config.copy()
     config_with_absolute_paths['paths'] = config['paths'].copy()
     config_with_absolute_paths['paths']['data_dir'] = str(data_dir.absolute())
 
     metadata = process_pgn_files(pgn_files, config_with_absolute_paths)
 
-    # Verify binary format compatibility.
-    actual_position_size = metadata.get('position_size')
-    expected_position_size = get_position_size()
-
-    if actual_position_size != expected_position_size:
-        print(f"\n⚠️ WARNING: Position size mismatch!")
-        print(f"  • Expected: {expected_position_size} bytes")
-        print(f"  • Actual: {actual_position_size} bytes")
-        print(f"  • This may indicate the data was preprocessed with an old format")
-        
-        if actual_position_size in [48, 60]:
-            print(f"  Data was processed with OLD v4.4 format (36B board, no fullmove metadata)")
-            print(f"  {model_version} adds fullmove number (38B board)")
-            print(f"     Please delete cache (data/preprocessing/) and reprocess with {model_version}")
-            raise ValueError("Old data format - please reprocess")
-        elif actual_position_size in [44, 56]:
-            print(f"  ❌ Data was processed with OLD v4.3 format (32B board, no chess metadata)")
-            print(f"     🆕 {model_version} uses 38B board with castling, en passant, halfmove, fullmove")
-            print(f"     Please delete cache (data/preprocessing/) and reprocess with {model_version}")
-            raise ValueError("Old data format - please reprocess")
-        else:
-            print(f"  ❌ Unknown format mismatch - please delete cache and reprocess")
-            raise ValueError("Position size mismatch")
-
     print("Preparing DataLoaders and train sampler...")
     train_loader, val_loader = create_dataloaders(metadata, config)
     train_sampler = getattr(train_loader, "sampler", None)
-    if start_mode == "resume" and hasattr(train_sampler, "epoch"):
-        try:
-            train_sampler.epoch = int(start_epoch)
-            print(f"Resume: train sampler epoch set to {int(start_epoch)}")
-        except (TypeError, ValueError):
-            pass
+    adaptive_sampler = train_sampler if all(
+        callable(getattr(train_sampler, name, None))
+        for name in ("set_epoch", "update_feedback", "stats", "state_dict", "load_state_dict")
+    ) else None
+    is_adaptive_sampler = adaptive_sampler is not None
+    il_dataset_id = None
+    adaptive_dataset_id = None
+    train_sampling_cfg = config.get("data", {}).get("train_sampling", {}) or {}
+    adaptive_mode_requested = (
+        bool(train_sampling_cfg.get("enabled", False))
+        and str(train_sampling_cfg.get("mode", "") or "").strip().lower()
+        in {"adaptive", "adaptive_epoch"}
+    )
+    if adaptive_mode_requested and not is_adaptive_sampler:
+        raise RuntimeError(
+            "data.train_sampling.mode requests adaptive sampling, but the active loader "
+            "did not attach an adaptive sampler."
+        )
+    config.setdefault("data", {})["_adaptive_sampler_enabled"] = is_adaptive_sampler
+    if not is_adaptive_sampler:
+        raise RuntimeError("The curated IL data loader did not create an adaptive epoch sampler.")
+    il_dataset_id = str(getattr(train_loader.dataset, "dataset_id", "") or "")
+    if not il_dataset_id:
+        raise RuntimeError("The curated IL loader did not expose its immutable dataset identity.")
+    il_dataset_cfg["dataset_id"] = il_dataset_id
+    config.setdefault('data', {})['il_dataset'] = il_dataset_cfg
+    sampler_dataset_id = str(getattr(train_sampler, "dataset_id", "") or "")
+    if sampler_dataset_id != il_dataset_id:
+        raise RuntimeError(
+            "The adaptive sampler is attached to a different curated dataset version: "
+            f"sampler={sampler_dataset_id!r}, dataset={il_dataset_id!r}."
+        )
+    adaptive_dataset_id = il_dataset_id
+
+    if start_mode == "resume":
+        if isinstance(resume_adaptive_sampler_state, dict):
+            expected_dataset_id = str(
+                resume_adaptive_dataset_id
+                or resume_adaptive_sampler_state.get("dataset_id", "")
+            )
+            sampler_state_dataset_id = str(
+                resume_adaptive_sampler_state.get("dataset_id", "")
+            )
+            if (
+                not expected_dataset_id
+                or expected_dataset_id != adaptive_dataset_id
+                or sampler_state_dataset_id != adaptive_dataset_id
+            ):
+                print(
+                    "Resume: candidate-pool identity changed. The model and optimizer "
+                    "will continue, and sampler exposure history starts fresh."
+                )
+            else:
+                try:
+                    adaptive_sampler.load_state_dict(resume_adaptive_sampler_state)
+                except (KeyError, TypeError, ValueError) as exc:
+                    print(
+                        "Resume: sampler state was incompatible with the loaded pool and "
+                        f"has been reset ({exc})."
+                    )
+                else:
+                    print("Resume: adaptive sampler exposure and learning-progress state restored.")
+        else:
+            print(
+                "Resume: no compatible sampler state was saved. Model, optimizer and "
+                "schedule state are restored, with adaptive exposure history starting fresh."
+                )
+
+    adaptive_pool_factor = getattr(train_loader.dataset, "adaptive_pool_factor", None)
+    try:
+        adaptive_pool_factor = (
+            float(adaptive_pool_factor) if adaptive_pool_factor is not None else None
+        )
+    except (TypeError, ValueError):
+        adaptive_pool_factor = None
+
+    if is_adaptive_sampler:
+        sampler_stats = adaptive_sampler.stats()
+        pool_size = max(1, int(sampler_stats.get("pool_size", len(train_loader.dataset))))
+        epoch_size = max(0, int(sampler_stats.get("epoch_size", len(adaptive_sampler))))
+        total_epochs = max(0, int(config["imitation_learning"].get("epochs", 0)))
+        remaining_epochs = max(0, total_epochs - int(start_epoch or 0))
+        prior_exposures = max(0, int(sampler_stats.get("exposures_total", 0)))
+        projected_exposures = prior_exposures + epoch_size * remaining_epochs
+        projected_mean_exposure = projected_exposures / float(pool_size)
+        curation = (
+            metadata.get("il_curated")
+            or metadata.get("v10_curated")
+            or {}
+        )
+        curation_settings = (curation.get("settings", {}) or {})
+        curation_stats = (curation.get("stats", {}) or {})
+        requested_pool_size = curation_stats.get(
+            "train_pool_requested", curation_settings.get("candidate_pool_target")
+        )
+        budget_label = f"requested={int(requested_pool_size):,}, " if requested_pool_size is not None else ""
+        factor_label = f", pool_factor={adaptive_pool_factor:g}" if adaptive_pool_factor is not None else ""
+        print(
+            "Adaptive pool plan: "
+            f"{budget_label}actual_pool={pool_size:,}{factor_label}, epoch={epoch_size:,}, "
+            f"target_epochs={total_epochs}, current_exposures={prior_exposures:,}, "
+            f"projected_mean_exposure={projected_mean_exposure:.2f}x"
+        )
+        if start_mode == "resume" and resume_adaptive_dataset_id:
+            print(
+                "Resume: the checkpoint's candidate pool and epoch size are pinned; "
+                "extending the run changes projected mean exposure."
+            )
+
+    def _adaptive_sampler_checkpoint_state():
+        checkpoint_state = {
+            "il_dataset_id": il_dataset_id,
+            # Keep the historical checkpoint field as an equal-valued alias
+            # for tools that inspect older V10 checkpoints directly.
+            "v10_dataset_id": il_dataset_id,
+            "adaptive_dataset_id": adaptive_dataset_id,
+            "adaptive_sampler_state": adaptive_sampler.state_dict(),
+            "adaptive_epoch_size": int(len(adaptive_sampler)),
+        }
+        if adaptive_pool_factor is not None:
+            checkpoint_state["adaptive_pool_factor"] = adaptive_pool_factor
+        return checkpoint_state
     print(
         "DataLoaders ready: "
         f"train_pool={len(train_loader.dataset):,}, "
@@ -1877,18 +2157,34 @@ def _main_impl(argv=None, runtime_context=None):
     total_epoch_samples = train_epoch_samples + val_final
     print(
         "IL data actual: "
-        f"per epoch={_format_plot_million_positions(total_epoch_samples)} "
-        f"(train={_format_plot_million_positions(train_epoch_samples)}, "
-        f"val={_format_plot_million_positions(val_final)}); "
-        f"pool total={_format_plot_million_positions(total_final)} "
-        f"(train_pool={_format_plot_million_positions(train_final)}, "
-        f"val={_format_plot_million_positions(val_final)})."
+        f"per epoch={_format_il_plan_count(total_epoch_samples)} "
+        f"(train={_format_il_plan_count(train_epoch_samples)}, "
+        f"val={_format_il_plan_count(val_final)}); "
+        f"pool total={_format_il_plan_count(total_final)} "
+        f"(train_pool={_format_il_plan_count(train_final)}, "
+        f"val={_format_il_plan_count(val_final)})."
     )
     raw_total = _stage_total(train_stats, 'raw_split', _stat(train_stats, 'binary_positions', total_final))
     ppg_total = _stage_total(train_stats, 'positions_per_game')
     dedup_total = _stage_total(train_stats, 'sample_dedup')
+    curation_manifest = (
+        metadata.get('il_curated')
+        or metadata.get('v10_curated')
+        or {}
+    )
+    curation_stats = (
+        metadata.get('dataset_stats')
+        or curation_manifest.get('stats', {})
+        or {}
+    )
+    source_count = metadata.get('source_count')
+    if source_count is None and curation_manifest:
+        source_count = len(curation_manifest.get('sources') or [])
+    if source_count is None:
+        source_count = len(pgn_files)
+    raw_total = int(curation_stats.get('raw_positions', raw_total) or raw_total)
     data_parts = [
-        f"PGN={len(pgn_files)}",
+        f"PGN={source_count}",
         f"raw={_format_plot_million_positions(raw_total)}",
     ]
     if ppg_total is not None:
@@ -1896,10 +2192,15 @@ def _main_impl(argv=None, runtime_context=None):
     if dedup_total is not None:
         data_parts.append(f"dedup={_format_plot_million_positions(dedup_total)}")
     data_parts.extend([
-        f"train_each_epoch={_format_plot_million_positions(train_epoch_samples)}",
-        f"epoch_total={_format_plot_million_positions(total_epoch_samples)}",
-        f"pool_total={_format_plot_million_positions(total_final)}",
-        f"train_pool/val={_format_plot_million_positions(train_final)}/{_format_plot_million_positions(val_final)}",
+        f"train_each_epoch={_format_il_plan_count(train_epoch_samples)}",
+        f"epoch_total={_format_il_plan_count(total_epoch_samples)}",
+        f"pool_total={_format_il_plan_count(total_final)}",
+        f"train_pool/val={_format_il_plan_count(train_final)}/{_format_il_plan_count(val_final)}",
+    ])
+    sampler_summary = adaptive_sampler.stats()
+    data_parts.extend([
+        f"dataset={il_dataset_id}",
+        f"adaptive_pool_coverage={sampler_summary.get('pool_coverage', 0.0):.3f}",
     ])
     data_context = (
         "Data: " + " | ".join(data_parts)
@@ -1911,169 +2212,47 @@ def _main_impl(argv=None, runtime_context=None):
     early_context_lines.append(run_context)
     logger.set_run_context_lines(early_context_lines)
 
-    policy_distribution_cache = {}
-
-    def _policy_distribution_summary(policy_values, chunk_size=500_000):
-        if policy_values is None:
-            return {
-                'policy_moves_avg': 0.0,
-                'policy_moves_max': 0,
-                'policy_soft_rate': 0.0,
-                'policy_target_entropy': 0.0,
-                'policy_target_effective_moves': 1.0,
-                'policy_target_top1_mass': 1.0,
-            }
-        row_count = int(policy_values.shape[0]) if getattr(policy_values, 'ndim', 0) >= 1 else 0
-        if row_count <= 0:
-            return {
-                'policy_moves_avg': 0.0,
-                'policy_moves_max': 0,
-                'policy_soft_rate': 0.0,
-                'policy_target_entropy': 0.0,
-                'policy_target_effective_moves': 1.0,
-                'policy_target_top1_mass': 1.0,
-            }
-        cache_key = (id(policy_values), tuple(policy_values.shape), str(getattr(policy_values, 'dtype', '')))
-        if cache_key in policy_distribution_cache:
-            return dict(policy_distribution_cache[cache_key])
-        nonzero_sum = 0.0
-        nonzero_max = 0
-        entropy_sum = 0.0
-        top1_sum = 0.0
-        soft_rows = 0
-        for start in range(0, row_count, int(chunk_size)):
-            chunk = np.asarray(policy_values[start:start + int(chunk_size)], dtype=np.float32)
-            if chunk.size == 0:
-                continue
-            nonzero = (chunk > 0.0).sum(axis=1)
-            nonzero_sum += float(nonzero.sum())
-            nonzero_max = max(nonzero_max, int(nonzero.max()) if nonzero.size else 0)
-            safe_chunk = np.clip(chunk.astype(np.float64, copy=False), 1e-12, 1.0)
-            row_entropy = -np.sum(chunk * np.log(safe_chunk), axis=1)
-            entropy_sum += float(row_entropy.sum())
-            soft_rows += int((row_entropy > 1e-4).sum())
-            top1_sum += float(chunk.max(axis=1).sum())
-        entropy_mean = entropy_sum / max(1, row_count)
-        summary = {
-            'policy_moves_avg': nonzero_sum / max(1, row_count),
-            'policy_moves_max': nonzero_max,
-            'policy_soft_rate': soft_rows / max(1, row_count),
-            'policy_target_entropy': entropy_mean,
-            'policy_target_effective_moves': float(np.exp(entropy_mean)),
-            'policy_target_top1_mass': top1_sum / max(1, row_count),
-        }
-        policy_distribution_cache[cache_key] = dict(summary)
-        return summary
-
-    def _soft_data_summary(dataset):
-        soft = getattr(dataset, 'soft_targets', None)
-        if soft is None:
+    def _curated_soft_summary(split_stats):
+        if not isinstance(split_stats, dict):
             return None
-
-        def _array(key):
-            return np.asarray(soft[key])
-
-        occurrence = _array('occurrence_count')
-        sample_weight = _array('sample_weight')
-        policy_mass = _array('policy_mass_kept')
-        moves_left_log = _array('moves_left_log')
-        policy_values = _array('policy_values')
-        policy_summary = _policy_distribution_summary(policy_values)
+        entropy = split_stats.get('policy_entropy_mean')
+        try:
+            effective_moves = float(np.exp(float(entropy))) if entropy is not None else None
+        except (TypeError, ValueError, OverflowError):
+            effective_moves = None
         return {
-            'occ_avg': float(occurrence.mean()) if occurrence.size else 0.0,
-            'occ_max': float(occurrence.max()) if occurrence.size else 0.0,
-            'weight_avg': float(sample_weight.mean()) if sample_weight.size else 0.0,
-            'weight_max': float(sample_weight.max()) if sample_weight.size else 0.0,
-            'mass_avg': float(policy_mass.mean()) if policy_mass.size else 1.0,
-            'mass_min': float(policy_mass.min()) if policy_mass.size else 1.0,
-            'below_995': int((policy_mass < 0.995).sum()) if policy_mass.size else 0,
-            'moves_avg': float(np.expm1(moves_left_log).mean()) if moves_left_log.size else 0.0,
-            'moves_median': float(np.median(np.expm1(moves_left_log))) if moves_left_log.size else 0.0,
-            **policy_summary,
+            'policy_soft_rate': split_stats.get('policy_multi_move_fraction'),
+            'policy_target_entropy': entropy,
+            'policy_target_effective_moves': effective_moves,
+            'policy_mass_kept_avg': split_stats.get('policy_mass_kept_mean'),
+            'policy_multi_move_rows': split_stats.get('policy_multi_move_rows'),
+            'unique_policy_positions': split_stats.get('unique_policy_positions'),
         }
 
-    def _soft_basic_summary(dataset):
-        soft = getattr(dataset, 'soft_targets', None)
-        if soft is None:
-            return None
-
-        def _array(key):
-            if key not in soft:
-                return None
-            return np.asarray(soft[key])
-
-        def _mean(arr):
-            return float(arr.mean()) if arr is not None and arr.size else 0.0
-
-        def _max(arr):
-            return float(arr.max()) if arr is not None and arr.size else 0.0
-
-        occurrence = _array('occurrence_count')
-        value_occurrence = _array('value_occurrence_count')
-        sample_weight = _array('sample_weight')
-        value_sample_weight = _array('value_sample_weight')
-        policy_mass = _array('policy_mass_kept')
-        policy_values = _array('policy_values')
-        policy_summary = _policy_distribution_summary(policy_values)
-        return {
-            'rows': int(len(dataset)),
-            'policy_occ_avg': _mean(occurrence),
-            'policy_occ_max': _max(occurrence),
-            'value_occ_avg': _mean(value_occurrence),
-            'value_occ_max': _max(value_occurrence),
-            'policy_weight_avg': _mean(sample_weight),
-            'policy_weight_max': _max(sample_weight),
-            'value_weight_avg': _mean(value_sample_weight),
-            'value_weight_max': _max(value_sample_weight),
-            'policy_mass_kept_avg': _mean(policy_mass),
-            'policy_mass_kept_min': float(policy_mass.min()) if policy_mass is not None and policy_mass.size else 1.0,
-            'policy_soft_rate': policy_summary['policy_soft_rate'],
-            'policy_target_entropy': policy_summary['policy_target_entropy'],
-            'policy_target_effective_moves': policy_summary['policy_target_effective_moves'],
-            'policy_target_top1_mass': policy_summary['policy_target_top1_mass'],
-        }
-
-    train_soft_basic = _soft_basic_summary(train_loader.dataset)
-    val_soft_basic = _soft_basic_summary(val_loader.dataset)
-    if soft_targets_cfg.get('enabled', False):
-        def _soft_float(summary, key, default=0.0):
-            if not summary:
-                return float(default)
-            try:
-                return float(summary.get(key, default))
-            except (TypeError, ValueError):
-                return float(default)
-
-        soft_context = (
-            f"Soft compression: {soft_targets_cfg.get('source', 'positions_per_game')}/"
-            f"{soft_targets_cfg.get('mode', 'fen')}, "
-            f"avg_occ T/V={_soft_float(train_soft_basic, 'policy_occ_avg'):.2f}/"
-            f"{_soft_float(val_soft_basic, 'policy_occ_avg'):.2f}, "
-            f"soft_rows T/V={100.0 * _soft_float(train_soft_basic, 'policy_soft_rate'):.1f}%/"
-            f"{100.0 * _soft_float(val_soft_basic, 'policy_soft_rate'):.1f}%, "
-            f"target_eff T/V={_soft_float(train_soft_basic, 'policy_target_effective_moves', 1.0):.2f}/"
-            f"{_soft_float(val_soft_basic, 'policy_target_effective_moves', 1.0):.2f}, "
-            f"top1_mass T/V={_soft_float(train_soft_basic, 'policy_target_top1_mass', 1.0):.3f}/"
-            f"{_soft_float(val_soft_basic, 'policy_target_top1_mass', 1.0):.3f}, "
-            f"weight T/V={_soft_float(train_soft_basic, 'policy_weight_avg', 1.0):.2f}/"
-            f"{_soft_float(val_soft_basic, 'policy_weight_avg', 1.0):.2f}"
-        )
-    else:
-        soft_context = "Soft: off"
+    summary_soft_train = _curated_soft_summary(curation_stats.get('train_pool'))
+    summary_soft_val = _curated_soft_summary(curation_stats.get('validation_pool'))
+    soft_context = (
+        'Soft targets: policy and WDL observations aggregated in the immutable dataset; '
+        'multi-move share, effective moves and retained policy mass are listed above.'
+    )
     current_run_summary = _build_il_run_summary(
         config,
         model_version=model_version,
         start_mode=start_mode,
         source_label=source_label,
-        pgn_count=len(pgn_files),
+        pgn_count=source_count,
+        source_count=source_count,
+        raw_count=raw_total,
+        positions_per_game_count=ppg_total,
+        dedup_count=dedup_total,
         train_count=train_final,
         val_count=val_final,
         train_epoch_count=train_epoch_samples,
         total_epoch_count=total_epoch_samples,
         total_pool_count=total_final,
         batch_size=trained_batch_size,
-        soft_train=train_soft_basic,
-        soft_val=val_soft_basic,
+        soft_train=summary_soft_train,
+        soft_val=summary_soft_val,
     )
     resume_data_context = None
     if resume_history_summary:
@@ -2089,44 +2268,10 @@ def _main_impl(argv=None, runtime_context=None):
     logger.set_run_context(" | ".join(context_lines))
     logger.set_run_context_lines(context_lines)
     logger.set_run_summary_metadata(current_run_summary)
-
-    if debug_enabled:
-        train_soft_summary = _soft_data_summary(train_loader.dataset)
-        val_soft_summary = _soft_data_summary(val_loader.dataset)
-        if train_soft_summary is not None or val_soft_summary is not None:
-            def _sf(summary, key, fmt="{:.3f}"):
-                if summary is None:
-                    return ""
-                value = summary.get(key, 0.0)
-                return fmt.format(value)
-
-            def _pct(summary, key):
-                if summary is None:
-                    return ""
-                try:
-                    return f"{100.0 * float(summary.get(key, 0.0)):.1f}%"
-                except (TypeError, ValueError):
-                    return ""
-
-            print_multi_column_table(
-                "Data Ready (IL) - Soft Targets",
-                headers=["Metric", "Train", "Val"],
-                rows=[
-                    ("occurrence_count avg", _sf(train_soft_summary, 'occ_avg'), _sf(val_soft_summary, 'occ_avg')),
-                    ("occurrence_count max", _sf(train_soft_summary, 'occ_max', "{:.0f}"), _sf(val_soft_summary, 'occ_max', "{:.0f}")),
-                    ("sample_weight avg", _sf(train_soft_summary, 'weight_avg'), _sf(val_soft_summary, 'weight_avg')),
-                    ("sample_weight max", _sf(train_soft_summary, 'weight_max'), _sf(val_soft_summary, 'weight_max')),
-                    ("policy moves avg/max", f"{_sf(train_soft_summary, 'policy_moves_avg')} / {_sf(train_soft_summary, 'policy_moves_max', '{:.0f}')}", f"{_sf(val_soft_summary, 'policy_moves_avg')} / {_sf(val_soft_summary, 'policy_moves_max', '{:.0f}')}"),
-                    ("policy soft rows", _pct(train_soft_summary, 'policy_soft_rate'), _pct(val_soft_summary, 'policy_soft_rate')),
-                    ("target effective moves", _sf(train_soft_summary, 'policy_target_effective_moves'), _sf(val_soft_summary, 'policy_target_effective_moves')),
-                    ("target top1 mass", _sf(train_soft_summary, 'policy_target_top1_mass', "{:.4f}"), _sf(val_soft_summary, 'policy_target_top1_mass', "{:.4f}")),
-                    ("top-K mass avg", _sf(train_soft_summary, 'mass_avg', "{:.5f}"), _sf(val_soft_summary, 'mass_avg', "{:.5f}")),
-                    ("top-K mass min", _sf(train_soft_summary, 'mass_min', "{:.5f}"), _sf(val_soft_summary, 'mass_min', "{:.5f}")),
-                    ("rows below 0.995 mass", _sf(train_soft_summary, 'below_995', "{:.0f}"), _sf(val_soft_summary, 'below_995', "{:.0f}")),
-                    ("MLH plies avg", _sf(train_soft_summary, 'moves_avg'), _sf(val_soft_summary, 'moves_avg')),
-                    ("MLH plies median", _sf(train_soft_summary, 'moves_median'), _sf(val_soft_summary, 'moves_median')),
-                ],
-            )
+    if resume_history_imported:
+        # Refresh the history PNG as soon as the current dataset manifest and
+        # loader counts are known, before the next training epoch starts.
+        logger.plot()
 
     il_eval_every = max(1, int(config['imitation_learning'].get('eval_every', 1) or 1))
     non_blocking_transfers = bool(
@@ -2261,6 +2406,11 @@ def _main_impl(argv=None, runtime_context=None):
 
     transfer_freeze_active = False
     transfer_freeze_until_epoch = start_epoch + transfer_freeze_epochs
+    resume_rng_pending = (
+        is_adaptive_sampler
+        and start_mode == "resume"
+        and isinstance(resume_rng_state, dict)
+    )
     if start_mode == "transfer" and transfer_freeze_epochs > 0:
         if transfer_trainable_param_names:
             transfer_trainable_set = set(transfer_trainable_param_names)
@@ -2335,6 +2485,14 @@ def _main_impl(argv=None, runtime_context=None):
                 batch_size = 0
             if batch_size > 0 and batch_size not in sizes:
                 sizes.append(batch_size)
+            if batch_size > 0 and not loader.drop_last:
+                sampler = getattr(loader, "sampler", None)
+                try:
+                    tail_size = len(sampler) % batch_size
+                except (TypeError, ValueError):
+                    tail_size = 0
+                if tail_size and tail_size not in sizes:
+                    sizes.append(tail_size)
         if not sizes:
             sizes.append(1)
         return sizes
@@ -2572,6 +2730,14 @@ def _main_impl(argv=None, runtime_context=None):
             epoch_lr = optimizer.param_groups[0]['lr']
 
             phase_key = _profile_phase_key(epoch)
+            if is_adaptive_sampler and hasattr(train_sampler, "set_epoch"):
+                sampler_phase = "stable"
+                if il_scheduler_name == "wsd":
+                    if epoch < scheduler.warmup_epochs:
+                        sampler_phase = "warmup"
+                    elif epoch >= scheduler.active_decay_start_epoch:
+                        sampler_phase = "decay"
+                train_sampler.set_epoch(epoch, phase=sampler_phase)
             # Profiling synchronizes CUDA repeatedly inside the batch loop. It
             # must stay opt-in because the default path relies on overlapping
             # data transfer and model execution for throughput.
@@ -2584,6 +2750,13 @@ def _main_impl(argv=None, runtime_context=None):
             if profile_this_epoch and device.type == 'cuda':
                 torch.cuda.synchronize()
             train_start_time = time.perf_counter()
+            if resume_rng_pending:
+                restored_rng = restore_rng_state(resume_rng_state)
+                print(
+                    "Resume: epoch-boundary RNG state restored "
+                    f"({', '.join(restored_rng) or 'no saved RNG domains'})."
+                )
+                resume_rng_pending = False
             train_losses, train_metrics, train_profile = train_epoch_il(
                 model,
                 train_loader,
@@ -2629,7 +2802,7 @@ def _main_impl(argv=None, runtime_context=None):
             if 'optimization_total' in train_losses and 'bn_branch_total' in train_losses:
                 model_train_cfg = config.get('model', {}) or {}
                 print(
-                    "       V10 objective: "
+                    "       Auxiliary objective: "
                     f"{train_losses['optimization_total']:.4f} "
                     f"(BN branch {train_losses['bn_branch_total']:.4f} @ "
                     f"{float(model_train_cfg.get('bn_head_loss_weight', 0.8)):.2f}; "
@@ -2640,6 +2813,16 @@ def _main_impl(argv=None, runtime_context=None):
             print(f"       📊 Top-1: {train_metrics['policy_top1_acc']:.2%}, "
                   f"Top-3: {train_metrics['policy_top3_acc']:.2%}, "
                   f"MAE: {train_metrics['value_mae']:.4f}")
+            if is_adaptive_sampler and 'sampler_sampled_unseen_fraction' in train_metrics:
+                print(
+                    "       Sampler: "
+                    f"fresh {train_metrics['sampler_sampled_unseen_fraction']:.1%} | "
+                    f"revisits {train_metrics['sampler_sampled_revisit_fraction']:.1%} | "
+                    f"replay-eligible {train_metrics['sampler_sampled_replay_eligible_fraction']:.1%} | "
+                    f"mastered soft {train_metrics['sampler_sampled_mastered_soft_fraction']:.1%} | "
+                    f"soft targets {train_metrics['sampler_sampled_soft_target_fraction']:.1%} | "
+                    f"nominal replay-weight mix {train_metrics['sampler_replay_weight_mix']:.1%}"
+                )
 
 
             # Evaluate
@@ -2710,7 +2893,9 @@ def _main_impl(argv=None, runtime_context=None):
                     print(
                         "WSD validation plateau: starting final decay "
                         f"at epoch {scheduler.actual_decay_start_epoch + 1}, "
-                        f"cooldown={scheduler.decay_epochs} epochs."
+                        "cooldown="
+                        f"{scheduler.decay_end_epoch - scheduler.active_decay_start_epoch} "
+                        "epochs."
                     )
                 if is_new_best:
                     previous_best_val_loss = best_val_loss
@@ -2751,34 +2936,27 @@ def _main_impl(argv=None, runtime_context=None):
                     model_to_save = model
                     elo_metadata, elo_epoch_for_state, elo_for_state = _get_elo_state_for_checkpoint()
                     best_metadata = {
-                        'optimizer_policy': il_optimizer_name,
-                        'normuon_axis': il_normuon_axis,
-                        'il_scheduler_name': il_scheduler_name,
-                        'scheduler_state_dict': scheduler.state_dict(),
+                        'checkpoint_role': 'inference',
+                        'checkpoint_schema': 1,
                         'val_policy_loss': val_losses['policy'],
                         'val_value_loss': val_losses['value'],
+                        'val_loss': val_losses['total'],
                         'early_stop_monitor': current_monitor_label,
                         'early_stop_monitor_loss': current_monitor_loss,
                         'val_policy_top1': val_metrics['policy_top1_acc'],
                         'val_policy_top3': val_metrics['policy_top3_acc'],
                         'val_value_mae': val_metrics['value_mae'],
-                        'use_amp': use_amp,
-                        'use_bfloat16': use_bfloat16,
                         'history_positions': history_positions,
                         'input_planes': expected_input_planes,
-                        'training_batch_size': trained_batch_size,
-                        'positions_per_game': dict(positions_per_game_cfg),
-                        'sample_dedup': dict(sample_dedup_cfg),
-                        'soft_targets': dict(soft_targets_cfg),
+                        'il_dataset': dict(il_dataset_cfg),
+                        'il_dataset_id': il_dataset_cfg.get('dataset_id'),
                         'pov_enabled': True,  # 🆕 v4.2
                         'version': model_version,    # 🆕 Track version
-                        'startup_mode': start_mode,
                         'model_architecture': model_architecture,
-                        'history_csv': logger.csv_path.name,
                     }
                     if il_scheduler_name == "wsd":
-                        # This checkpoint is also a valid resume point for the
-                        # configured monitor, including non-total-loss monitors.
+                        # Preserve the selected validation monitor for inference
+                        # catalogs and model comparisons.
                         best_metadata['best_val_loss'] = current_monitor_loss
                     best_metadata.update(elo_metadata)
                     saved_best_path = Path(save_checkpoint(
@@ -2790,11 +2968,12 @@ def _main_impl(argv=None, runtime_context=None):
                         best_metadata,
                         save_optimizer=False,
                         save_dtype=torch.bfloat16 if use_bfloat16 else None,
+                        include_rng_state=False,
                     ))
 
-                    print(f"  💾 Saved to: {saved_best_path}")
+                    print(f"  💾 Saved inference checkpoint to: {saved_best_path}")
                     size_mb = saved_best_path.stat().st_size / (1024**2)
-                    print(f"  📦 Model size: {size_mb:.1f} MB (without optimizer)")
+                    print(f"  📦 Inference payload size: {size_mb:.1f} MB")
                     if version_best_model_path != best_model_path:
                         shutil.copy2(saved_best_path, version_best_model_path)
                         version_best_size_mb = version_best_model_path.stat().st_size / (1024 ** 2)
@@ -2927,9 +3106,7 @@ def _main_impl(argv=None, runtime_context=None):
                 'history_positions': history_positions,
                 'input_planes': expected_input_planes,
                 'training_batch_size': trained_batch_size,
-                'positions_per_game': dict(positions_per_game_cfg),
-                'sample_dedup': dict(sample_dedup_cfg),
-                'soft_targets': dict(soft_targets_cfg),
+                'il_dataset': dict(il_dataset_cfg),
                 'pov_enabled': True,  # 🆕 v4.2
                 'version': model_version,
                 'startup_mode': start_mode,
@@ -2958,6 +3135,7 @@ def _main_impl(argv=None, runtime_context=None):
                     'val_policy_top3': val_metrics['policy_top3_acc'],
                     'val_value_mae': val_metrics['value_mae'],
                 })
+            latest_metadata.update(_adaptive_sampler_checkpoint_state())
             latest_metadata.update(elo_metadata)
             saved_latest_path = Path(save_checkpoint(
                 model_to_save,
@@ -2967,7 +3145,13 @@ def _main_impl(argv=None, runtime_context=None):
                 str(latest_checkpoint_path),
                 latest_metadata,
                 save_optimizer=save_optimizer_state,
-                save_dtype=torch.bfloat16 if use_bfloat16 else None,
+                # Adaptive resumes keep model weights aligned with saved
+                # optimizer moments; best/export checkpoints may stay compressed.
+                save_dtype=(
+                    None
+                    if is_adaptive_sampler
+                    else (torch.bfloat16 if use_bfloat16 else None)
+                ),
                 extra_state=build_runtime_state(
                     scheduler=scheduler,
                     scaler=scaler,

@@ -12,6 +12,7 @@ import numpy as np
 import struct
 from functools import lru_cache
 
+_POSITION_META = struct.Struct('IHHfH')
 
 # ==============================================================================
 # 🆕 TEMPORAL VALUE DISCOUNTING - FIX FOR MAE = 0.8
@@ -854,7 +855,16 @@ def get_position_size(history_positions=0):
     return base_size
 
 
-def pack_position_data(board, game_id, move_idx, move_target, outcome, actor_elo=0):
+def pack_position_data(
+    board,
+    game_id,
+    move_idx,
+    move_target,
+    outcome,
+    actor_elo=0,
+    *,
+    compact_board=None,
+):
     """
     Pack position data into binary format
     
@@ -871,18 +881,23 @@ def pack_position_data(board, game_id, move_idx, move_target, outcome, actor_elo
     Returns:
         bytes: Packed binary data
     """
-    data = bytearray()
-    
-    # Pack board (38 bytes - INCLUDES METADATA!)
-    data.extend(board_to_compact(board))
-    
-    # Pack metadata
-    data.extend(struct.pack('I', game_id))          # GameID (4 bytes, uint32)
-    data.extend(struct.pack('H', move_idx))         # MoveIdx (2 bytes)
-    data.extend(struct.pack('H', move_target))      # MoveTarget (2 bytes)
-    data.extend(struct.pack('f', outcome))          # Outcome (4 bytes)
-    data.extend(struct.pack('H', max(0, min(65535, int(actor_elo or 0)))))
-    
+    if compact_board is None:
+        compact_board = board_to_compact(board)
+
+    if len(compact_board) != 38:
+        raise ValueError(f"Invalid compact board size: {len(compact_board)} (expected 38)")
+
+    data = bytearray(38 + _POSITION_META.size)
+    data[:38] = compact_board
+    _POSITION_META.pack_into(
+        data,
+        38,
+        game_id,
+        move_idx,
+        move_target,
+        outcome,
+        max(0, min(65535, int(actor_elo or 0))),
+    )
     return bytes(data)
 
 

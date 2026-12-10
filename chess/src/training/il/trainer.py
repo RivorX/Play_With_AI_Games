@@ -1031,6 +1031,10 @@ def _move_batch_to_device(batch_data, device, non_blocking=True):
         for key, value in batch_data.items():
             if torch.is_tensor(value):
                 if key in {
+                    # Stable adaptive row IDs are consumed by the CPU sampler only
+                    # after the epoch; avoid staging them on CUDA and copying
+                    # them back for feedback bookkeeping.
+                    'sample_id',
                     'occurrence_count',
                     'policy_mass_kept',
                     'value_occurrence_count',
@@ -1300,7 +1304,17 @@ def _next_resilient_batch(iterator_state, label):
     iterator = iterator_state['iterator']
     while True:
         try:
-            return next(iterator)
+            batch = next(iterator)
+            restart_skip_batches = max(
+                0, int(iterator_state.get('restart_skip_batches', 0) or 0)
+            )
+            if restart_skip_batches:
+                # The adaptive sampler repeats its deterministic epoch
+                # rows when a DataLoader iterator is recreated. Drain the
+                # already-committed prefix so sampler feedback remains unique.
+                iterator_state['restart_skip_batches'] = restart_skip_batches - 1
+                continue
+            return batch
         except StopIteration:
             raise
         except BaseException as exc:
@@ -1341,6 +1355,11 @@ def _next_resilient_batch(iterator_state, label):
                 f"\n  Warning: {label} DataLoader worker failed; "
                 f"restarting iterator {iterator_state['restarts']}/{iterator_state['max_restarts']}..."
             )
+            iterator_state['restart_skip_batches'] = (
+                int(iterator_state.get('processed_batches', 0) or 0)
+                if iterator_state.get('preserve_processed_batches_on_restart', False)
+                else 0
+            )
             iterator = _make_prefetched_iterator(
                 iterator_state['loader'],
                 iterator_state['device'],
@@ -1350,6 +1369,18 @@ def _next_resilient_batch(iterator_state, label):
                 iterator_state.get('batch_transform'),
             )
             iterator_state['iterator'] = iterator
+
+
+def _adaptive_sampler_for_loader(loader):
+    sampler = getattr(loader, "sampler", None)
+    if sampler is None:
+        sampler = getattr(getattr(loader, "batch_sampler", None), "sampler", None)
+    if all(
+        callable(getattr(sampler, name, None))
+        for name in ("set_epoch", "update_feedback", "stats")
+    ):
+        return sampler
+    return None
 
 
 def train_epoch_il(
@@ -1397,6 +1428,23 @@ def train_epoch_il(
     """
     requested_compiled_train_objective = compiled_train_objective
     requested_compiled_diagnostic_objective = compiled_diagnostic_objective
+    adaptive_sampler = _adaptive_sampler_for_loader(train_loader)
+    adaptive_feedback_ids = None
+    adaptive_feedback_gaps = None
+    adaptive_feedback_rows = 0
+    if adaptive_sampler is not None:
+        adaptive_sampler.set_epoch(epoch)
+        feedback_capacity = len(adaptive_sampler)
+        if int(getattr(adaptive_sampler, "pool_size", 0)) > 2_147_483_647:
+            raise ValueError(
+                "Adaptive sampler pools must fit the int32 feedback index buffer."
+            )
+        adaptive_feedback_ids = torch.empty(
+            feedback_capacity, dtype=torch.int32
+        )
+        adaptive_feedback_gaps = torch.empty(
+            (feedback_capacity, 2), dtype=torch.float16, device=device
+        )
     model.train()
     if compiled_train_objective is None:
         compiled_train_objective = ILTrainingObjective(model, config)
@@ -1539,6 +1587,8 @@ def train_epoch_il(
         'max_restarts': dataloader_max_restarts,
         'restarts': 0,
         'tail_tolerance_batches': dataloader_tail_tolerance,
+        'preserve_processed_batches_on_restart': adaptive_sampler is not None,
+        'restart_skip_batches': 0,
     }
     iterator_state['iterator'] = _make_prefetched_iterator(
         train_loader,
@@ -1578,6 +1628,11 @@ def train_epoch_il(
             boards = batch_data['board']
             moves = batch_data['move']
             outcomes = batch_data['value']
+            sample_ids = batch_data.get('sample_id')
+            if adaptive_sampler is not None and sample_ids is None:
+                raise RuntimeError(
+                    "The adaptive training dataset must emit sample_id for loss feedback."
+                )
             # đź”§ v4.4 FIX: Get move_idx (not move_indices) from dict
             move_indices = batch_data.get('move_idx', None)
             total_moves = batch_data.get('total_moves', None)
@@ -1612,6 +1667,7 @@ def train_epoch_il(
             else:
                 boards, moves, outcomes = batch_data
                 move_indices = None
+            sample_ids = None
             total_moves = None
             policy_indices = None
             policy_values = None
@@ -1637,6 +1693,8 @@ def train_epoch_il(
         boards = _prepare_boards_for_model(boards, use_amp, amp_dtype)
         moves = moves.to(device, non_blocking=non_blocking)
         outcomes = outcomes.to(device, non_blocking=non_blocking)
+        # Adaptive sample IDs stay on CPU: the sampler indexes its pool on
+        # CPU and no model operation consumes these IDs.
         
         if move_indices is not None:
             move_indices = move_indices.to(device, non_blocking=non_blocking)
@@ -1788,6 +1846,12 @@ def train_epoch_il(
                 reply_policy_row_indices,
                 reply_policy_row_mask,
             )
+            if adaptive_sampler is not None and len(objective_result) < 12:
+                raise RuntimeError(
+                    "The adaptive sampler requires per-sample policy and value loss feedback; "
+                    "enable empirical feedback for data.train_sampling.mode=adaptive."
+                )
+            objective_losses = objective_result[:10]
             (
                 loss,
                 policy_pred,
@@ -1799,7 +1863,11 @@ def train_epoch_il(
                 bn_branch_loss,
                 soft_policy_aux_loss,
                 reply_policy_aux_loss,
-            ) = objective_result
+            ) = objective_losses
+            if len(objective_result) > 10:
+                sampler_policy_gap, sampler_value_gap = objective_result[10:12]
+            else:
+                sampler_policy_gap = sampler_value_gap = None
             optimization_loss = loss
 
             # đź”Ť DIAGNOSTIC: Print WDL predictions for first batch
@@ -2117,6 +2185,28 @@ def train_epoch_il(
         else:
             scaler.step(optimizer)
             scaler.update()
+
+        if (
+            adaptive_sampler is not None
+            and sample_ids is not None
+            and sampler_policy_gap is not None
+            and sampler_value_gap is not None
+            and not scaler_overflow
+        ):
+            batch_rows = int(sample_ids.numel())
+            next_row = adaptive_feedback_rows + batch_rows
+            if next_row > len(adaptive_feedback_ids):
+                raise RuntimeError(
+                    "adaptive sampler produced more rows than its configured epoch size"
+                )
+            adaptive_feedback_ids[adaptive_feedback_rows:next_row].copy_(sample_ids.reshape(-1))
+            adaptive_feedback_gaps[adaptive_feedback_rows:next_row, 0].copy_(
+                sampler_policy_gap.detach().clamp(0.0, 8.0)
+            )
+            adaptive_feedback_gaps[adaptive_feedback_rows:next_row, 1].copy_(
+                sampler_value_gap.detach().clamp(0.0, 8.0)
+            )
+            adaptive_feedback_rows = next_row
         
         if profile_enabled:
             _sync()
@@ -2223,6 +2313,15 @@ def train_epoch_il(
             timers['metrics'] += time.perf_counter() - t0
             batch_count += 1
             data_timer_start = time.perf_counter()
+    if adaptive_sampler is not None and adaptive_feedback_rows:
+        feedback_ids = adaptive_feedback_ids[:adaptive_feedback_rows].numpy()
+        feedback_gaps = adaptive_feedback_gaps[:adaptive_feedback_rows].cpu().numpy()
+        adaptive_sampler.update_feedback(
+            feedback_ids,
+            feedback_gaps[:, 0],
+            feedback_gaps[:, 1],
+            unique_ids=True,
+        )
     pbar.close()
     telemetry.flush()
     if accepted_batches == 0:
@@ -2281,6 +2380,13 @@ def train_epoch_il(
         'grad_value_probe_norm': task_gradient_diagnostics['value_probe_norm'],
         'grad_policy_value_cosine': task_gradient_diagnostics['policy_value_cosine'],
     })
+    if adaptive_sampler is not None:
+        metrics.update(
+            {
+                f"sampler_{key}": value
+                for key, value in adaptive_sampler.stats().items()
+            }
+        )
 
     if profile_enabled:
         total_profile_time = sum(timers.values())
@@ -2364,6 +2470,11 @@ def evaluate_il(
             'max_restarts': dataloader_max_restarts,
             'restarts': 0,
             'tail_tolerance_batches': dataloader_tail_tolerance,
+            'preserve_processed_batches_on_restart': (
+                getattr(getattr(val_loader, 'dataset', None), 'dataset_id', None)
+                is not None
+            ),
+            'restart_skip_batches': 0,
         }
         eval_iterator_state['iterator'] = _make_prefetched_iterator(
             val_loader,

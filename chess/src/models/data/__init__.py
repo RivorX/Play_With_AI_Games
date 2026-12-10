@@ -8,6 +8,7 @@ from src.models.data.registry import (
     get_policy_codec,
     validate_data_contract,
 )
+from src.models.data.il_dataset.pipeline import normalize_il_dataset_config
 from src.models.data.nested_cnn_v10.encoder import (
     CASTLING_RIGHTS_PLANES,
     CURRENT_ATTACK_OFFSET,
@@ -42,6 +43,7 @@ __all__ = [
     "get_il_data_pipeline",
     "get_il_data_pipeline_for_config",
     "validate_data_contract",
+    "normalize_il_dataset_config",
     "create_dataloaders",
     "process_pgn_files",
     "CASTLING_RIGHTS_PLANES",

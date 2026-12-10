@@ -55,10 +55,18 @@ class ILTrainingObjective(nn.Module):
     def __init__(self, model, config):
         super().__init__()
         self.model = model
-        self.criterion = CombinedLoss(config, capture_task_objectives=True)
-        model_cfg = config.get("model", {}) or {}
         il_cfg = config.get("imitation_learning", {}) or {}
+        model_cfg = config.get("model", {}) or {}
         self.has_training_aux = bool(getattr(model, "supports_training_aux", False))
+        data_cfg = config.get("data", {}) or {}
+        self.capture_sampler_feedback = bool(
+            data_cfg.get("_adaptive_sampler_enabled", False)
+        )
+        self.criterion = CombinedLoss(
+            config,
+            capture_task_objectives=True,
+            capture_sampler_feedback=self.capture_sampler_feedback,
+        )
         self.bn_weight = float(model_cfg.get("bn_head_loss_weight", 0.8)) if self.has_training_aux else 0.0
         # A zero-weight BN branch is deploy-only for IL, including sparse soft
         # policy supervision; RL callers retain the model's two-branch default.
@@ -93,7 +101,7 @@ class ILTrainingObjective(nn.Module):
                 include_scalar_metrics=False,
                 include_detached_scalar_metrics=True,
             )
-            return (
+            result = (
                 loss,
                 policy,
                 value,
@@ -105,6 +113,12 @@ class ILTrainingObjective(nn.Module):
                 loss.detach().new_zeros(()),
                 loss.detach().new_zeros(()),
             )
+            if self.capture_sampler_feedback:
+                result += (
+                    parts["_sampler_policy_gap"],
+                    parts["_sampler_value_gap"],
+                )
+            return result
 
         has_soft_targets = (
             self.soft_weight > 0.0
@@ -158,11 +172,23 @@ class ILTrainingObjective(nn.Module):
                 main_parts["_value_objective"] * main_weight
                 + bn_parts["_value_objective"] * self.bn_weight
             )
+            if self.capture_sampler_feedback:
+                sampler_policy_gap = (
+                    main_parts["_sampler_policy_gap"] * main_weight
+                    + bn_parts["_sampler_policy_gap"] * self.bn_weight
+                )
+                sampler_value_gap = (
+                    main_parts["_sampler_value_gap"] * main_weight
+                    + bn_parts["_sampler_value_gap"] * self.bn_weight
+                )
         else:
             bn_loss = loss.new_zeros(())
             supervised_loss = loss
             policy_objective = main_parts["_policy_objective"]
             value_objective = main_parts["_value_objective"]
+            if self.capture_sampler_feedback:
+                sampler_policy_gap = main_parts["_sampler_policy_gap"]
+                sampler_value_gap = main_parts["_sampler_value_gap"]
         soft_loss = loss.new_zeros(())
         if has_soft_targets:
             soft_logits = outputs["soft_policy"]
@@ -205,7 +231,7 @@ class ILTrainingObjective(nn.Module):
 
         total_loss = supervised_loss + soft_loss * self.soft_weight + reply_loss * self.reply_weight
         metrics = main_parts["_scalar_metrics"]
-        return (
+        result = (
             total_loss,
             main_predictions["policy"],
             main_predictions["value"],
@@ -217,6 +243,9 @@ class ILTrainingObjective(nn.Module):
             soft_loss.detach(),
             reply_loss.detach(),
         )
+        if self.capture_sampler_feedback:
+            result += (sampler_policy_gap, sampler_value_gap)
+        return result
 
 
 class ILEvaluationObjective(nn.Module):

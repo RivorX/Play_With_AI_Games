@@ -1,35 +1,60 @@
-# Eksperymenty Chess AI — wyniki przyjęte i potwierdzone
+# Eksperymenty Chess AI
 
-Ten dokument zbiera wyniki z użytecznym, pozytywnym potwierdzeniem oraz zmiany zachowane po kontroli. Punktowy wynik z jednej próby nie dowodzi powtarzalnego wzrostu siły. Wyniki dotyczą wyłącznie opisanych modeli, budżetów, otwarć i warunków.
+## Trening IL V10
 
-## Modele i trening
+### AdamW i NorMuon + WSD
 
-| Badanie | Warunki i wynik | Wniosek |
-| --- | --- | --- |
-| A3/A4 — target `challenge_delta` | V9.9b, MCTS-192. W A3 kandydat uzyskał 55,99% w 384 grach przeciw wariantowi baseline (95% CI 51,92–60,06%). W A4 uzyskał 56,12% w 384 grach przeciw IL (dolna granica CI powyżej 50%). | Pozytywny wynik na tych arenach; jeden seed nie wykazuje replikowalności. Kandydat wymagał dalszej walidacji i nie stał się domyślnym ustawieniem. |
-| E6 — 70 iteracji `challenge_delta` i baseline | Świeże runy V9.9b, wspólny seed, 70 iteracji. Najlepsze checkpointy uzyskały odpowiednio 54,69% i 54,04% przeciw IL w MCTS-192 (384 gry; dolne granice CI 50,65% i 50,39%). Head-to-head: 50,65% (CI 46,88–54,43%). | Oba checkpointy przekroczyły 50% wobec IL na tym holdoucie. Nie wykazano przewagi `challenge_delta` nad baseline ani niezależności wyniku między seedami. Bez zmiany domyślnego targetu. |
-| E8 — strata zgodności wartości z search, waga 0,10 | Świeże runy V9.9b, jeden seed, 24 iteracje. Treatment uzyskał 54,17% wobec baseline (dolna granica 50,52%) i 58,20% wobec IL (dolna granica 54,43%) w MCTS-192, po 384 gry. | Przerejestrowane bramki końcowej areny zostały przekroczone; jest to kandydat do walidacji na nowym seedzie, a nie potwierdzony efekt ani wdrożona zmiana. Żaden checkpoint selekcyjny nie przeszedł niezależnego promotion confirmation. |
-| E9 — nowy seed dla wagi 0,10 | Pojedynczy run V9.9b, 24 iteracje. Najnowszy endpoint uzyskał 58,59% wobec IL w 384 grach (95% CI 54,69–62,63%); wobec poprzedniego best uzyskał 51,95% (CI 47,66–56,12%). | Potwierdza dodatni wynik wobec IL dla tego endpointu, ale nie przewagę nad poprzednim best. Bez ramienia 0,0 nie izoluje efektu straty. |
+Przy tym samym samplerze pakiet z NorMuon i WSD zakończył trening z nieco niższą stratą walidacyjną. Trafność Top‑1 Policy była praktycznie taka sama. Oba runy miały 17 mln pozycji treningowych na epokę i 3 mln pozycji walidacyjnych.
+
+| Ustawienia treningu | Strata walidacyjna po 50 epokach | Top‑1 Policy |
+| --- | ---: | ---: |
+| AdamW | 2,074 | 65,56% |
+| NorMuon `column` + WSD i pozostałe zmiany treningowe | 2,062 | 65,60% |
+
+Porównanie obejmuje cały pakiet zmian, w tym harmonogram LR.
+
+### Współdzielony dataset i sampler adaptacyjny
+
+V10 ze współdzielonym datasetem zdobył **60,5% punktów bez MCTS** i **71,5% z MCTS** przeciw poprzedniemu V10. W MCTS oba modele miały nominalny budżet 100 symulacji na ruch.
+
+| Przeciwnik | Tryb | Wygrane–remisy–porażki | Punkty |
+| --- | --- | --- | ---: |
+| Poprzedni V10 | Bez MCTS | 37–47–16 | 60,5% |
+| Poprzedni V10 | MCTS, 100 symulacji | 60–23–17 | 71,5% |
+| V9.9b IL | MCTS, 100 symulacji | 77–12–11 | 83,0% |
+
+W 48 epokach sampler wykorzystał **99,59% puli 212,5 mln pozycji**, przy około 17 mln próbek na epokę i stałej walidacji na 3 mln pozycji. Na tych samych próbkach odczyt blokami obniżył medianę liczby dotykanych stron plików z **83,9 tys. do 16,3 tys. na batch**. Pomiar obejmował lokalność odczytu. Czas pełnej epoki z GPU pozostaje do porównania.
+
+Strata walidacyjna spadła z 2,876 do 2,409, Top‑1 Policy wzrosło z 45,53% do 56,50%, a trafność WDL z 58,70% do 61,96%. Poprzedni V10 też używał NorMuon i WSD. Zmieniły się dane treningowe i walidacyjne, więc porównanie siły gry opiera się na bezpośrednich arenach.
+
+W ocenie ze Stockfishem 17.1 model uzyskał **2206 Elo bez MCTS** oraz **2843, 2853 i 2890 Elo** przy odpowiednio 96, 192 i 384 symulacjach. Te wartości dotyczą użytego protokołu oceny.
+
+## Trening RL V9.9b
+
+Wszystkie wyniki poniżej pochodzą z aren MCTS-192 po 384 partie na porównanie.
+
+| Eksperyment | Wynik |
+| --- | --- |
+| A3/A4 · `challenge_delta` | 55,99% punktów przeciw baseline i 56,12% przeciw IL. Oba przedziały ufności były powyżej 50%. |
+| E6 · `challenge_delta` i baseline, 70 iteracji | Oba warianty pokonały IL (54,69% i 54,04%). W bezpośrednim meczu `challenge_delta` zdobył 50,65% (95% CI 46,88–54,43%). Domyślny target pozostał bez zmian. |
+| E8 · zgodność wartości z wyszukiwaniem, waga 0,10 | 54,17% przeciw baseline i 58,20% przeciw IL. Wyniki przekroczyły ustalone progi końcowej areny. Niezależne potwierdzenie do wdrożenia pozostało otwarte. |
+| E9 · waga 0,10, nowy seed | 58,59% przeciw IL i 51,95% przeciw poprzedniemu najlepszemu modelowi (95% CI 47,66–56,12%). Porównanie z wariantem o wadze 0,0 pozostaje otwarte. |
 
 ## Wyszukiwanie
 
-| Badanie | Warunki i wynik | Wniosek |
-| --- | --- | --- |
-| B — bieżące zatwierdzone ustawienie | Gumbel `revisiting` z Q-scale `total` jest aktualnym zatwierdzonym wariantem. W starszej arenie `revisiting` wygrał 35, zremisował 17 i przegrał 12 z `standard` (64 gry; 67,97%, klastrowy 95% CI 58,59–77,34%) przy 192 świeżych symulacjach. Osobna optymalizacja CUDA Graphs przy cap 0 zachowała wyniki B, a po rozgrzaniu skróciła medianę z 200,26 do 73,55 ms na zimnym i 262,08 do 81,76 ms na przesuniętym drzewie. | Obecnym zatwierdzonym defaultem jest B `revisiting/total`; starsze decyzje o pozostawieniu `standard` lub `fresh` zostały zastąpione. Arena B nie była testem równym czasem; pomiar grafów dotyczy lokalnego searchu. |
-| SB1 — budżet MCTS | Ten sam niezmieniony IL V9.9b; 192 kontra 320 symulacji, 384 gry na ramie. Wynik score wzrósł z 35,42% do 64,58%; przewaga 320 odpowiadała +104,4 Elo (95% CI +78,2 do +131,7) w tym porównaniu. Koszt symulacji wzrósł o 67%. | Większy search poprawił grę samego MCTS w tej arenie. To nie dowodzi, że trening na większych targetach poprawi model. |
-| Reuse drzewa w Play/UCI | Kontrole cyklu życia, pełnej historii i generacji modelu wykryły, że stary przepływ mógł tracić statystyki N/Q przy awansie potomka do korzenia. Po poprawce zachowano oczekiwane N/Q na badanych kontynuacjach; regresyjne testy interfejsów przeszły. | Bezpieczny reuse zależny od historii i generacji oraz synchronizacja N/Q zostały zachowane. To potwierdzenie poprawności dla sprawdzonych śladów, nie dowód wzrostu siły ani szybkości. |
+- **Gumbel `revisiting` z Q-scale `total`** jest domyślnym wariantem. W arenie przy 192 świeżych symulacjach zdobył 67,97% punktów przeciw `standard` w 64 partiach (95% CI 58,59–77,34%). Budżet był liczony w symulacjach.
+- **Większy budżet MCTS** dał temu samemu modelowi V9.9b IL 64,58% punktów przy 320 symulacjach przeciw 192, kosztem 67% więcej symulacji. Różnica odpowiadała 104,4 Elo w tej arenie (95% CI 78,2–131,7).
+- **Ponowne użycie drzewa w Play/UCI** zachowuje statystyki N/Q przy zmianie korzenia na sprawdzonych kontynuacjach. Testy objęły historię pozycji i zmianę modelu.
 
 ## Inferencja i wydajność
 
-| Zmiana | Pomiar | Wniosek |
-| --- | --- | --- |
-| Centralna inferencja — autotuning cuDNN | Przy zmiennych rozmiarach batcha `benchmark=True` uruchamiał autotuning dla każdej nowej wielkości (2,04–2,29 s); przy `False` koszt wyniósł 9,8–27,4 ms. Po rozgrzaniu oba tryby miały około 4 ms. W krótkim fixture 2 workerów × 2 gry × 2 półruchy (`sync_timing` wyłączony) czasy workerów ON wyniosły 68,11/65,69 s, OFF 14,97/12,66 s; czas najwolniejszego pracownika spadł z 68,11 do 14,97 s. Na 13 pozycjach z zakodowaną historią, 8 rozmiarach batcha i 105 wierszach wybrany ruch legalny zgadzał się w 100%; maksymalny policy KL 4,86e−4, błąd WDL scalar 0,00087. | Domyślnie wyłączono autotuning dla centralnej inferencji; ręczne włączenie pozostaje możliwe. Wyjścia są numerycznie zbliżone, nie bitowo identyczne. Fixture był zimny i krótki (maksymalnie 4,55× różnicy czasu workerów); nie jest dowodem wzrostu długiego throughputu. Ustawień treningu ani lokalnych grafów CUDA to nie zmienia. |
-| Pomocnik pinned-host dla wyjść inferencji | W tym samym procesie wykonano ABBA: 32 mierzone wyszukiwania, 8 korzeni, 192 świeże symulacje i 0 kredytu reuse. Po rozgrzaniu grafów, przy cap 0 i czyszczeniu drzewa, mediana wyniosła 68,02 ms z pomocnikiem wobec 69,53 ms w ścieżce legacy; pomocnik był szybszy dla wszystkich 8 średnich korzeni. Ruch, N/Q były identyczne, maks. różnica Q-delta 0; nie było nowego capture grafu. | Zachować jako mały zysk na poziomie searchu (~2,2%), nie jako deklarację ogólnego throughputu GPU. Ścieżka legacy miała tę samą klasę kandydata i dodatkowy scratch setup przed monkeypatch, co lekko faworyzuje pomocnik; osobny microbenchmark samego pomocnika był neutralny. |
-| Scalone pakowanie wyjścia inferencji | Po poprawce błędu offsetu centralny oracle wykazał dokładną zgodność wyjść. W dwóch przebiegach po 108 gier self-play wzrósł throughput o 6,3% w półruchach/s i 5,7% w wierszach NN/s. | Zachowano kierunkowo szybszą ścieżkę po przejściu oracle. Jeden przebieg na ramię nie ustala stabilnego przyspieszenia; wcześniejszy błędny wynik został unieważniony. |
-| Natywne pakowanie wejść | W historycznym porównaniu z referencyjną ścieżką eager Python/NumPy wyniki searchu były identyczne na 64 pozycjach; mediana wyniosła 2,596 s dla native i 2,811 s dla referencji. | Zachowano natywną ścieżkę; Python/NumPy służył tu wyłącznie jako punkt odniesienia w pomiarze. Krótki probe nie mierzy całego treningu. |
-| Przygotowanie prioru w korzeniu | Wyniki wyboru, wizyt, targetów i Q pozostały identyczne w testach CPU i z realną siecią. Trzy pomiary pełnego searchu dały medianę 1,008 s wobec 0,989 s (1,9% krócej). | Mała, zgodna semantycznie optymalizacja została zachowana; trzy pary nie dowodzą trwałego zysku end-to-end. |
-| CUDA Graphs dla lokalnego `revisiting` | Przy cap 0 wyjścia oraz N/Q, targety, ruchy, paczki i budżety zgadzały się z eager w 46 parach. Po rozgrzaniu mediana czasu B spadła z 200,26 do 73,55 ms na zimnym drzewie i z 262,08 do 81,76 ms na przesuniętym drzewie. | Przyspieszenie dotyczy lokalnej ścieżki `revisiting` z V9/CUDA. Nie jest pomiarem jakości przy równym czasie, centralnego throughputu ani treningu. |
+| Zmiana | Wynik pomiaru |
+| --- | --- |
+| Autotuning cuDNN w centralnej inferencji | Przy zmiennych batchach wyłączenie autotuningu skróciło koszt pierwszego wywołania z 2,04–2,29 s do 9,8–27,4 ms. Po rozgrzaniu oba tryby miały około 4 ms. Wybrany ruch zgadzał się we wszystkich 105 testowanych wierszach. Autotuning jest domyślnie wyłączony w centralnej inferencji. |
+| Pinned-host dla wyjść | W przeplatanym pomiarze 32 rozgrzanych wyszukiwań mediana spadła z 69,53 do 68,02 ms (~2,2%). Ruch i statystyki N/Q były identyczne. Osobny pomiar samego pomocnika był neutralny. |
+| Scalone pakowanie wyjść | Po sprawdzeniu zgodności wyjść dwa przebiegi self-play po 108 partii wykazały +6,3% półruchów/s i +5,7% wierszy NN/s dla nowej ścieżki. Każdy wariant zmierzono raz. |
+| Natywne pakowanie wejść | Na 64 pozycjach mediana wyszukiwania spadła z 2,811 do 2,596 s względem historycznej referencji Python/NumPy. Wyniki wyszukiwania były identyczne. |
+| Przygotowanie prioru w korzeniu | Mediana trzech pomiarów pełnego wyszukiwania spadła z 1,008 do 0,989 s (~1,9%). Wybór ruchu, wizyty, targety i Q były zgodne. |
+| CUDA Graphs dla lokalnego `revisiting` | Po rozgrzaniu mediana spadła z 200,26 do 73,55 ms przy zimnym drzewie i z 262,08 do 81,76 ms po przesunięciu korzenia. Zgodność ruchów i statystyk sprawdzono w 46 parach na V9/CUDA. |
 
-## Wspólne ograniczenia interpretacji
-
-Areny MCTS i testy surowej sieci są odrębnymi miernikami. Wynik Stockfish na ograniczonej liczbie węzłów jest oceną wybranych ruchów, a nie prawdą o pozycji. Dopasowanie do targetów, metryki replayu, zgodność wyborów searchu i szybkość komponentu nie zastępują niezależnego pomiaru siły gry. Wszystkie niepewności i granice dotyczą konkretnych prób, a nie szacunku między seedami.
+Wyniki odnoszą się do opisanych aren i pomiarów. Siłę surowej sieci i modelu z MCTS oceniamy osobno. Powtarzalność różnic między seedami wymaga dodatkowych przebiegów.

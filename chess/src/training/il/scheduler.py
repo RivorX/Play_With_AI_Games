@@ -88,7 +88,7 @@ class WarmupStableDecayScheduler:
     """Epoch-based warmup, stable-rate and square-root decay schedule."""
 
     scheduler_name = "wsd"
-    state_version = 3
+    state_version = 4
 
     def __init__(
         self,
@@ -137,6 +137,7 @@ class WarmupStableDecayScheduler:
         self.last_validation_significant_improvement = False
         self.actual_decay_start_epoch: int | None = None
         self.decay_trigger: str | None = None
+        self._active_decay_end_epoch = self.total_epochs
 
     @property
     def phase_plan(self) -> dict[str, object]:
@@ -166,7 +167,7 @@ class WarmupStableDecayScheduler:
 
     @property
     def decay_end_epoch(self) -> int:
-        return self.active_decay_start_epoch + self.decay_epochs
+        return self._active_decay_end_epoch
 
     @property
     def remaining_cooldown_epochs(self) -> int:
@@ -187,7 +188,9 @@ class WarmupStableDecayScheduler:
             return 1.0
         if epoch >= self.decay_end_epoch:
             return 0.0
-        progress = (epoch - decay_start_epoch) / self.decay_epochs
+        progress = (epoch - decay_start_epoch) / max(
+            1, self.decay_end_epoch - decay_start_epoch
+        )
         return 1.0 - math.sqrt(min(1.0, max(0.0, progress)))
 
     def _apply_schedule(self) -> None:
@@ -265,6 +268,7 @@ class WarmupStableDecayScheduler:
         if was_decaying:
             self.decay_start_epoch = self.last_epoch
             self.decay_epochs = self.total_epochs - self.last_epoch
+            self._active_decay_end_epoch = self.total_epochs
             self.actual_decay_start_epoch = (
                 self.last_epoch if prior_had_plateau_decay else None
             )
@@ -275,6 +279,7 @@ class WarmupStableDecayScheduler:
             configured_decay_start = int(target["decay_start_epoch"])
             self.decay_start_epoch = max(configured_decay_start, self.last_epoch)
             self.decay_epochs = self.total_epochs - self.decay_start_epoch
+            self._active_decay_end_epoch = self.total_epochs
             self.actual_decay_start_epoch = None
             self.decay_trigger = None
 
@@ -333,6 +338,8 @@ class WarmupStableDecayScheduler:
 
         self.actual_decay_start_epoch = min(self.last_epoch, self.decay_start_epoch)
         self.decay_trigger = "validation_plateau"
+        # A plateau can move decay earlier while retaining the configured run horizon.
+        self._active_decay_end_epoch = self.total_epochs
         self._apply_schedule()
         return True
 
@@ -360,6 +367,7 @@ class WarmupStableDecayScheduler:
             "lr_multipliers": list(self.lr_multipliers),
             "last_epoch": self.last_epoch,
             "remaining_cooldown_epochs": self.remaining_cooldown_epochs,
+            "active_decay_end_epoch": self.decay_end_epoch,
         }
 
     def load_state_dict(self, state_dict: Mapping[str, object]) -> None:
@@ -368,7 +376,7 @@ class WarmupStableDecayScheduler:
         # Versionless WSD checkpoints predate the explicit plateau baseline and
         # use the v1 migration path.
         saved_state_version = int(state_dict.get("state_version", 1))
-        if saved_state_version not in {1, 2, self.state_version}:
+        if saved_state_version not in {1, 2, 3, self.state_version}:
             raise ValueError("Unsupported WSD scheduler checkpoint state version.")
 
         saved_multipliers = [
@@ -446,10 +454,19 @@ class WarmupStableDecayScheduler:
             <= int(plan["decay_start_epoch"])
         ):
             raise ValueError("WSD checkpoint has an invalid decay trigger epoch.")
-        remaining_cooldown = max(
-            0,
-            active_decay_start_epoch + int(plan["decay_epochs"]) - last_epoch,
-        )
+        if saved_state_version >= 4:
+            try:
+                active_decay_end_epoch = int(state_dict.get("active_decay_end_epoch"))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("WSD checkpoint has an invalid active decay horizon.") from exc
+            if not active_decay_start_epoch < active_decay_end_epoch <= int(plan["total_epochs"]):
+                raise ValueError("WSD checkpoint has an invalid active decay horizon.")
+        else:
+            # Existing checkpoints keep the cooldown horizon they were saved with.
+            active_decay_end_epoch = (
+                active_decay_start_epoch + int(plan["decay_epochs"])
+            )
+        remaining_cooldown = max(0, active_decay_end_epoch - last_epoch)
         saved_remaining_cooldown = int(
             state_dict.get("remaining_cooldown_epochs", remaining_cooldown)
         )
@@ -469,6 +486,7 @@ class WarmupStableDecayScheduler:
         self.last_validation_significant_improvement = False
         self.actual_decay_start_epoch = actual_decay_start_epoch
         self.decay_trigger = decay_trigger
+        self._active_decay_end_epoch = active_decay_end_epoch
         self._apply_schedule()
 
 
@@ -490,7 +508,9 @@ def restore_legacy_wsd_plateau_reference(
     except (TypeError, ValueError, OverflowError):
         state_version = 1
     if (
-        state_version >= WarmupStableDecayScheduler.state_version
+        # Version 3 introduced this independent baseline. Keep that migration
+        # boundary fixed as later checkpoint versions add schedule fields.
+        state_version >= 3
         or scheduler.significant_improvement_reference is not None
     ):
         return scheduler.significant_improvement_reference is not None
