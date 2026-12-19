@@ -18,8 +18,8 @@ with whichever YAML happens to be active today.
 4. Add its encoder, policy codec and IL dataset under
    `src/models/data/<architecture_id>/`.
 5. Register the contract in `src/models/data/registry.py`.
-6. Select it with `project.active_architecture` in
-   `config/default.yaml` when starting a new training run.
+6. Use `--architecture <architecture_id>` to start a new model from scratch.
+   RL reads the architecture from the selected checkpoint before starting workers.
 
 Models compared by play/Elo may use different architectures and history depth.
 MCTS stays shared as long as both architectures expose the common forward

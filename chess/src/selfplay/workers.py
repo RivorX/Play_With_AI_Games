@@ -5,6 +5,7 @@ import random
 import threading
 import time
 import copy
+import gc
 
 import numpy as np
 import torch
@@ -27,7 +28,7 @@ from src.selfplay.engine import SelfPlayEngine
 
 
 def _worker_payload_model_spec(config, state=None, explicit_spec=None):
-    """Resolve the architecture contract for one self-play model label."""
+    """Resolve the architecture contract for the single learner snapshot."""
     from src.models.registry import model_spec_from_config, resolve_model_spec
 
     if isinstance(explicit_spec, dict):
@@ -62,10 +63,6 @@ def _create_selfplay_engine(
     device,
     num_games,
     wlog,
-    opponent_model=None,
-    opponent_source_label="current",
-    opponent_models_by_label=None,
-    opponent_plan_labels=None,
 ):
     rl_cfg = config.get('reinforcement_learning', {})
     configured_max = max(
@@ -78,10 +75,6 @@ def _create_selfplay_engine(
         config,
         device,
         configured_max,
-        opponent_model=opponent_model,
-        opponent_source_label=opponent_source_label,
-        opponent_models_by_label=opponent_models_by_label,
-        opponent_plan_labels=opponent_plan_labels,
     )
     actual_max = min(configured_max, num_games)
     wlog(
@@ -145,6 +138,9 @@ def _play_games_with_engine(
 
     save_every = rl_cfg.get('self_play_save_every_games_resolved', None)
     replay_max_policy_targets = _resolve_replay_max_policy_targets(config)
+    replay_board_transport_dtype = (
+        torch.float16 if rl_cfg.get('self_play_compact_board_transport', False) else None
+    )
     if stream_results_to_queue:
         save_every = max(
             1,
@@ -175,6 +171,7 @@ def _play_games_with_engine(
     total_games = 0
     total_dropped_positions = 0
     total_truncated_games = 0
+    total_truncated_policy_positions = 0
     total_claimable_draw_ended_games = 0
     total_completed_length_sum = 0
     total_truncated_length_sum = 0
@@ -182,8 +179,14 @@ def _play_games_with_engine(
     if game_job_queue is not None:
         streamed_positions = 0
         streamed_games = 0
+        streamed_stat_keys = set()
 
-        def _emit_completed_chunk(chunk_positions, chunk_lengths, chunk_job_ids):
+        def _emit_completed_chunk(
+            chunk_positions,
+            chunk_lengths,
+            chunk_job_ids,
+            chunk_stats,
+        ):
             nonlocal streamed_positions, streamed_games
             if len(chunk_job_ids) != len(chunk_lengths):
                 raise RuntimeError(
@@ -193,6 +196,7 @@ def _play_games_with_engine(
             streamed_positions += len(chunk_positions)
             streamed_games += len(chunk_lengths)
             if stream_results_to_queue and result_queue is not None:
+                streamed_stat_keys.update(chunk_stats or {})
                 result_queue.put({
                     'type': 'payload',
                     'rank': rank,
@@ -200,10 +204,11 @@ def _play_games_with_engine(
                     'positions': _pack_positions_for_transfer(
                         chunk_positions,
                         max_policy_targets=replay_max_policy_targets,
+                        board_dtype=replay_board_transport_dtype,
                     ),
                     'game_lengths': list(chunk_lengths),
                     'game_job_ids': list(chunk_job_ids),
-                    'stats': {},
+                    'stats': dict(chunk_stats or {}),
                 })
 
         positions, game_lengths = engine.play_games(
@@ -219,11 +224,22 @@ def _play_games_with_engine(
         total_games = streamed_games + len(game_lengths)
         total_dropped_positions = int(stats.get('dropped_positions', 0))
         total_truncated_games = int(stats.get('truncated_games', 0))
+        total_truncated_policy_positions = int(
+            stats.get('truncated_policy_positions', 0)
+        )
         total_claimable_draw_ended_games = int(stats.get('claimable_draw_ended_games', 0))
         total_completed_length_sum = int(stats.get('completed_length_sum', 0))
         total_truncated_length_sum = int(stats.get('truncated_length_sum', 0))
         _write_progress(total_games)
         if stream_results_to_queue and result_queue is not None:
+            # Completed game chunks have already sent their per-game counters.
+            # The engine's final stats include those same counters cumulatively,
+            # so forwarding them here would double count rates against the one
+            # copy of game_lengths returned by the chunks. Keep batch-level
+            # search/profile telemetry from the final summary.
+            summary_stats = {
+                key: value for key, value in stats.items() if key not in streamed_stat_keys
+            }
             result_queue.put({
                 'type': 'payload',
                 'rank': rank,
@@ -231,10 +247,11 @@ def _play_games_with_engine(
                 'positions': _pack_positions_for_transfer(
                     positions,
                     max_policy_targets=replay_max_policy_targets,
+                    board_dtype=replay_board_transport_dtype,
                 ),
                 'game_lengths': list(game_lengths),
                 'game_job_ids': [],
-                'stats': stats,
+                'stats': summary_stats,
             })
         else:
             with open(result_file_path, 'wb') as f:
@@ -261,6 +278,7 @@ def _play_games_with_engine(
                     'positions': _pack_positions_for_transfer(
                         positions,
                         max_policy_targets=replay_max_policy_targets,
+                        board_dtype=replay_board_transport_dtype,
                     ),
                     'game_lengths': list(game_lengths),
                     'stats': stats,
@@ -273,6 +291,9 @@ def _play_games_with_engine(
             total_games += len(game_lengths)
             total_dropped_positions += int(stats.get('dropped_positions', 0))
             total_truncated_games += int(stats.get('truncated_games', 0))
+            total_truncated_policy_positions += int(
+                stats.get('truncated_policy_positions', 0)
+            )
             total_claimable_draw_ended_games += int(stats.get('claimable_draw_ended_games', 0))
             total_completed_length_sum += int(stats.get('completed_length_sum', 0))
             total_truncated_length_sum += int(stats.get('truncated_length_sum', 0))
@@ -287,6 +308,9 @@ def _play_games_with_engine(
         total_games = len(game_lengths)
         total_dropped_positions = int(stats.get('dropped_positions', 0))
         total_truncated_games = int(stats.get('truncated_games', 0))
+        total_truncated_policy_positions = int(
+            stats.get('truncated_policy_positions', 0)
+        )
         total_claimable_draw_ended_games = int(stats.get('claimable_draw_ended_games', 0))
         total_completed_length_sum = int(stats.get('completed_length_sum', 0))
         total_truncated_length_sum = int(stats.get('truncated_length_sum', 0))
@@ -300,6 +324,7 @@ def _play_games_with_engine(
                     'positions': _pack_positions_for_transfer(
                         positions,
                         max_policy_targets=replay_max_policy_targets,
+                        board_dtype=replay_board_transport_dtype,
                     ),
                     'game_lengths': list(game_lengths),
                     'stats': stats,
@@ -311,8 +336,9 @@ def _play_games_with_engine(
     wlog(f"Generated {total_positions} positions from {total_games} games")
     if total_truncated_games > 0 or total_dropped_positions > 0:
         wlog(
-            "Dropped due to truncation: "
-            f"{total_dropped_positions} positions across {total_truncated_games} games"
+            "Truncated games: "
+            f"{total_truncated_games}; retained {total_truncated_policy_positions} "
+            f"policy-only positions; dropped {total_dropped_positions} positions"
         )
     if total_claimable_draw_ended_games > 0:
         wlog(f"Claimable-draw ended games: {total_claimable_draw_ended_games}")
@@ -399,10 +425,6 @@ def persistent_selfplay_worker(
                 model_label="learner",
             )
         )
-        opponent_model = None
-        engine = None
-        engine_signature = None
-
         while True:
             task = task_queue.get()
             if task is None or task.get('cmd') == 'stop':
@@ -431,14 +453,9 @@ def persistent_selfplay_worker(
                 )
                 wlog(f"RNG seed for task: {worker_seed}")
                 if central_inference_enabled and central_debug_enabled:
-                    opponent_payload_preview = task.get('opponent_payload') or {}
-                    preview_labels = sorted({
-                        str((entry or {}).get('label') or 'current')
-                        for entry in list(opponent_payload_preview.get('pool_entries', []) or [])
-                    })
                     print(
                         f"[{time.strftime('%H:%M:%S')}] Worker {rank}: central task started "
-                        f"games={int(task['num_games'])}, opponent_models={preview_labels or ['current']}.",
+                        f"games={int(task['num_games'])}, actor=single_snapshot_both_sides.",
                         flush=True,
                     )
                 if not central_inference_enabled:
@@ -449,89 +466,37 @@ def persistent_selfplay_worker(
                     _load_worker_model_state(model, model_state, rank)
                     model.eval()
 
-                opponent_payload = task.get('opponent_payload') or {}
-                opponent_plan_labels = list(opponent_payload.get('plan_labels', []) or [])
-                opponent_pool_entries = list(opponent_payload.get('pool_entries', []) or [])
-                opponent_models_by_label = {}
-                opponent_model = None
-                opponent_label = str(opponent_payload.get('label') or 'current')
-                for entry in opponent_pool_entries:
-                    entry_label = str((entry or {}).get('label') or 'current')
-                    entry_state = (entry or {}).get('state')
-                    if entry_label == 'current':
-                        continue
-                    entry_model_spec = _worker_payload_model_spec(
-                        config,
-                        entry_state,
-                        (entry or {}).get('model_spec'),
-                    )
-                    if central_inference_enabled:
-                        pooled_model = RemoteInferenceClient(
-                            entry_label,
-                            inference_request_queue,
-                            inference_response_queue,
-                            worker_rank=rank,
-                            timeout_s=float(_central_inference_option(config, 'timeout_s', 0.0)),
-                            stall_warning_s=central_stall_warning_s,
-                            debug_enabled=central_debug_enabled,
-                            transport_dtype=central_transport_dtype,
-                            shared_buffer=inference_shared_buffer,
-                            shared_call_lock=shared_inference_call_lock,
-                            model_spec=entry_model_spec,
-                        )
-                    else:
-                        if entry_state is None:
-                            continue
-                        pooled_model = _build_selfplay_worker_model(
-                            config,
-                            device,
-                            model_spec=entry_model_spec,
-                        )
-                        _load_worker_model_state(pooled_model, entry_state, rank)
-                        pooled_model.eval()
-                        pooled_model = _maybe_compile_selfplay_model(
-                            pooled_model,
-                            config,
-                            device,
-                            rank,
-                            model_label=f"opponent:{entry_label}",
-                        )
-                    opponent_models_by_label[entry_label] = pooled_model
-                    if opponent_model is None:
-                        opponent_model = pooled_model
-                    if opponent_label == 'current':
-                        opponent_label = entry_label
-
                 engine = _create_selfplay_engine(
                     inference_model,
                     config,
                     device,
                     int(task['num_games']),
                     wlog,
-                    opponent_model=opponent_model,
-                    opponent_source_label=opponent_label,
-                    opponent_models_by_label=opponent_models_by_label,
-                    opponent_plan_labels=opponent_plan_labels,
                 )
-                engine_signature = None
-
                 if hasattr(engine, 'temperature') and task.get('mcts_temperature') is not None:
                     engine.temperature = float(task['mcts_temperature'])
-                total_positions, total_games = _play_games_with_engine(
-                    rank,
-                    engine,
-                    config,
-                    int(task['num_games']),
-                    result_file_path,
-                    wlog,
-                    result_queue=result_queue,
-                    task_id=task.get('task_id'),
-                    stream_results_to_queue=bool(task.get('stream_results_to_queue', False)),
-                    game_job_queue=(
-                        game_queue if bool(task.get('stream_game_queue', False)) else None
-                    ),
-                    initial_game_jobs=list(task.get('initial_game_jobs', []) or []),
-                )
+                try:
+                    total_positions, total_games = _play_games_with_engine(
+                        rank,
+                        engine,
+                        config,
+                        int(task['num_games']),
+                        result_file_path,
+                        wlog,
+                        result_queue=result_queue,
+                        task_id=task.get('task_id'),
+                        stream_results_to_queue=bool(task.get('stream_results_to_queue', False)),
+                        game_job_queue=(
+                            game_queue if bool(task.get('stream_game_queue', False)) else None
+                        ),
+                        initial_game_jobs=list(task.get('initial_game_jobs', []) or []),
+                    )
+                finally:
+                    # The next task constructs a fresh engine anyway. Release
+                    # its MCTS buffers and cyclic node graphs before the learner
+                    # starts training or spawns promotion evaluation workers.
+                    engine = None
+                    gc.collect()
                 result_queue.put({
                     'type': 'result',
                     'rank': rank,
@@ -577,7 +542,6 @@ def run_selfplay_worker(
     device_id,
     num_games,
     result_file_path,
-    opponent_payload=None,
 ):
     """
     One-shot worker function for parallel MCTS self-play.
@@ -607,51 +571,12 @@ def run_selfplay_worker(
             rank,
             model_label="learner",
         )
-        opponent_model = None
-        opponent_label = 'current'
-        opponent_models_by_label = {}
-        opponent_plan_labels = []
-        if isinstance(opponent_payload, dict):
-            opponent_plan_labels = list(opponent_payload.get('plan_labels', []) or [])
-            for entry in list(opponent_payload.get('pool_entries', []) or []):
-                entry_label = str((entry or {}).get('label') or 'current')
-                entry_state = (entry or {}).get('state')
-                if entry_state is None or entry_label == 'current':
-                    continue
-                entry_model_spec = _worker_payload_model_spec(
-                    config,
-                    entry_state,
-                    (entry or {}).get('model_spec'),
-                )
-                pooled_model = _build_selfplay_worker_model(
-                    config,
-                    device,
-                    model_spec=entry_model_spec,
-                )
-                _load_worker_model_state(pooled_model, entry_state, rank)
-                pooled_model.eval()
-                pooled_model = _maybe_compile_selfplay_model(
-                    pooled_model,
-                    config,
-                    device,
-                    rank,
-                    model_label=f"opponent:{entry_label}",
-                )
-                opponent_models_by_label[entry_label] = pooled_model
-                if opponent_model is None:
-                    opponent_model = pooled_model
-                    opponent_label = entry_label
-
         engine = _create_selfplay_engine(
             model,
             config,
             device,
             num_games,
             wlog,
-            opponent_model=opponent_model,
-            opponent_source_label=opponent_label,
-            opponent_models_by_label=opponent_models_by_label,
-            opponent_plan_labels=opponent_plan_labels,
         )
         _play_games_with_engine(rank, engine, config, num_games, result_file_path, wlog)
     except KeyboardInterrupt:

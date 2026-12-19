@@ -29,7 +29,6 @@ import logging
 import csv
 import json
 import os
-import subprocess
 from pathlib import Path
 import numpy as np
 import gc
@@ -52,6 +51,7 @@ from src.models.checkpoints import restore_rng_state
 
 # Import training modules
 from src.common.logger import TrainingLogger
+from src.common.msvc import prepare_windows_msvc_environment
 from src.common.torch_cache import configure_torch_compile_cache
 from src.training.il.trainer import (
     IL_STABILITY_MAX_LOSS,
@@ -122,108 +122,6 @@ from src.models.view import (
 
 _LAST_RUN_LOG_CSV = None
 _LAST_RUN_LOG_PNG = None
-
-
-def _prepare_windows_msvc_environment():
-    """Load the Visual Studio x64 compiler environment into this process."""
-    if os.name != "nt":
-        return
-
-    # PyTorch's compiler probe decodes MSVC output using the active Windows
-    # code page. Request English diagnostics to keep the output ASCII-safe.
-    os.environ["VSLANG"] = "1033"
-
-    if (
-        shutil.which("cl.exe")
-        and os.environ.get("VCToolsInstallDir")
-        and os.environ.get("INCLUDE")
-        and os.environ.get("LIB")
-    ):
-        return
-
-    installer_candidates = []
-    for variable in ("ProgramFiles(x86)", "ProgramFiles"):
-        program_files = os.environ.get(variable)
-        if program_files:
-            installer_candidates.append(
-                Path(program_files) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-            )
-    vswhere = next((path for path in installer_candidates if path.is_file()), None)
-    if vswhere is None:
-        if (
-            shutil.which("cl.exe")
-            and os.environ.get("INCLUDE")
-            and os.environ.get("LIB")
-        ):
-            return
-        raise RuntimeError(
-            "--require-compile needs Microsoft C++ Build Tools. Install Visual Studio "
-            "Build Tools with the Desktop development with C++ workload and the "
-            "English (United States) language pack, then rerun IL."
-        )
-
-    discovery = subprocess.run(
-        [
-            str(vswhere),
-            "-latest",
-            "-products",
-            "*",
-            "-requires",
-            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-            "-property",
-            "installationPath",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    installation_path = next(
-        (line.strip() for line in discovery.stdout.splitlines() if line.strip()),
-        None,
-    )
-    if discovery.returncode != 0 or installation_path is None:
-        raise RuntimeError(
-            "--require-compile could not locate Visual Studio C++ Build Tools. "
-            "Install the Desktop development with C++ workload and the English "
-            "(United States) language pack, then rerun IL."
-        )
-
-    devcmd = Path(installation_path) / "Common7" / "Tools" / "VsDevCmd.bat"
-    if not devcmd.is_file():
-        raise RuntimeError(
-            f"Visual Studio developer setup script is missing: {devcmd}. "
-            "Repair the Visual Studio C++ Build Tools installation."
-        )
-
-    command_shell = os.environ.get("COMSPEC", "cmd.exe")
-    command = (
-        f'"{command_shell}" /u /d /s /c '
-        f'"call "{devcmd}" -no_logo -arch=x64 -host_arch=x64 >nul && set"'
-    )
-    environment_result = subprocess.run(
-        command,
-        capture_output=True,
-        encoding="utf-16-le",
-        errors="replace",
-        check=False,
-    )
-    if environment_result.returncode != 0:
-        raise RuntimeError(
-            "Visual Studio could not initialize its x64 C++ compiler environment. "
-            "Open an x64 Native Tools Command Prompt and rerun IL to inspect the setup."
-        )
-
-    for line in environment_result.stdout.splitlines():
-        key, separator, value = line.partition("=")
-        if separator and key:
-            os.environ[key] = value
-    os.environ["VSLANG"] = "1033"
-
-    if not shutil.which("cl.exe") or not os.environ.get("INCLUDE") or not os.environ.get("LIB"):
-        raise RuntimeError(
-            "Visual Studio setup completed without exposing the x64 C++ compiler. "
-            "Repair the Visual Studio C++ Build Tools installation."
-        )
 
 
 def _build_il_optimizer_param_groups(
@@ -350,35 +248,24 @@ def _format_il_data_volume_plan(config, total_epochs, *, resume_entry=None):
     resume_entry = resume_entry if isinstance(resume_entry, dict) else {}
     data_cfg = config.get("data", {}) or {}
     il_dataset_cfg = data_cfg.get("il_dataset", {}) or {}
-    checkpoint_dataset_id = resume_entry.get("il_dataset_id")
     configured_dataset_id = il_dataset_cfg.get("dataset_id")
-    pinned_dataset_id = checkpoint_dataset_id or configured_dataset_id
+    pinned_dataset_id = configured_dataset_id
     completed_epochs = 0
     try:
         completed_epochs = max(0, int(resume_entry.get("epoch", -1)) + 1)
     except (TypeError, ValueError, OverflowError):
         pass
     remaining_epochs = max(0, total_epochs - completed_epochs) if resume_entry else total_epochs
-    saved_epoch_size = resume_entry.get("adaptive_epoch_size")
     epoch_positions = _safe_int(
-        saved_epoch_size or il_dataset_cfg.get("epoch_positions"),
+        il_dataset_cfg.get("epoch_positions"),
         default=17_000_000,
     )
-
-    # Legacy resumes can pin their epoch budget even when they predate dataset
-    # IDs. Match that setting in the preview and in the loader configuration.
-    plan_config = config
-    if resume_entry and saved_epoch_size is not None:
-        plan_config = dict(config)
-        plan_config["data"] = dict(data_cfg)
-        plan_config["data"]["il_dataset"] = dict(il_dataset_cfg)
-        plan_config["data"]["il_dataset"]["epoch_positions"] = epoch_positions
 
     if pinned_dataset_id:
         rows = [
             (
                 "Data continuity",
-                "checkpoint dataset pinned" if checkpoint_dataset_id else "configured immutable dataset pinned",
+                "configured immutable dataset pinned",
             ),
             ("Pinned dataset ID", str(pinned_dataset_id)),
             ("Run horizon", f"{total_epochs:,} total epochs"),
@@ -387,12 +274,11 @@ def _format_il_data_volume_plan(config, total_epochs, *, resume_entry=None):
                 f"{_format_il_plan_count(epoch_positions)} target; loader may align to full batches",
             ),
         ]
-        if not checkpoint_dataset_id:
-            rows.append((
-                "Validation target/cap",
-                f"{_format_il_plan_count(_safe_int(il_dataset_cfg.get('validation_positions'), 200_000))}; "
-                "actual count comes from the pinned manifest",
-            ))
+        rows.append((
+            "Validation target/cap",
+            f"{_format_il_plan_count(_safe_int(il_dataset_cfg.get('validation_positions'), 200_000))}; "
+            "actual count comes from the pinned manifest",
+        ))
         actual_train = actual_validation = None
         try:
             # This reads the existing manifest and validates paths only; it
@@ -417,11 +303,6 @@ def _format_il_data_volume_plan(config, total_epochs, *, resume_entry=None):
                 "Pinned pool counts",
                 "manifest counts unavailable before load; actual counts follow after loader setup",
             ))
-        if saved_epoch_size is not None:
-            rows.append((
-                "Checkpoint train samples / epoch",
-                f"{_format_il_plan_count(saved_epoch_size)} actual sampler rows",
-            ))
         rows.append((
             "Expected train draws",
             f"{_format_il_plan_count(epoch_positions * remaining_epochs)} "
@@ -430,11 +311,11 @@ def _format_il_data_volume_plan(config, total_epochs, *, resume_entry=None):
         if resume_entry:
             rows.append((
                 "Resume extension",
-                "reuses the pinned pool; extra epochs increase exposure, not pool size",
+                "uses the configured pool; extra epochs increase exposure, not pool size",
             ))
         return rows
 
-    plan = resolve_curated_pool_plan(plan_config, total_epochs)
+    plan = resolve_curated_pool_plan(config, total_epochs)
     epoch_positions = int(plan["epoch_positions"])
     validation_target = int(plan["validation_positions"])
     train_pool_target = int(plan["candidate_pool_target"])
@@ -447,7 +328,7 @@ def _format_il_data_volume_plan(config, total_epochs, *, resume_entry=None):
         else "configured fixed pool budget"
     )
     continuity = (
-        "legacy checkpoint has no dataset ID; new pool and sampler history start fresh"
+        "current configured data and a fresh sampler are used"
         if resume_entry
         else "new curated pool planned from the current configuration"
     )
@@ -1206,7 +1087,7 @@ def _main_impl(argv=None, runtime_context=None):
         if device.type != "cuda" or not torch.cuda.is_available():
             raise RuntimeError("--require-compile requires an available CUDA device.")
         config.setdefault("hardware", {})["use_compile"] = True
-        _prepare_windows_msvc_environment()
+        prepare_windows_msvc_environment()
 
     
     # Check AMP
@@ -1739,67 +1620,7 @@ def _main_impl(argv=None, runtime_context=None):
     transfer_trainable_param_names = startup_state.get('transfer_trainable_param_names') or []
     transfer_post_unfreeze_lr = startup_state.get('transfer_post_unfreeze_lr')
     transfer_post_unfreeze_lr_active = False
-    resume_adaptive_sampler_state = startup_state.get('adaptive_sampler_state')
-    resume_il_dataset_id = (
-        startup_state.get('il_dataset_id')
-        or startup_state.get('v10_dataset_id')
-    )
-    resume_adaptive_dataset_id = startup_state.get('adaptive_dataset_id') or resume_il_dataset_id
-    resume_adaptive_pool_factor = startup_state.get('adaptive_pool_factor')
-    resume_adaptive_epoch_size = startup_state.get('adaptive_epoch_size')
     resume_rng_state = startup_state.get('resume_rng_state')
-    if start_mode == 'resume' and resume_il_dataset_id:
-        requested_dataset_id = il_dataset_cfg.get('dataset_id')
-        if requested_dataset_id and str(requested_dataset_id) != str(resume_il_dataset_id):
-            raise ValueError(
-                "Resume dataset mismatch: the checkpoint references "
-                f"{resume_il_dataset_id!r}, but the config requests {requested_dataset_id!r}."
-            )
-        if isinstance(resume_adaptive_sampler_state, dict):
-            saved_epoch_size = int(
-                resume_adaptive_epoch_size
-                or resume_adaptive_sampler_state.get('epoch_size', 0)
-                or 0
-            )
-            if saved_epoch_size > 0:
-                previous_epoch_size = int(
-                    il_dataset_cfg.get('epoch_positions', saved_epoch_size)
-                )
-                il_dataset_cfg['epoch_positions'] = saved_epoch_size
-                resume_batch_size = max(
-                    1,
-                    int(config['imitation_learning'].get('batch_size', 1) or 1),
-                )
-                il_dataset_cfg['allow_partial_epoch_batch'] = (
-                    saved_epoch_size % resume_batch_size != 0
-                )
-                if previous_epoch_size != saved_epoch_size:
-                    print(
-                        "IL resume: keeping the checkpoint's per-epoch sample budget "
-                        f"({saved_epoch_size:,}) instead of the current default "
-                        f"({previous_epoch_size:,})."
-                    )
-        il_dataset_cfg['dataset_id'] = str(resume_il_dataset_id)
-        config.setdefault('data', {})['il_dataset'] = il_dataset_cfg
-        print(
-            "IL resume: reopening the checkpoint's immutable dataset version "
-            f"{resume_il_dataset_id}."
-        )
-    elif start_mode == 'resume' and startup_state.get('il_legacy_data_transition'):
-        print(
-            "Legacy IL resume: model and optimizer state will continue on the curated "
-            "dataset, with sampler history starting fresh."
-        )
-    if start_mode == 'resume' and resume_adaptive_epoch_size is not None:
-        saved_epoch_size = int(resume_adaptive_epoch_size)
-        if saved_epoch_size > 0 and not resume_il_dataset_id:
-            # Keep the run's epoch budget when a pre-curation checkpoint
-            # transitions to the new pool, while starting fresh sampler state.
-            il_dataset_cfg['epoch_positions'] = saved_epoch_size
-            print(
-                "IL resume: retaining the previous epoch budget while building a "
-                "new curated dataset."
-            )
 
     source_label = "new (scratch)"
     if start_mode in {"resume", "transfer"}:
@@ -1982,7 +1803,6 @@ def _main_impl(argv=None, runtime_context=None):
     ) else None
     is_adaptive_sampler = adaptive_sampler is not None
     il_dataset_id = None
-    adaptive_dataset_id = None
     train_sampling_cfg = config.get("data", {}).get("train_sampling", {}) or {}
     adaptive_mode_requested = (
         bool(train_sampling_cfg.get("enabled", False))
@@ -2000,49 +1820,12 @@ def _main_impl(argv=None, runtime_context=None):
     il_dataset_id = str(getattr(train_loader.dataset, "dataset_id", "") or "")
     if not il_dataset_id:
         raise RuntimeError("The curated IL loader did not expose its immutable dataset identity.")
-    il_dataset_cfg["dataset_id"] = il_dataset_id
-    config.setdefault('data', {})['il_dataset'] = il_dataset_cfg
     sampler_dataset_id = str(getattr(train_sampler, "dataset_id", "") or "")
     if sampler_dataset_id != il_dataset_id:
         raise RuntimeError(
             "The adaptive sampler is attached to a different curated dataset version: "
             f"sampler={sampler_dataset_id!r}, dataset={il_dataset_id!r}."
         )
-    adaptive_dataset_id = il_dataset_id
-
-    if start_mode == "resume":
-        if isinstance(resume_adaptive_sampler_state, dict):
-            expected_dataset_id = str(
-                resume_adaptive_dataset_id
-                or resume_adaptive_sampler_state.get("dataset_id", "")
-            )
-            sampler_state_dataset_id = str(
-                resume_adaptive_sampler_state.get("dataset_id", "")
-            )
-            if (
-                not expected_dataset_id
-                or expected_dataset_id != adaptive_dataset_id
-                or sampler_state_dataset_id != adaptive_dataset_id
-            ):
-                print(
-                    "Resume: candidate-pool identity changed. The model and optimizer "
-                    "will continue, and sampler exposure history starts fresh."
-                )
-            else:
-                try:
-                    adaptive_sampler.load_state_dict(resume_adaptive_sampler_state)
-                except (KeyError, TypeError, ValueError) as exc:
-                    print(
-                        "Resume: sampler state was incompatible with the loaded pool and "
-                        f"has been reset ({exc})."
-                    )
-                else:
-                    print("Resume: adaptive sampler exposure and learning-progress state restored.")
-        else:
-            print(
-                "Resume: no compatible sampler state was saved. Model, optimizer and "
-                "schedule state are restored, with adaptive exposure history starting fresh."
-                )
 
     adaptive_pool_factor = getattr(train_loader.dataset, "adaptive_pool_factor", None)
     try:
@@ -2079,25 +1862,6 @@ def _main_impl(argv=None, runtime_context=None):
             f"target_epochs={total_epochs}, current_exposures={prior_exposures:,}, "
             f"projected_mean_exposure={projected_mean_exposure:.2f}x"
         )
-        if start_mode == "resume" and resume_adaptive_dataset_id:
-            print(
-                "Resume: the checkpoint's candidate pool and epoch size are pinned; "
-                "extending the run changes projected mean exposure."
-            )
-
-    def _adaptive_sampler_checkpoint_state():
-        checkpoint_state = {
-            "il_dataset_id": il_dataset_id,
-            # Keep the historical checkpoint field as an equal-valued alias
-            # for tools that inspect older V10 checkpoints directly.
-            "v10_dataset_id": il_dataset_id,
-            "adaptive_dataset_id": adaptive_dataset_id,
-            "adaptive_sampler_state": adaptive_sampler.state_dict(),
-            "adaptive_epoch_size": int(len(adaptive_sampler)),
-        }
-        if adaptive_pool_factor is not None:
-            checkpoint_state["adaptive_pool_factor"] = adaptive_pool_factor
-        return checkpoint_state
     print(
         "DataLoaders ready: "
         f"train_pool={len(train_loader.dataset):,}, "
@@ -2948,8 +2712,6 @@ def _main_impl(argv=None, runtime_context=None):
                         'val_value_mae': val_metrics['value_mae'],
                         'history_positions': history_positions,
                         'input_planes': expected_input_planes,
-                        'il_dataset': dict(il_dataset_cfg),
-                        'il_dataset_id': il_dataset_cfg.get('dataset_id'),
                         'pov_enabled': True,  # 🆕 v4.2
                         'version': model_version,    # 🆕 Track version
                         'model_architecture': model_architecture,
@@ -3106,7 +2868,6 @@ def _main_impl(argv=None, runtime_context=None):
                 'history_positions': history_positions,
                 'input_planes': expected_input_planes,
                 'training_batch_size': trained_batch_size,
-                'il_dataset': dict(il_dataset_cfg),
                 'pov_enabled': True,  # 🆕 v4.2
                 'version': model_version,
                 'startup_mode': start_mode,
@@ -3135,7 +2896,6 @@ def _main_impl(argv=None, runtime_context=None):
                     'val_policy_top3': val_metrics['policy_top3_acc'],
                     'val_value_mae': val_metrics['value_mae'],
                 })
-            latest_metadata.update(_adaptive_sampler_checkpoint_state())
             latest_metadata.update(elo_metadata)
             saved_latest_path = Path(save_checkpoint(
                 model_to_save,

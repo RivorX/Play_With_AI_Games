@@ -321,10 +321,42 @@ def promotion_anchor_safety_decision(
     score = float(anchor_score_rate)
     lower_bound = float(anchor_score_lower_bound)
     mcts_safe = score >= score_floor and lower_bound >= lower_bound_floor
-    return bool(mcts_safe), (
+    reason = (
         f"anchor MCTS {score:.1%}, LB {lower_bound:.1%}; "
         f"required {score_floor:.1%}/{lower_bound_floor:.1%}"
     )
+    if not bool(rl_cfg.get("promotion_anchor_no_mcts_gate_enabled", False)):
+        return bool(mcts_safe), reason
+
+    raw_score_floor = float(
+        rl_cfg.get("promotion_anchor_no_mcts_score_rate_min", 0.50)
+    )
+    raw_lower_bound_floor = float(
+        rl_cfg.get("promotion_anchor_no_mcts_score_lower_bound_min", 0.47)
+    )
+    if anchor_no_mcts_score_rate is None or anchor_no_mcts_score_lower_bound is None:
+        return False, reason + "; anchor raw-NN evidence unavailable"
+    try:
+        raw_score = float(anchor_no_mcts_score_rate)
+        raw_lower_bound = float(anchor_no_mcts_score_lower_bound)
+    except (TypeError, ValueError, OverflowError):
+        return False, reason + "; anchor raw-NN evidence invalid"
+    if (
+        not math.isfinite(raw_score)
+        or not math.isfinite(raw_lower_bound)
+        or not 0.0 <= raw_score <= 1.0
+        or not 0.0 <= raw_lower_bound <= 1.0
+    ):
+        return False, reason + "; anchor raw-NN evidence invalid"
+    raw_safe = (
+        raw_score >= raw_score_floor
+        and raw_lower_bound >= raw_lower_bound_floor
+    )
+    reason += (
+        f"; anchor raw NN {raw_score:.1%}, LB {raw_lower_bound:.1%}; "
+        f"required {raw_score_floor:.1%}/{raw_lower_bound_floor:.1%}"
+    )
+    return bool(mcts_safe and raw_safe), reason
 
 
 def promotion_confirmation_decision(
@@ -447,6 +479,374 @@ def promotion_confirmation_decision(
         result["passed"] = True
         result["status"] = "passed: independent promotion confirmation"
     return result
+
+
+def _finite_population_linear_bet_log_evalue(
+    observations, *, null_mean, alternative_mean, population_size
+):
+    """Return a finite-population e-process log value for one-sided superiority.
+
+    At each draw the linear likelihood factor is ``1 + lambda * (x - m0)``,
+    where ``m0`` is the conditional-mean upper bound implied by the finite
+    population null. The predictable stake targets the configured alternative
+    using a regularized estimate of squared residuals, and is capped so every
+    factor stays positive. For a finite population with mean at most ``null``
+    the conditional expectation of each factor is at most one. A prefix whose
+    sum already exceeds the entire null allowance is impossible under that null.
+    """
+    population_size = int(population_size)
+    if population_size < 1 or len(observations) > population_size:
+        raise ValueError("paired arena population is inconsistent with its observations")
+    null_mean = float(null_mean)
+    alternative_mean = float(alternative_mean)
+    if not math.isfinite(null_mean) or not 0.0 <= null_mean <= 1.0:
+        raise ValueError("paired arena null means must be within [0, 1]")
+    if not math.isfinite(alternative_mean) or not null_mean < alternative_mean <= 1.0:
+        raise ValueError("paired arena alternative mean must exceed its null mean")
+
+    prior_strength = 4.0
+    prior_variance = 0.25
+    residual_square_sum = 0.0
+    residual_count = 0
+    log_value = 0.0
+    prefix_sum = 0.0
+    impossible_null = False
+    last_stake = 0.0
+    total_null_allowance = population_size * null_mean
+    for index, value in enumerate(observations, start=1):
+        value = float(value)
+        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+            raise ValueError("paired opening scores must be finite values in [0, 1]")
+        if prefix_sum > total_null_allowance + 1e-12:
+            impossible_null = True
+            log_value = 700.0
+            break
+        remaining = population_size - index + 1
+        conditional_null_mean = (total_null_allowance - prefix_sum) / float(remaining)
+        if conditional_null_mean < -1e-12:
+            impossible_null = True
+            log_value = 700.0
+            break
+        conditional_null_mean = min(1.0, max(0.0, conditional_null_mean))
+        if conditional_null_mean <= 1e-12 and value > 1e-12:
+            impossible_null = True
+            log_value = 700.0
+            break
+
+        variance_estimate = (
+            prior_strength * prior_variance + residual_square_sum
+        ) / (prior_strength + residual_count)
+        stake = (alternative_mean - null_mean) / variance_estimate
+        if conditional_null_mean > 0.0:
+            stake = min(stake, 0.9 / conditional_null_mean)
+        else:
+            stake = 0.0
+        factor = 1.0 + stake * (value - conditional_null_mean)
+        if not math.isfinite(factor) or factor <= 0.0:
+            raise ArithmeticError("paired arena linear bet produced a nonpositive factor")
+        log_value += math.log(factor)
+        residual_square_sum += (value - conditional_null_mean) ** 2
+        residual_count += 1
+        last_stake = stake
+        prefix_sum += value
+        if prefix_sum > total_null_allowance + 1e-12:
+            impossible_null = True
+            log_value = 700.0
+            break
+    return log_value, impossible_null, last_stake
+
+
+def paired_arena_decision(
+    pair_scores,
+    *,
+    population_size,
+    max_openings=128,
+    min_openings=4,
+    null_score=0.50,
+    alternative_score=0.55,
+    alpha=0.05,
+    beta=0.10,
+):
+    """Decide a frozen candidate-vs-champion arena at an anytime-valid look.
+
+    Each observation is the mean score from both color-swapped games on one
+    unique opening root, so paired games never inflate the sample count. The
+    linear betting e-process targets the mean over the full eligible finite
+    root bank, sampled uniformly without replacement and evaluated in randomized order.
+    It tests the composite hypotheses ``mean <= null_score`` and
+    ``mean >= alternative_score``; the interval between them is an indifference
+    zone. ``accept`` and ``reject`` have separate alpha/beta guarantees under
+    that sampling design. Reaching the cap without a boundary is inconclusive.
+    """
+    scores = [float(value) for value in (pair_scores or ())]
+    population_size = int(population_size)
+    max_openings = int(max_openings)
+    min_openings = int(min_openings)
+    alpha = float(alpha)
+    beta = float(beta)
+    null_score = float(null_score)
+    alternative_score = float(alternative_score)
+    if not 0.0 < alpha < 1.0 or not 0.0 < beta < 1.0:
+        raise ValueError("paired arena alpha and beta must be between zero and one")
+    if not 0.0 <= null_score < alternative_score <= 1.0:
+        raise ValueError("paired arena requires 0 <= null score < alternative score <= 1")
+    if min_openings < 1 or max_openings < min_openings:
+        raise ValueError("paired arena opening look bounds are invalid")
+    if max_openings > population_size:
+        raise ValueError("paired arena cannot sample more unique roots than the population")
+    if len(scores) > max_openings:
+        raise ValueError("paired arena received more openings than its configured cap")
+    if any(not math.isfinite(value) or not 0.0 <= value <= 1.0 for value in scores):
+        raise ValueError("paired opening scores must be finite values in [0, 1]")
+
+    log_accept, accept_null_impossible, accept_last_stake = _finite_population_linear_bet_log_evalue(
+        scores,
+        null_mean=null_score,
+        alternative_mean=alternative_score,
+        population_size=population_size,
+    )
+    log_reject, reject_null_impossible, reject_last_stake = _finite_population_linear_bet_log_evalue(
+        [1.0 - value for value in scores],
+        null_mean=1.0 - alternative_score,
+        alternative_mean=1.0 - null_score,
+        population_size=population_size,
+    )
+    count = len(scores)
+    score = sum(scores) / count if count else None
+    pentanomial = [0, 0, 0, 0, 0]
+    for value in scores:
+        pentanomial[min(4, max(0, int(round(value * 4.0))))] += 1
+    e_accept = math.exp(min(700.0, log_accept))
+    e_reject = math.exp(min(700.0, log_reject))
+    accept_crossed = accept_null_impossible or e_accept >= 1.0 / alpha
+    reject_crossed = reject_null_impossible or e_reject >= 1.0 / beta
+    if accept_null_impossible and reject_null_impossible:
+        status = "inconclusive"
+        reason = "both composite decision nulls are impossible for the observed prefix"
+    elif accept_null_impossible:
+        status = "accept"
+        reason = "observed finite-population prefix makes the candidate null impossible"
+    elif reject_null_impossible:
+        status = "reject"
+        reason = "observed finite-population prefix makes the superiority alternative impossible"
+    elif count < min_openings:
+        status = "continue"
+        reason = f"minimum look is {min_openings} unique opening pairs"
+    elif accept_crossed and reject_crossed:
+        status = "inconclusive"
+        reason = "both composite decision boundaries crossed at the same look"
+    elif accept_crossed:
+        status = "accept"
+        reason = "anytime-valid evidence favors candidate superiority"
+    elif reject_crossed:
+        status = "reject"
+        reason = "anytime-valid evidence favors the null-side composite"
+    elif count >= max_openings:
+        status = "inconclusive"
+        reason = "maximum unique-opening budget reached without a boundary crossing"
+    else:
+        status = "continue"
+        reason = "neither anytime-valid decision boundary has been crossed"
+    return {
+        "status": status,
+        "reason": reason,
+        "test_method": "finite_population_predictable_linear_bets",
+        "games": 2 * count,
+        "unique_openings": count,
+        "population_size": population_size,
+        "max_openings": max_openings,
+        "score_rate": score,
+        "null_score": null_score,
+        "alternative_score": alternative_score,
+        "alpha": alpha,
+        "beta": beta,
+        "e_value_accept": e_accept,
+        "e_value_reject": e_reject,
+        "log_e_value_accept": log_accept,
+        "log_e_value_reject": log_reject,
+        "accept_null_impossible": bool(accept_null_impossible),
+        "reject_null_impossible": bool(reject_null_impossible),
+        "accept_last_stake": accept_last_stake,
+        "reject_last_stake": reject_last_stake,
+        "pentanomial_counts": {
+            "0": pentanomial[0],
+            "0.5": pentanomial[1],
+            "1": pentanomial[2],
+            "1.5": pentanomial[3],
+            "2": pentanomial[4],
+        },
+    }
+
+
+def evaluate_paired_arena(
+    *,
+    evaluate_batch,
+    population_size,
+    batch_games=32,
+    max_games=256,
+    min_games=None,
+    game_index_offset=0,
+    opening_count=None,
+    null_score=0.50,
+    alternative_score=0.55,
+    alpha=0.05,
+    beta=0.10,
+):
+    """Evaluate paired batches and stop only at whole-batch boundaries.
+
+    ``evaluate_batch(offset_games, num_games)`` must return complete paired
+    WDL stats with exact per-game score indices. A callback error, partial batch
+    or malformed evidence fails closed and leaves only previously validated
+    full batches in the returned aggregate.
+    """
+    if not callable(evaluate_batch):
+        raise TypeError("paired arena requires an evaluation batch callback")
+    batch_games = int(batch_games)
+    max_games = int(max_games)
+    game_index_offset = int(game_index_offset)
+    if min_games is None:
+        min_games = min(batch_games, max_games)
+    min_games = int(min_games)
+    if (
+        batch_games <= 0 or batch_games % 2
+        or max_games <= 0 or max_games % 2
+        or min_games < 4 or min_games % 2
+        or game_index_offset % 2
+        or min_games > max_games
+    ):
+        raise ValueError(
+            "paired arena budgets require complete game pairs and at least two unique openings"
+        )
+    max_openings = max_games // 2
+    min_openings = min_games // 2
+    population_size = int(population_size)
+    if population_size < max_openings:
+        raise ValueError("paired arena sample cap exceeds available unique opening roots")
+    if opening_count is not None and max_games > 2 * int(opening_count):
+        raise ValueError("paired arena budget exceeds its reserved unique-opening plan")
+
+    valid_batches = []
+    completed_games = 0
+
+    def _failed(error, *, batch=None, expected_games=0, offset=None):
+        combined = combine_eval_stats(*valid_batches) if valid_batches else empty_eval_stats()
+        combined["infrastructure_error"] = str(error)
+        decision = paired_arena_decision(
+            [],
+            population_size=population_size,
+            max_openings=max_openings,
+            min_openings=min_openings,
+            null_score=null_score,
+            alternative_score=alternative_score,
+            alpha=alpha,
+            beta=beta,
+        )
+        decision.update({
+            "status": "infrastructure_error",
+            "reason": str(error),
+            "games": completed_games,
+            "unique_openings": completed_games // 2,
+        })
+        if batch is not None:
+            decision["failed_batch_games"] = int(expected_games)
+            decision["failed_batch_offset"] = int(offset)
+            combined["failed_batch_stats"] = dict(batch)
+        return combined, decision
+
+    while completed_games < max_games:
+        requested_games = min(batch_games, max_games - completed_games)
+        offset = game_index_offset + completed_games
+        try:
+            batch_stats = evaluate_batch(offset, requested_games)
+        except Exception as error:
+            return _failed(
+                f"paired arena batch callback failed: {type(error).__name__}: {error}",
+                expected_games=requested_games,
+                offset=offset,
+            )
+        if not isinstance(batch_stats, dict):
+            return _failed(
+                "paired arena batch callback returned a non-mapping result",
+                batch={"result_type": type(batch_stats).__name__},
+                expected_games=requested_games,
+                offset=offset,
+            )
+        if batch_stats.get("infrastructure_error"):
+            return _failed(
+                str(batch_stats["infrastructure_error"]),
+                batch=batch_stats,
+                expected_games=requested_games,
+                offset=offset,
+            )
+        if batch_stats.get("cancelled"):
+            return _failed(
+                "paired arena batch was cancelled",
+                batch=batch_stats,
+                expected_games=requested_games,
+                offset=offset,
+            )
+        evidence_error = _paired_evidence_error(
+            batch_stats,
+            requested_games,
+            start_index=offset,
+            expected_openings=requested_games // 2,
+        )
+        if evidence_error:
+            return _failed(
+                f"invalid paired arena batch evidence: {evidence_error}",
+                batch=batch_stats,
+                expected_games=requested_games,
+                offset=offset,
+            )
+        valid_batches.append(batch_stats)
+        completed_games += requested_games
+        try:
+            combined = combine_eval_stats(*valid_batches)
+        except Exception as error:
+            valid_batches.pop()
+            completed_games -= requested_games
+            return _failed(
+                f"could not combine paired arena batches: {type(error).__name__}: {error}",
+                batch=batch_stats,
+                expected_games=requested_games,
+                offset=offset,
+            )
+        evidence_error = _paired_evidence_error(
+            combined,
+            completed_games,
+            start_index=game_index_offset,
+            expected_openings=completed_games // 2,
+        )
+        if evidence_error:
+            valid_batches.pop()
+            completed_games -= requested_games
+            return _failed(
+                f"invalid combined paired arena evidence: {evidence_error}",
+                batch=batch_stats,
+                expected_games=requested_games,
+                offset=offset,
+            )
+        game_scores = dict(combined.get("game_scores", {}) or {})
+        pair_scores = [
+            (
+                float(game_scores[game_index_offset + 2 * pair_index])
+                + float(game_scores[game_index_offset + 2 * pair_index + 1])
+            ) / 2.0
+            for pair_index in range(completed_games // 2)
+        ]
+        decision = paired_arena_decision(
+            pair_scores,
+            population_size=population_size,
+            max_openings=max_openings,
+            min_openings=min_openings,
+            null_score=null_score,
+            alternative_score=alternative_score,
+            alpha=alpha,
+            beta=beta,
+        )
+        if decision["status"] != "continue":
+            return combined, decision
+    return combined, decision
 
 
 def promotion_raw_nn_decision(

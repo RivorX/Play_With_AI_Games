@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr std::int32_t kApiVersion = 26;
+constexpr std::int32_t kApiVersion = 30;
 
 inline bool valid_size(std::int32_t size) noexcept {
     return size > 0;
@@ -830,6 +830,7 @@ struct NativeForest {
     double q_scale_visit_knee = 256.0;
     double q_scale_visit_exponent = 1.0;
     double q_range_floor = 0.25;
+    double q_confidence_visits = 0.0;
     bool use_mixed_value = true;
     std::vector<NativeNode> nodes;
     std::vector<NativeEdge> edges;
@@ -943,6 +944,85 @@ inline std::int32_t node_visits(
     return node.root_visits;
 }
 
+// Shared by tree traversal, final selection, feedback and policy improvement.
+// Confidence uses completed edge visits only. Virtual reservations are not evidence.
+template <class VisitsAt, class SumAt, class PriorAt>
+inline void normalize_completed_q(
+    std::int32_t count, double raw_value, bool use_mixed_value,
+    double q_range_floor, double q_confidence_visits, double* completed_q,
+    VisitsAt visits_at, SumAt sum_at, PriorAt prior_at, const double* evidence = nullptr
+) noexcept {
+    raw_value = std::clamp(raw_value, -1.0, 1.0);
+
+    double visit_sum = 0.0;
+    double visited_prior_sum = 0.0;
+    double weighted_q_sum = 0.0;
+    bool any_visited = false;
+    const double tiny = std::numeric_limits<double>::min();
+    for (std::int32_t index = 0; index < count; ++index) {
+        const auto visits = visits_at(index);
+        if (visits > 0) {
+            any_visited = true;
+            const double q = -static_cast<double>(sum_at(index)) /
+                             static_cast<double>(visits);
+            completed_q[static_cast<std::size_t>(index)] = q;
+            visit_sum += static_cast<double>(visits);
+            const double prior = std::max(static_cast<double>(prior_at(index)), tiny);
+            visited_prior_sum += prior;
+            weighted_q_sum += prior * q;
+        }
+    }
+
+    double completion = raw_value;
+    if (use_mixed_value && any_visited && visit_sum > 0.0 && visited_prior_sum > 0.0) {
+        const double weighted_q = weighted_q_sum / visited_prior_sum;
+        completion = (raw_value + visit_sum * weighted_q) / (visit_sum + 1.0);
+    }
+    double q_min = std::numeric_limits<double>::infinity();
+    double q_max = -std::numeric_limits<double>::infinity();
+    for (std::int32_t index = 0; index < count; ++index) {
+        auto& q = completed_q[static_cast<std::size_t>(index)];
+        if (visits_at(index) <= 0) {
+            q = completion;
+        }
+        q_min = std::min(q_min, q);
+        q_max = std::max(q_max, q);
+    }
+    const double range = q_max - q_min;
+    if (range > 1.0e-8) {
+        const double denominator = std::max(range, q_range_floor);
+        // Keep the original range: renormalizing after shrinkage would
+        // cancel the effect when every candidate has the same visit count.
+        for (std::int32_t index = 0; index < count; ++index) {
+            auto& q = completed_q[index];
+            if (q_confidence_visits > 0.0) {
+                const double visits = static_cast<double>(visits_at(index));
+                double n = visits;
+                if (evidence != nullptr && visits > 0) {
+                    // Training only. Distinct evaluated nodes are a support proxy,
+                    // not independent samples. Old visits have no leaf identities.
+                    const double* row = evidence + 4 * index;
+                    const double inherited = std::clamp(row[1], 0.0, visits);
+                    const double fresh = std::clamp(row[0], 0.0, visits - inherited);
+                    n = fresh + std::min(inherited, fresh + 1.0);
+                    // Compare disjoint blocks, never a prefix against its own mean.
+                    const double first = row[2], last = visits - first;
+                    if (first >= 2.0 && last >= 2.0) {
+                        const double drift = row[3] / first -
+                            (static_cast<double>(sum_at(index)) - row[3]) / last;
+                        const double relative = drift / std::max(1.0e-6, q_range_floor);
+                        n /= 1.0 + relative * relative;
+                    }
+                }
+                q = completion + (q - completion) * (n / (n + q_confidence_visits));
+            }
+            q = (q - q_min) / denominator;
+        }
+    } else {
+        std::fill(completed_q, completed_q + count, 0.0);
+    }
+}
+
 inline const std::vector<double>& compute_completed_q(
     NativeForest& forest,
     const std::int32_t node_id
@@ -966,51 +1046,13 @@ inline const std::vector<double>& compute_completed_q(
         const auto visits = node_visits(forest, node);
         raw_value = visits > 0 ? node_value_sum(forest, node) / static_cast<double>(visits) : 0.0;
     }
-    raw_value = std::clamp(raw_value, -1.0, 1.0);
-
-    double visit_sum = 0.0;
-    double visited_prior_sum = 0.0;
-    double weighted_q_sum = 0.0;
-    bool any_visited = false;
-    const double tiny = std::numeric_limits<double>::min();
-    for (std::int32_t index = 0; index < count; ++index) {
-        const auto visits = edges[index].visits;
-        if (visits > 0) {
-            any_visited = true;
-            const double q = -static_cast<double>(edges[index].value_sum) /
-                             static_cast<double>(visits);
-            completed_q[static_cast<std::size_t>(index)] = q;
-            visit_sum += static_cast<double>(visits);
-            const double prior = std::max(static_cast<double>(edges[index].prior), tiny);
-            visited_prior_sum += prior;
-            weighted_q_sum += prior * q;
-        }
-    }
-
-    double completion = raw_value;
-    if (forest.use_mixed_value && any_visited && visit_sum > 0.0 && visited_prior_sum > 0.0) {
-        const double weighted_q = weighted_q_sum / visited_prior_sum;
-        completion = (raw_value + visit_sum * weighted_q) / (visit_sum + 1.0);
-    }
-    double q_min = std::numeric_limits<double>::infinity();
-    double q_max = -std::numeric_limits<double>::infinity();
-    for (std::int32_t index = 0; index < count; ++index) {
-        auto& q = completed_q[static_cast<std::size_t>(index)];
-        if (edges[index].visits <= 0) {
-            q = completion;
-        }
-        q_min = std::min(q_min, q);
-        q_max = std::max(q_max, q);
-    }
-    const double range = q_max - q_min;
-    if (range > 1.0e-8) {
-        const double denominator = std::max(range, forest.q_range_floor);
-        for (auto& q : completed_q) {
-            q = (q - q_min) / denominator;
-        }
-    } else {
-        std::fill(completed_q.begin(), completed_q.end(), 0.0);
-    }
+    normalize_completed_q(
+        count, raw_value, forest.use_mixed_value, forest.q_range_floor,
+        forest.q_confidence_visits, completed_q.data(),
+        [edges](int i) { return edges[i].visits; },
+        [edges](int i) { return edges[i].value_sum; },
+        [edges](int i) { return edges[i].prior; }
+    );
     node.completed_q_cache_valid = true;
     return completed_q;
 }
@@ -1799,6 +1841,190 @@ MCTS_API std::int32_t mcts_v10_current_frame_pair_f16(
     return 0;
 }
 
+template <typename Output, typename Convert>
+inline std::int32_t encode_v10_current_batch(
+    const std::uint64_t* piece_bitboards,
+    const std::uint8_t* black_to_move,
+    const std::uint8_t* castling_flags,
+    const std::int32_t* en_passant_squares,
+    const std::int64_t* halfmove_clocks,
+    const float* repetition_values,
+    const std::int32_t batch_size,
+    const std::int64_t output_stride,
+    Output* output,
+    Convert convert
+) noexcept {
+    constexpr std::int64_t kFrameElements = 32 * 64;
+    if (batch_size <= 0 || piece_bitboards == nullptr || black_to_move == nullptr
+        || castling_flags == nullptr || en_passant_squares == nullptr
+        || halfmove_clocks == nullptr || repetition_values == nullptr
+        || output == nullptr || output_stride < kFrameElements) {
+        return -1;
+    }
+    for (std::int32_t row = 0; row < batch_size; ++row) {
+        if (black_to_move[row] > 1 || castling_flags[row] > 15
+            || en_passant_squares[row] < -1 || en_passant_squares[row] > 63
+            || halfmove_clocks[row] < 0) {
+            return -2;
+        }
+    }
+    for (std::int32_t row = 0; row < batch_size; ++row) {
+        write_v10_current_planes(
+            piece_bitboards + static_cast<std::size_t>(row) * 12U,
+            black_to_move[row] != 0,
+            castling_flags[row],
+            en_passant_squares[row],
+            halfmove_clocks[row],
+            repetition_values[row],
+            output + static_cast<std::size_t>(row) * output_stride,
+            convert
+        );
+    }
+    return 0;
+}
+
+template <typename Output, typename Convert>
+inline std::int32_t encode_v10_history_pair_batch(
+    const std::uint64_t* piece_bitboards,
+    const float* repetition_values,
+    const std::int32_t batch_size,
+    const std::int64_t output_stride,
+    Output* output,
+    Convert convert
+) noexcept {
+    constexpr std::int64_t kPairElements = 2 * 13 * 64;
+    if (batch_size <= 0 || piece_bitboards == nullptr || repetition_values == nullptr
+        || output == nullptr || output_stride < kPairElements) {
+        return -1;
+    }
+    for (std::int32_t row = 0; row < batch_size; ++row) {
+        write_v10_history_pair_planes(
+            piece_bitboards + static_cast<std::size_t>(row) * 12U,
+            repetition_values[row],
+            output + static_cast<std::size_t>(row) * output_stride,
+            convert
+        );
+    }
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_v10_current_batch_f32(
+    const std::uint64_t* piece_bitboards, const std::uint8_t* black_to_move,
+    const std::uint8_t* castling_flags, const std::int32_t* en_passant_squares,
+    const std::int64_t* halfmove_clocks, const float* repetition_values,
+    const std::int32_t batch_size, const std::int64_t output_stride, float* output
+) noexcept {
+    return encode_v10_current_batch(
+        piece_bitboards, black_to_move, castling_flags, en_passant_squares,
+        halfmove_clocks, repetition_values, batch_size, output_stride, output,
+        [](const float value) noexcept { return value; }
+    );
+}
+
+MCTS_API std::int32_t mcts_v10_current_batch_f16(
+    const std::uint64_t* piece_bitboards, const std::uint8_t* black_to_move,
+    const std::uint8_t* castling_flags, const std::int32_t* en_passant_squares,
+    const std::int64_t* halfmove_clocks, const float* repetition_values,
+    const std::int32_t batch_size, const std::int64_t output_stride, std::uint16_t* output
+) noexcept {
+    return encode_v10_current_batch(
+        piece_bitboards, black_to_move, castling_flags, en_passant_squares,
+        halfmove_clocks, repetition_values, batch_size, output_stride, output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
+}
+
+MCTS_API std::int32_t mcts_v10_history_pair_batch_f32(
+    const std::uint64_t* piece_bitboards, const float* repetition_values,
+    const std::int32_t batch_size, const std::int64_t output_stride, float* output
+) noexcept {
+    return encode_v10_history_pair_batch(
+        piece_bitboards, repetition_values, batch_size, output_stride, output,
+        [](const float value) noexcept { return value; }
+    );
+}
+
+MCTS_API std::int32_t mcts_v10_history_pair_batch_f16(
+    const std::uint64_t* piece_bitboards, const float* repetition_values,
+    const std::int32_t batch_size, const std::int64_t output_stride, std::uint16_t* output
+) noexcept {
+    return encode_v10_history_pair_batch(
+        piece_bitboards, repetition_values, batch_size, output_stride, output,
+        [](const float value) noexcept { return float_to_half(value); }
+    );
+}
+
+template<typename Output, typename Convert>
+std::int32_t decode_replay_planes(
+    const std::uint8_t* source, const std::int32_t rows,
+    const std::int32_t width, const std::int32_t channels,
+    const std::int32_t* offsets, const std::int32_t* kinds,
+    Output* output, Convert convert
+) noexcept {
+    if (!source || !offsets || !kinds || !output || rows < 0 || width <= 0 || channels <= 0) {
+        return -1;
+    }
+    for (int c = 0; c < channels; ++c) {
+        if (kinds[c] < 0 || kinds[c] > 5 || offsets[c] < 0
+            || offsets[c] > width - (kinds[c] == 0 ? 8 : 64)) {
+            return -2;
+        }
+    }
+    // Decode each packed byte through a small lookup table. Metadata codes
+    // are exact integer labels matching the versioned replay codec.
+    std::array<std::array<Output, 8>, 256> binary{};
+    std::array<std::array<Output, 256>, 5> metadata{};
+    for (int value = 0; value < 256; ++value) {
+        for (int bit = 0; bit < 8; ++bit) {
+            binary[value][bit] = convert(static_cast<float>((value >> bit) & 1));
+        }
+        metadata[0][value] = convert(static_cast<float>(value) / 50.0f);
+        metadata[1][value] = convert(static_cast<float>(value) / 100.0f);
+        metadata[2][value] = convert(static_cast<float>(value) * 0.5f - 1.0f);
+        metadata[3][value] = convert(static_cast<float>(value) / 150.0f);
+        metadata[4][value] = convert(static_cast<float>(value - 16) / 16.0f);
+    }
+    for (int row = 0; row < rows; ++row) {
+        const auto* packed = source + static_cast<std::size_t>(row) * width;
+        for (int c = 0; c < channels; ++c) {
+            auto* plane = output + (static_cast<std::size_t>(row) * channels + c) * 64U;
+            const auto* input = packed + offsets[c];
+            if (kinds[c] == 0) {
+                for (int rank = 0; rank < 8; ++rank) {
+                    std::memcpy(plane + rank * 8, binary[input[rank]].data(), sizeof(Output) * 8U);
+                }
+            } else {
+                const auto& table = metadata[kinds[c] - 1];
+                for (int cell = 0; cell < 64; ++cell) {
+                    if (kinds[c] == 5 && input[cell] > 32) {
+                        return -3;
+                    }
+                    plane[cell] = table[input[cell]];
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_decode_replay_planes_f32(
+    const std::uint8_t* source, const std::int32_t rows,
+    const std::int32_t width, const std::int32_t channels,
+    const std::int32_t* offsets, const std::int32_t* kinds, float* output
+) noexcept {
+    return decode_replay_planes(source, rows, width, channels, offsets, kinds, output,
+        [](float value) noexcept { return value; });
+}
+
+MCTS_API std::int32_t mcts_decode_replay_planes_f16(
+    const std::uint8_t* source, const std::int32_t rows,
+    const std::int32_t width, const std::int32_t channels,
+    const std::int32_t* offsets, const std::int32_t* kinds, std::uint16_t* output
+) noexcept {
+    return decode_replay_planes(source, rows, width, channels, offsets, kinds, output,
+        [](float value) noexcept { return float_to_half(value); });
+}
+
 MCTS_API std::int32_t mcts_encode_move_hashes(
     const std::int64_t* move_hashes,
     const std::int32_t* node_offsets,
@@ -1841,6 +2067,7 @@ MCTS_API void* mcts_forest_create(
     const double q_scale_visit_knee,
     const double q_scale_visit_exponent,
     const double q_range_floor,
+    const double q_confidence_visits,
     const std::int32_t use_mixed_value,
     const std::int32_t reserve_nodes,
     const std::int32_t reserve_edges
@@ -1851,6 +2078,7 @@ MCTS_API void* mcts_forest_create(
         forest->c_scale = std::max(0.0, c_scale);
         forest->q_scale_visit_knee = std::max(1.0e-8, q_scale_visit_knee);
         forest->q_scale_visit_exponent = std::clamp(q_scale_visit_exponent, 0.0, 1.0);
+        forest->q_confidence_visits = q_confidence_visits;
         forest->q_range_floor = std::max(1.0e-8, q_range_floor);
         forest->use_mixed_value = use_mixed_value != 0;
         if (reserve_nodes > 0) {
@@ -2728,61 +2956,20 @@ MCTS_API std::int32_t mcts_completed_q(
     double raw_value,
     const std::int32_t use_mixed_value,
     const double q_range_floor,
-    double* output
+    const double q_confidence_visits,
+    double* output,
+    const double* evidence
 ) noexcept {
     if (!valid_size(size) || visit_counts == nullptr || value_sums == nullptr ||
         priors == nullptr || output == nullptr) {
         return -1;
     }
-    raw_value = std::clamp(raw_value, -1.0, 1.0);
-    double visit_sum = 0.0;
-    double visited_prior_sum = 0.0;
-    double weighted_q_sum = 0.0;
-    bool any_visited = false;
-    const double tiny = std::numeric_limits<double>::min();
-
-    for (std::int32_t index = 0; index < size; ++index) {
-        const auto visits = visit_counts[index];
-        if (visits > 0) {
-            any_visited = true;
-            const double q = -static_cast<double>(value_sums[index]) /
-                             static_cast<double>(visits);
-            output[index] = q;
-            const double total_visits = static_cast<double>(visits);
-            visit_sum += total_visits;
-            const double safe_prior = std::max(static_cast<double>(priors[index]), tiny);
-            visited_prior_sum += safe_prior;
-            weighted_q_sum += safe_prior * q;
-        } else {
-            output[index] = 0.0;
-        }
-    }
-
-    double completion_value = raw_value;
-    if (use_mixed_value != 0 && any_visited && visit_sum > 0.0 && visited_prior_sum > 0.0) {
-        const double weighted_q = weighted_q_sum / visited_prior_sum;
-        completion_value = (raw_value + visit_sum * weighted_q) / (visit_sum + 1.0);
-    }
-
-    double q_min = std::numeric_limits<double>::infinity();
-    double q_max = -std::numeric_limits<double>::infinity();
-    for (std::int32_t index = 0; index < size; ++index) {
-        if (visit_counts[index] <= 0) {
-            output[index] = completion_value;
-        }
-        q_min = std::min(q_min, output[index]);
-        q_max = std::max(q_max, output[index]);
-    }
-
-    const double q_range = q_max - q_min;
-    if (q_range > 1.0e-8) {
-        const double denominator = std::max(q_range, q_range_floor);
-        for (std::int32_t index = 0; index < size; ++index) {
-            output[index] = (output[index] - q_min) / denominator;
-        }
-    } else {
-        std::fill(output, output + size, 0.0);
-    }
+    normalize_completed_q(
+        size, raw_value, use_mixed_value != 0, q_range_floor, q_confidence_visits, output,
+        [visit_counts](int i) { return visit_counts[i]; },
+        [value_sums](int i) { return value_sums[i]; },
+        [priors](int i) { return priors[i]; }, evidence
+    );
     return 0;
 }
 

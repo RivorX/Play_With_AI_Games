@@ -21,6 +21,7 @@ import torch
 from src.inference.fused_output import packed_output_views, packed_output_width_bytes
 from src.inference.prediction import (
     _PREDICTION_PROVENANCE_SCHEMA_VERSION,
+    _fresh_prediction_provenance,
     _prediction_provenance_for_sources,
     predict_raw,
 )
@@ -1301,7 +1302,8 @@ def _central_compile_batch_buckets(max_batch):
             128,
             192,
             256,
-            max_batch - 96,
+            # B=1 specializes separately. Keep at most eight dynamic CUDA
+            # graph shapes, including the full production batch.
             max_batch - 64,
             max_batch,
         )
@@ -1574,6 +1576,11 @@ def central_inference_server(
         config.get('hardware', {}).get('use_bfloat16', False),
     ))
     central_amp_dtype = torch.bfloat16 if central_use_bfloat16 else torch.float16
+    warmup_dtype = (
+        torch.float16
+        if config.get('hardware', {}).get('use_amp', False) and transport_np_dtype == np.float16
+        else torch.float32
+    )
     deferred_output = None
 
     try:
@@ -1713,7 +1720,6 @@ def central_inference_server(
                 )
             )
             use_amp = bool(config.get('hardware', {}).get('use_amp', False))
-            dummy_dtype = torch.float16 if use_amp and transport_np_dtype == np.float16 else torch.float32
             if debug_enabled:
                 print(
                     f"[{_ts()}] Central inference: warming compiled model '{label}' "
@@ -1721,37 +1727,39 @@ def central_inference_server(
                     flush=True,
                 )
             warmup_t0 = time.perf_counter()
-            with torch.inference_mode():
-                fused_warmup_done = False
-                for batch_size in warmup_batches:
-                    dummy_input = torch.zeros(
-                        batch_size,
-                        input_planes,
-                        8,
-                        8,
-                        device=device,
-                        dtype=dummy_dtype,
-                    ).to(memory_format=torch.channels_last)
-                    policy_logits, value_logits = predict_raw(
-                        model,
-                        dummy_input,
-                        use_amp=use_amp,
-                        amp_dtype=central_amp_dtype,
+            # Allocate ordinary tensors just like the live staging buffers.
+            # predict_raw enters inference mode for the forward itself. Creating
+            # inputs there too would change Dynamo's dispatch-key guards.
+            fused_warmup_done = False
+            for batch_size in warmup_batches:
+                dummy_input = torch.zeros(
+                    batch_size,
+                    input_planes,
+                    8,
+                    8,
+                    device=device,
+                    dtype=warmup_dtype,
+                ).to(memory_format=torch.channels_last)
+                policy_logits, value_logits = predict_raw(
+                    model,
+                    dummy_input,
+                    use_amp=use_amp,
+                    amp_dtype=central_amp_dtype,
+                )
+                if fused_legal_output is not None and not fused_warmup_done:
+                    # Warm any actual model output dtype before serving.
+                    # Width/strides stay runtime scalars in the Triton
+                    # kernel, so this does not create per-legal-width JITs.
+                    warm_legal_indices = torch.zeros(
+                        (1, 64), device=device, dtype=torch.int16
                     )
-                    if fused_legal_output is not None and not fused_warmup_done:
-                        # Warm any actual model output dtype before serving.
-                        # Width/strides stay runtime scalars in the Triton
-                        # kernel, so this does not create per-legal-width JITs.
-                        warm_legal_indices = torch.zeros(
-                            (1, 64), device=device, dtype=torch.int16
-                        )
-                        fused_legal_output.warmup(
-                            policy_logits[:1],
-                            warm_legal_indices,
-                            value_logits[:1],
-                        )
-                        fused_warmup_done = True
-                    torch.cuda.synchronize(device)
+                    fused_legal_output.warmup(
+                        policy_logits[:1],
+                        warm_legal_indices,
+                        value_logits[:1],
+                    )
+                    fused_warmup_done = True
+                torch.cuda.synchronize(device)
             warmup_s = time.perf_counter() - warmup_t0
             if debug_enabled:
                 print(
@@ -1817,6 +1825,8 @@ def central_inference_server(
                         device,
                         rank=compile_rank,
                         model_label=f"central:{label}",
+                        warmup_dtype=warmup_dtype,
+                        warmup_amp_dtype=central_amp_dtype,
                         warmup_batch_size=(
                             compile_batch_buckets[0]
                             if compile_batch_buckets
@@ -2147,19 +2157,14 @@ def central_inference_server(
                     )
                     cursor += batch_size
                 staging_copy_time += time.perf_counter() - staging_t0
+            elif len(board_batches) == 1:
+                boards = np.asarray(board_batches[0], dtype=input_np_dtype)
             else:
-                converted_batches = [
-                    np.asarray(batch, dtype=input_np_dtype)
-                    for batch in board_batches
-                ]
-                boards = (
-                    converted_batches[0]
-                    if len(converted_batches) == 1
-                    else np.concatenate(converted_batches, axis=0)
-                )
+                # Cast into the final contiguous allocation, avoiding one
+                # temporary per request when the transport dtype differs.
+                boards = np.concatenate(board_batches, axis=0, dtype=input_np_dtype)
 
             legal_index_batches = []
-            legal_count_batches = []
             compact_policy = True
             max_legal_cols = 0
             for req, batch_size in zip(requests, batch_sizes):
@@ -2167,13 +2172,9 @@ def central_inference_server(
                 if legal_idx is None or legal_idx.ndim != 2 or int(legal_idx.shape[0]) != batch_size:
                     compact_policy = False
                     legal_index_batches = []
-                    legal_count_batches = []
                     break
                 legal_cols = int(legal_idx.shape[1])
                 legal_index_batches.append(legal_idx)
-                legal_count_batches.append(
-                    _request_legal_counts(req, batch_size, legal_cols)
-                )
                 max_legal_cols = max(max_legal_cols, legal_cols)
 
             if compact_policy and max_legal_cols > 0:
@@ -2186,7 +2187,6 @@ def central_inference_server(
                         legal_index_batches[0],
                         dtype=np.int16,
                     )
-                    legal_counts = legal_count_batches[0][:total_n]
                 elif all(
                     int(legal_idx.shape[1]) == max_legal_cols
                     for legal_idx in legal_index_batches
@@ -2195,26 +2195,22 @@ def central_inference_server(
                     # the previous row-group assignment loop added Python and
                     # zero-fill overhead before every forward.
                     legal_indices = np.concatenate(legal_index_batches, axis=0)
-                    legal_counts = np.concatenate(
-                        [
-                            counts[:batch_size]
-                            for counts, batch_size in zip(
-                                legal_count_batches, batch_sizes
-                            )
-                        ],
-                        axis=0,
-                    )
                 else:
                     legal_indices = np.zeros((total_n, max_legal_cols), dtype=np.int16)
-                    legal_counts = np.empty(total_n, dtype=np.int16)
                     cursor = 0
-                    for legal_idx, counts, batch_size in zip(
-                        legal_index_batches, legal_count_batches, batch_sizes
-                    ):
+                    for legal_idx, batch_size in zip(legal_index_batches, batch_sizes):
                         cols = int(legal_idx.shape[1])
                         legal_indices[cursor:cursor + batch_size, :cols] = legal_idx
-                        legal_counts[cursor:cursor + batch_size] = counts[:batch_size]
                         cursor += batch_size
+                legal_counts = None
+                # The gate may reactivate between preparation and inference.
+                # Skip counts only when caching is disabled for this server.
+                if cache_gate.enabled:
+                    counts = [
+                        _request_legal_counts(req, size, indices.shape[1])[:size]
+                        for req, size, indices in zip(requests, batch_sizes, legal_index_batches)
+                    ]
+                    legal_counts = counts[0] if len(counts) == 1 else np.concatenate(counts)
             else:
                 compact_policy = False
                 legal_indices = None
@@ -2232,6 +2228,7 @@ def central_inference_server(
             ) == 'planes_history_v2'
             if (
                 compute_hashes
+                and cache_gate.enabled
                 and compact_policy
                 and not path_dependent_input
             ):
@@ -2366,7 +2363,7 @@ def central_inference_server(
                     ]
                 else:
                     cache_hits = dedup_hits = 0
-                    row_sources = ["fresh_nn"] * batch_size
+                    row_sources = None
                 nn_evaluated = (
                     max(0, cache_queries - cache_hits - dedup_hits)
                     if cache_queries else batch_size
@@ -2404,8 +2401,9 @@ def central_inference_server(
                     'cache_hits': int(cache_hits),
                     'dedup_hits': int(dedup_hits),
                     'nn_evaluated_positions': int(nn_evaluated),
-                    'prediction_provenance': _prediction_provenance_for_sources(
-                        row_sources
+                    'prediction_provenance': (
+                        _prediction_provenance_for_sources(row_sources)
+                        if group_cache_active else _fresh_prediction_provenance(batch_size)
                     ),
                     'cache_entries': int(len(cache)),
                     'cache_active': bool(cache_gate.active),
@@ -2541,12 +2539,14 @@ def central_inference_server(
             # path normally bypasses the exact cache, but deferred output
             # finalization must not depend on variables created only by the
             # cache branch.
-            cache_hit_flags = np.zeros(total_n, dtype=np.bool_)
-            dedup_hit_flags = np.zeros(total_n, dtype=np.bool_)
-            cache_keys = [None] * total_n
-            representative_for = np.arange(total_n, dtype=np.int32)
-            miss_indices = []
+            cache_hit_flags = dedup_hit_flags = None
+            cache_keys = representative_for = miss_indices = None
             if group_cache_active:
+                cache_hit_flags = np.zeros(total_n, dtype=np.bool_)
+                dedup_hit_flags = np.zeros(total_n, dtype=np.bool_)
+                cache_keys = [None] * total_n
+                representative_for = np.empty(total_n, dtype=np.int32)
+                miss_indices = []
                 pending_representatives = {}
                 native_hashes = prepared.get('native_hashes')
                 path_dependent_input = str(
@@ -2642,7 +2642,7 @@ def central_inference_server(
                     if eval_board_tensor is not None
                     else torch.from_numpy(eval_boards[batch_start:batch_end])
                 )
-                if compile_batch_buckets and device.type == 'cuda':
+                if model_label in compiled_wrappers and compile_batch_buckets and device.type == 'cuda':
                     graph_batch_size = _central_compile_graph_batch_size(
                         actual_batch_size,
                         compile_batch_buckets,
@@ -3053,11 +3053,12 @@ def central_inference_server(
                             if prepacked_dtype:
                                 summary += f", {prepacked_dtype} weights prepacked"
                             return summary + ")"
+                        if info.get("compiled"):
+                            batches = ",".join(map(str, compile_batch_buckets))
+                            return f"{label}(compiled, batches=[{batches}])"
                         warmup_s = info.get("warmup_s")
                         if warmup_s is not None:
                             return f"{label}(warmup {float(warmup_s):.2f}s)"
-                        if info.get("compiled"):
-                            return f"{label}(compiled)"
                         return label
 
                     model_summary = ", ".join(_format_loaded_model(info) for info in loaded_models)
@@ -3086,7 +3087,7 @@ def central_inference_server(
                         "cache_enabled": bool(cache_enabled and cache_max_entries > 0),
                         "cache_max_entries": int(cache_max_entries),
                         "pinned_staging": bool(pinned_staging_enabled and device.type == 'cuda'),
-                        "compile": bool(central_use_compile),
+                        "compile": bool(compiled_wrappers),
                         "cudnn_benchmark": bool(torch.backends.cudnn.benchmark) if device.type == 'cuda' else None,
                         "model_summary": model_summary if loaded_models else "",
                         "model_load_info": [

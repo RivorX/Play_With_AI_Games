@@ -14,7 +14,7 @@ import yaml
 
 
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
-DEFAULT_ARCHITECTURE_ID = "se_cnn_v9"
+DEFAULT_ARCHITECTURE_ID = "nested_cnn_v10"
 PROJECT_CONFIG_FILES = (
     CONFIG_DIR / "data.yaml",
     CONFIG_DIR / "evaluation.yaml",
@@ -74,7 +74,6 @@ def load_project_config(
     selected = str(
         architecture_id
         or runtime.get("model", {}).get("architecture_id")
-        or runtime.get("project", {}).get("active_architecture")
         or DEFAULT_ARCHITECTURE_ID
     ).strip()
     profile_path = CONFIG_DIR / "models" / f"{selected}.yaml"

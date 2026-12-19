@@ -27,9 +27,6 @@ _INFERENCE_CHECKPOINT_FIELDS = (
     "input_encoder_id",
     "policy_codec_id",
     "pov_enabled",
-    "il_dataset_id",
-    "v10_dataset_id",
-    "il_dataset",
     "val_loss",
     "val_policy_loss",
     "val_value_loss",
@@ -92,12 +89,6 @@ def build_inference_checkpoint(checkpoint):
     result.setdefault("input_planes", input_spec.get("input_planes"))
     result.setdefault("history_positions", input_spec.get("history_positions"))
     result.setdefault("policy_codec_id", policy_spec.get("codec_id"))
-    dataset = result.get("il_dataset")
-    if isinstance(dataset, dict):
-        dataset_id = dataset.get("dataset_id")
-        if dataset_id is not None:
-            result.setdefault("il_dataset_id", str(dataset_id))
-            result.setdefault("v10_dataset_id", str(dataset_id))
     result["checkpoint_role"] = "inference"
     result["checkpoint_schema"] = 1
     return result

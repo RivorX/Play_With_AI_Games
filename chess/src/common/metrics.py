@@ -364,7 +364,7 @@ class MetricsCalculator:
                value_phase_opening_max=12, value_phase_endgame_min=40,
                value_use_game_length=False, policy_is_logits=False, legal_indices=None,
                target_policy_indices=None, target_policy_values=None,
-               target_wdl=None):
+               target_wdl=None, value_mask=None):
         """
         Update metrics with batch predictions
         
@@ -536,6 +536,13 @@ class MetricsCalculator:
         
         # Ensure target_value is 1D without collapsing batch size 1 to a scalar.
         target_value = target_value.reshape(-1)
+        value_valid_mask = (
+            torch.ones_like(target_value, dtype=torch.bool)
+            if value_mask is None
+            else value_mask.to(device=target_value.device, dtype=torch.bool).reshape(-1)
+        )
+        if value_valid_mask.numel() != target_value.numel():
+            raise ValueError("value_mask must have one entry per target value")
 
         # Check if value_pred is WDL (3 logits) or scalar (1 value)
         if value_pred.dim() == 2 and value_pred.size(1) == 3:
@@ -563,17 +570,26 @@ class MetricsCalculator:
                 target_classes[(target_value >= -0.9) & (target_value <= 0.9)] = 1
                 wdl_ce = F.cross_entropy(value_pred.float(), target_classes, reduction='none')
             pred_classes = torch.argmax(value_pred, dim=1)
-            pending_metrics.append((self, 'value_wdl_correct', (pred_classes == target_classes).sum()))
-            self.value_wdl_total += target_classes.numel()
-            pending_metrics.append((self, 'value_wdl_ce_sum', wdl_ce.sum()))
+            pending_metrics.append((
+                self, 'value_wdl_correct',
+                ((pred_classes == target_classes) & value_valid_mask).sum(),
+            ))
+            self.value_wdl_total += int(value_valid_mask.sum().item())
+            pending_metrics.append((
+                self, 'value_wdl_ce_sum',
+                torch.where(value_valid_mask, wdl_ce, torch.zeros_like(wdl_ce)).sum(),
+            ))
         else:
             # Legacy scalar format
             value_scalar = value_pred.squeeze()
         
         value_mae = torch.abs(value_scalar - target_value)
         # ⚡ Running sum instead of list (avoids GPU→CPU sync per batch)
-        pending_metrics.append((self, 'value_abs_error_sum', value_mae.sum()))
-        self.value_abs_error_count += value_mae.numel()
+        pending_metrics.append((
+            self, 'value_abs_error_sum',
+            torch.where(value_valid_mask, value_mae, torch.zeros_like(value_mae)).sum(),
+        ))
+        self.value_abs_error_count += int(value_valid_mask.sum().item())
         
         # Phase diagnostics (optional). These do not weight the value loss.
         if move_indices is not None:
@@ -589,6 +605,7 @@ class MetricsCalculator:
                 'endgame': phase_move_indices >= float(value_phase_endgame_min),
             }
             for phase_name, phase_mask in phase_masks.items():
+                phase_mask = phase_mask & value_valid_mask
                 phase_rows = phase_mask.nonzero(as_tuple=True)[0]
                 count = phase_rows.numel()
                 if count <= 0:

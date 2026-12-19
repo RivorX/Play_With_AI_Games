@@ -3,9 +3,6 @@
 # ==============================================================================
 
 project:
-  # Used for new IL/RL models. Existing checkpoints use their own model_spec.
-  # se_cnn_v9 or nested_cnn_v10. CLI selection is also available via --architecture.
-  active_architecture: "se_cnn_v9"
   # Reproducible sampling, opening selection and learner updates. Change this
   # only when intentionally starting an independent comparison run.
   seed: 490050
@@ -75,6 +72,7 @@ reinforcement_learning:
   self_play:
     workers: auto
     max_moves: 272
+    # One snapshot plays both sides. Two MCTS regressions select the champion for one iteration.
     # Apply a sampled prefix to every normal-start game. The separate 20% hard
     # starts stay untouched, so prefix coverage is about 80% of all self-play.
     opening_diversity_fraction: 1.0
@@ -83,22 +81,18 @@ reinforcement_learning:
 
     # RL70's value head remained strongly under-dispersed in openings and MCTS
     # often erased a raw-policy advantage. Re-search a bounded archive sample
-    # with the current learner to produce shorter, more independent trajectories
+    # with the selected actor to produce shorter, more independent trajectories
     # while retaining 80% normal start-position self-play.
     hard_start_fraction: 0.20
     hard_start_min_age: 1
-
-    # Only a confirmed best-relative MCTS regression changes the complete
-    # self-play actor to champion; a weak raw policy remains learner-led so
-    # search can keep teaching it.
 
     syzygy_paths:
       - "data/syzygy"
     # Startup and training must use existing local tables only. Downloads are
     # available through the explicit Syzygy download tool.
     syzygy_auto_download_enabled: false
-    # Policy confidence uses completed effective simulations against the
-    # nominal 192-simulation teacher budget.
+    # Estimated Policy targets use completed effective simulations against
+    # the nominal teacher budget. A proven mating policy always weighs 1.
     teacher_policy_budget_weighting_enabled: true
     teacher_policy_min_budget_ratio: 0.60
     # Keep one half of each game's replay cap for rows with high teacher KL.
@@ -107,7 +101,7 @@ reinforcement_learning:
 
   # Optimizer and the few regularizers worth tuning between runs.
   training:
-    # Four-generation rolling replay. Rows are interleaved by complete game so
+    # FIFO baseline with 3.2 generations of positions. Rows are interleaved by complete game so
     # each round covers independent games before selecting another position.
     # Shuffle round order so epoch tails do not contain only the longest games
     # and bias BatchNorm. Validation also reserves complete games.
@@ -116,12 +110,24 @@ reinforcement_learning:
     # lowering supervised loss but raw NN fell back to 50%, so three is the
     # measured quality/overfit boundary rather than simply using the maximum.
     train_epochs_per_iteration: 3
+    # Optional draw limit per retained fresh position, independent of capacity.
+    # Set train_replay_ratio to 4.0 or 6.0 for the controlled alternatives.
+    # train_replay_ratio: 6.0
+    gradient_component_diagnostics: false  # first optimizer batch only
     # Auxiliary one-ply responder-policy objective; it is skipped when no
     # adjacent reply target is available in replay.
     reply_head_loss_weight: 0.1
     # Optional BN-only regularization: use running stats without freezing affine
     # parameters; dropout and other train-mode behavior remain enabled.
     freeze_batchnorm_stats: false
+    # Optional RL-only V10 overrides. Both inherit the checkpoint/profile
+    # One-BN weight when not specified.
+    # bn_policy_head_loss_weight: 0.80
+    # bn_value_head_loss_weight: 0.80
+    # Optional V10 RL overrides for auxiliary Soft Policy. The main Gumbel
+    # target and the IL model configuration are unaffected.
+    # soft_policy_loss_weight: 0.25
+    # soft_policy_temperature: 4.0
 
     # RL72 reached near-zero late holdout uptake while gradient clipping was
     # effectively inactive. Raise plasticity in one controlled axis; retain the
@@ -146,7 +152,12 @@ reinforcement_learning:
   # at least their recorded prior search effort.
   replay:
     buffer_multiplier: 3.2
+    # Trial settings. Keep the FIFO baseline above for matched comparisons.
+    # sampling_strategy: experimental
+    # buffer_multiplier: 7.0
+    # recent_window_iterations: 8
     reanalyse_enabled: true
+    reanalyse_strategy: measured
     reanalyse_interval: 1
     reanalyse_fraction: 0.005
     reanalyse_max_positions: 512
@@ -157,23 +168,28 @@ reinforcement_learning:
     # assigned/effective/fresh search effort when that metadata is available.
     reanalyse_simulations: 192
     reanalyse_batch_positions: 16
+    reanalyse_max_selfplay_time_fraction: 0.03
+    reanalyse_max_simulations: 384
 
   # Model comparison and promotion. Technical worker/opening settings are fixed.
   evaluation:
-    eval_every: 2
-    # Promotion evaluation is exact: both models receive 192 fresh root
-    # simulations on 96 unique colour-paired opening positions, without
-    # self-play redistribution or easy-root cuts.
+    promotion_protocol: paired_sprt  # legacy_funnel retains selection + confirmation
+    eval_every: 4
+    arena_max_games: 256
+    arena_batch_games: 32
+    arena_simulations: 192
+    arena_null_score: 0.50
+    arena_alternative_score: 0.55
+    arena_alpha: 0.05
+    arena_beta: 0.10
+    # One observation per opening with colors swapped. At the cap an
+    # inconclusive result keeps the champion and training continues.
     # Raw-policy matches are periodic diagnostics and never gate promotion.
-    # This gate does not choose the self-play actor: a safe learner-MCTS actor
-    # may still generate data.
     eval_no_mcts_every: 4
     eval_no_mcts_games: 96
-    # Deprecated compatibility flag. Raw NN is diagnostic and cannot gate promotion.
-    promotion_no_mcts_gate_enabled: false
     promotion_no_mcts_score_rate_min: 0.48
 
-    # Early rejection uses paired-score upper bounds with the nominal one-sided
+    # Legacy funnel only. Early rejection uses paired-score upper bounds with the nominal one-sided
     # z=1.28 error budget divided across the rejecting looks actually planned.
     # A two-look funnel uses z≈1.64 at each look; one look keeps z=1.28.
     # A plausible selector candidate reaches 192 games on 96 unique opening pairs.
@@ -197,7 +213,13 @@ reinforcement_learning:
     promotion_confirmation_score_rate_min: 0.53
     promotion_confirmation_score_lower_bound_min: 0.50
     promotion_require_anchor_non_regression: false
-    anchor_eval_enabled: false
+    # Report progress relative to the frozen IL model after champion changes.
+    # The diagnostic does not participate in selection or confirmation.
+    anchor_eval_enabled: true
+    anchor_eval_every: 10
+    anchor_eval_games: 40
+    historical_eval_every: 20
+    historical_eval_games: 32
 
   # Elo reporting after promotions and at shutdown.
   stockfish_elo:
@@ -212,9 +234,8 @@ reinforcement_learning:
 
   # Search teaches policy through one soft CE target; an internal bounded
   # top-move margin acts only when search measured a higher-Q correction. The
-  # final result teaches WDL. A small confidence-weighted consistency loss also
-  # aligns WDL's W-L scalar with root-Q without inventing a draw distribution;
-  # the separate search-Q head continues to distil the same searched state value.
+  # final result teaches WDL. Search-Q distils the expected return of the
+  # improved policy over measured actions. WDL consistency is optional.
   # Production MCTS consumes WDL. The trained root-Q head remains auxiliary-only:
   # the paired benchmark showed that pure Q and WDL/Q blending weakened play.
   losses:
@@ -223,14 +244,11 @@ reinforcement_learning:
     # the same teacher KL for replay selection; enable only as an alternative.
     policy_surprise_weight: 0.0
     value: 1.00
-    # Match the canonical IL value contract: WDL CE preserves draw calibration,
-    # while a small robust loss directly trains the W-L scalar used by MCTS.
+    # Half squared error targets the same conditional mean as WDL CE.
     value_scalar_aux: 0.20
-    # Root-Q is the dense searched state-value target. RL73 left opening
-    # value_std_ratio near 0.11 and root-Q bias near +0.05 while this term was
-    # only about 0.7% of WDL CE. Double the still-auxiliary route in one bounded
-    # ablation; terminal WDL remains the dominant calibrated objective.
-    value_search_consistency: 0.0  #test, prob to jest problemem mcts
+    # Optional root-Q supervision of WDL's P(win)-P(loss). With zero weight
+    # the metric is still logged. search_q trains a separate auxiliary head.
+    value_search_consistency: 0.0
     moves_left: 0.05
     search_q: 0.20
 

@@ -564,12 +564,13 @@ def persist_checkpoint_elo_metadata(
     return True, None
 
 
-def load_checkpoint_metadata(checkpoint_path, base_dir=None):
+def load_checkpoint_metadata(checkpoint_path, base_dir=None, *, defer_large_payloads=False):
     """Load metadata from a checkpoint file.
     
     Args:
         checkpoint_path: Path to .pt file
         base_dir: Base directory for relative paths (optional)
+        defer_large_payloads: List large files by path until the user selects one.
     
     Returns:
         dict with metadata: epoch, top1, val_loss, policy_loss, elo, swa, optimizer, etc.
@@ -640,6 +641,12 @@ def load_checkpoint_metadata(checkpoint_path, base_dir=None):
     entry["size_mb"] = stat.st_size / (1024 ** 2)
     entry["modified"] = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
     entry["mtime_ts"] = stat.st_mtime
+
+    # Full IL snapshots can pickle hundreds of MB of sampler state alongside
+    # the metrics. Even memory-mapped tensor storage would decode that payload.
+    if defer_large_payloads and stat.st_size > 128 * 1024**2:
+        entry["metadata_deferred"] = True
+        return entry
 
     try:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
@@ -781,6 +788,12 @@ def format_model_table_row(
         else:
             return f"{idx:>3}  ERROR: {error_msg} - {entry['model_name']}"
     
+    if entry.get("metadata_deferred"):
+        return (
+            f"{idx:>3}  {entry['path_rel']}  ({entry['size_mb']:.1f} MiB, "
+            f"{entry['modified']})  [metadata loaded on selection]"
+        )
+
     # Epoch
     epoch = entry.get("epoch")
     epoch_str = f"{epoch + 1}" if epoch is not None else "n/a"
@@ -1001,7 +1014,8 @@ def print_model_table(
     
     # Summary
     total = len(entries)
-    valid = sum(1 for e in entries if not e.get("error"))
+    deferred = sum(1 for e in entries if e.get("metadata_deferred"))
+    valid = sum(1 for e in entries if not e.get("error") and not e.get("metadata_deferred"))
     with_elo = sum(
         1
         for e in entries
@@ -1018,6 +1032,7 @@ def print_model_table(
     print(
         f"Total: {total} | Valid: {valid} | With Elo: {with_elo} | "
         f"With optimizer: {with_opt} | SWA-tagged: {with_swa}"
+        + (f" | Deferred: {deferred}" if deferred else "")
     )
     print("=" * width)
 

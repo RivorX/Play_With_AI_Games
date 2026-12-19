@@ -49,11 +49,17 @@ from src.mcts.q_delta import (
     USEFUL_SEARCH_Q_DELTA_MIN,
 )
 from src.inference.shared_memory import create_shared_inference_buffer
+from src.selfplay.cpu_bootstrap import (
+    bootstrap_cpu_torch_worker,
+    cpu_worker_torch_supported,
+    ensure_cpu_worker_torch_overlay,
+    resolve_cpu_worker_torch_mode,
+)
 from src.training.soft_policy import (
     legal_masked_soft_policy_loss_from_prepared,
     prepare_legal_masked_soft_policy_target,
 )
-from .batch import ReplayBatch
+from .batch import ReplayBatch, replay_fullmove_indices
 
 
 _HFLIP_INV_INDEX_MAP = None
@@ -69,6 +75,69 @@ _POLICY_CORRECTION_RANK_MARGIN = 0.10
 _POLICY_CORRECTION_RANK_WEIGHT = 0.75
 _POLICY_CORRECTION_Q_DELTA_FULL_STRENGTH = 0.20
 _POLICY_SURPRISE_DEFAULT_WEIGHT = 0.0
+# Match IL's deliberately generous pre-clip ceiling: ordinary RL gradients are
+# clipped at 1.0, while norms above this value usually indicate bad targets or
+# exploding activations and must not reach optimizer state.
+_RL_STABILITY_MAX_GRAD_NORM = 1_000.0
+
+
+def _nonfinite_batchnorm_running_stats(model):
+    """Check BN buffers only on a rejected/non-finite batch, with one sync."""
+    named_stats = []
+    for module_name, module in model.named_modules():
+        for stat_name in ("running_mean", "running_var"):
+            value = getattr(module, stat_name, None)
+            if isinstance(value, torch.Tensor):
+                named_stats.append((f"{module_name}.{stat_name}", value))
+    if not named_stats:
+        return []
+    bad_mask = torch.stack(
+        [~torch.isfinite(value).all() for _, value in named_stats]
+    )
+    bad_indices = torch.nonzero(bad_mask, as_tuple=False).flatten().cpu().tolist()
+    return [named_stats[index][0] for index in bad_indices]
+
+
+def _step_rl_optimizer_with_gradient_guard(
+    optimizer,
+    scaler,
+    *,
+    model,
+    preclip_grad_norm,
+    max_preclip_grad_norm,
+):
+    """Apply one optimizer step only when its pre-clip gradient norm is safe."""
+    if not math.isfinite(max_preclip_grad_norm) or max_preclip_grad_norm <= 0.0:
+        raise ValueError("max_preclip_grad_norm must be finite and positive")
+    skipped = (
+        not math.isfinite(preclip_grad_norm)
+        or preclip_grad_norm > max_preclip_grad_norm
+    )
+    if skipped:
+        print(
+            "RL gradient guard skipped optimizer step: "
+            f"preclip_grad_norm={preclip_grad_norm:.6g}, "
+            f"limit={max_preclip_grad_norm:.6g}"
+        )
+        optimizer.zero_grad(set_to_none=True)
+        if math.isfinite(preclip_grad_norm):
+            # A finite oversized batch should not grow the AMP scale despite
+            # being discarded. get_scale() uses GradScaler's cached CPU value.
+            scaler.update(new_scale=scaler.get_scale())
+        else:
+            # Let GradScaler back off for detected FP16 overflow. Disabled
+            # BF16 scaling is a no-op here.
+            scaler.update()
+        bad_bn_stats = _nonfinite_batchnorm_running_stats(model)
+        if bad_bn_stats:
+            raise FloatingPointError(
+                "RL gradient guard rejected a batch with non-finite BatchNorm "
+                "running stats: " + ", ".join(bad_bn_stats)
+            )
+        return True
+    scaler.step(optimizer)
+    scaler.update()
+    return False
 
 
 _TRANSIENT_CUDA_ERROR_MARKERS = (
@@ -218,20 +287,46 @@ def _gradient_family(name):
 
 def _gradient_family_norms(model):
     sums = {'backbone': None, 'policy': None, 'value': None}
+    counts = {'backbone': 0, 'policy': 0, 'value': 0}
     for name, parameter in model.named_parameters():
         if parameter.grad is None:
             continue
         family = _gradient_family(name)
         squared = parameter.grad.detach().float().pow(2).sum()
         sums[family] = squared if sums[family] is None else sums[family] + squared
-    return {
-        family: (0.0 if squared is None else float(torch.sqrt(squared).item()))
-        for family, squared in sums.items()
-    }
+        counts[family] += parameter.grad.numel()
+    result = {}
+    for family, squared in sums.items():
+        norm = 0.0 if squared is None else float(torch.sqrt(squared).item())
+        result[family] = norm
+        result[f'{family}_rms'] = (
+            0.0 if squared is None or counts[family] == 0
+            else float(torch.sqrt(squared / counts[family]).item())
+        )
+    return result
 
 
 def _task_gradient_probe(policy_objective, value_objective, model):
     """Measure policy/value gradient interaction on one shared trunk parameter."""
+    probe = _shared_gradient_probe_parameter(model)
+    empty = {
+        'policy_probe_norm': 0.0,
+        'value_probe_norm': 0.0,
+        'policy_value_cosine': 0.0,
+    }
+    if probe is None or not probe.requires_grad:
+        return empty
+    policy_grad = _objective_gradient(policy_objective, probe)
+    value_grad = _objective_gradient(value_objective, probe)
+    return {
+        'policy_probe_norm': _gradient_tensor_norm(policy_grad),
+        'value_probe_norm': _gradient_tensor_norm(value_grad),
+        'policy_value_cosine': _gradient_tensor_cosine(policy_grad, value_grad),
+    }
+
+
+def _shared_gradient_probe_parameter(model):
+    """Return the existing representative shared-trunk probe parameter."""
     probe_owner = _training_model_owner(model)
     probe = None
     probe_layer = getattr(probe_owner, 'final_bn', None)
@@ -244,42 +339,58 @@ def _task_gradient_probe(policy_objective, value_objective, model):
             probe = getattr(getattr(last_block, 'expand', None), 'weight', None)
     else:
         probe = getattr(probe_layer, 'weight', None)
-    empty = {
-        'policy_probe_norm': 0.0,
-        'value_probe_norm': 0.0,
-        'policy_value_cosine': 0.0,
-    }
-    if probe is None or not probe.requires_grad:
-        return empty
-    policy_grad = torch.autograd.grad(
-        policy_objective,
+    return probe
+
+
+def _objective_gradient(objective, probe):
+    if probe is None or not probe.requires_grad or not objective.requires_grad:
+        return None
+    return torch.autograd.grad(
+        objective,
         probe,
         retain_graph=True,
         allow_unused=True,
     )[0]
-    value_grad = torch.autograd.grad(
-        value_objective,
-        probe,
-        retain_graph=True,
-        allow_unused=True,
-    )[0]
-    if policy_grad is None or value_grad is None:
-        return empty
-    policy_flat = policy_grad.detach().float().reshape(-1)
-    value_flat = value_grad.detach().float().reshape(-1)
-    policy_norm = torch.linalg.vector_norm(policy_flat)
-    value_norm = torch.linalg.vector_norm(value_flat)
-    denominator = policy_norm * value_norm
-    cosine = (
-        torch.dot(policy_flat, value_flat) / denominator
-        if float(denominator.item()) > 0.0
-        else torch.zeros((), device=policy_flat.device)
-    )
-    return {
-        'policy_probe_norm': float(policy_norm.item()),
-        'value_probe_norm': float(value_norm.item()),
-        'policy_value_cosine': float(torch.clamp(cosine, -1.0, 1.0).item()),
+
+
+def _gradient_tensor_norm(gradient):
+    if gradient is None:
+        return 0.0
+    return float(torch.linalg.vector_norm(gradient.detach().float()).item())
+
+
+def _gradient_tensor_cosine(left, right):
+    if left is None or right is None:
+        return 0.0
+    left_flat = left.detach().float().reshape(-1)
+    right_flat = right.detach().float().reshape(-1)
+    denominator = torch.linalg.vector_norm(left_flat) * torch.linalg.vector_norm(right_flat)
+    if float(denominator.item()) <= 0.0:
+        return 0.0
+    cosine = torch.dot(left_flat, right_flat) / denominator
+    return float(torch.clamp(cosine, -1.0, 1.0).item())
+
+
+def _gradient_component_probe(objectives, model):
+    """Compare weighted loss components on one shared-trunk parameter."""
+    names = tuple(objectives)
+    probe = _shared_gradient_probe_parameter(model)
+    gradients = {
+        name: _objective_gradient(objective, probe)
+        for name, objective in objectives.items()
     }
+    metrics = {
+        f'grad_component_{name}_probe_norm': _gradient_tensor_norm(gradients[name])
+        for name in names
+    }
+    for left_index, left_name in enumerate(names):
+        for right_name in names[left_index + 1:]:
+            metrics[
+                f'grad_component_{left_name}_{right_name}_cosine'
+            ] = _gradient_tensor_cosine(
+                gradients[left_name], gradients[right_name]
+            )
+    return metrics
 
 
 def _snapshot_state_dict_cpu_shared(model):
@@ -1820,6 +1931,45 @@ def _start_eval_central_runtime(
 
     central_cfg = config.get("central_inference", {}) or {}
     rl_cfg = config.get("reinforcement_learning", {}) or {}
+    cpu_worker_overlay = None
+    cpu_worker_torch_version = None
+    cpu_worker_requested, cpu_worker_auto = resolve_cpu_worker_torch_mode(
+        central_cfg.get("cpu_worker_torch_enabled", "auto")
+    )
+    # train_rl.py guards its spawned entry point from importing CUDA torch.
+    # Other launchers may import torch before a multiprocessing target starts.
+    guarded_rl_entrypoint = Path(sys.argv[0]).name == "train_rl.py"
+    if cpu_worker_requested and (guarded_rl_entrypoint or not cpu_worker_auto):
+        if device.type != "cuda":
+            if not cpu_worker_auto:
+                raise ValueError(
+                    "central_inference.cpu_worker_torch_enabled requires "
+                    "CUDA central evaluation."
+                )
+        elif not cpu_worker_torch_supported():
+            if not cpu_worker_auto:
+                raise RuntimeError(
+                    "The isolated CPU worker torch runtime is supported only on Windows x64."
+                )
+            print(
+                "Central-inference evaluation workers are using the existing "
+                "Python runtime because the isolated CPU torch package is "
+                "supported only on Windows x64."
+            )
+        else:
+            cpu_worker_overlay = ensure_cpu_worker_torch_overlay(
+                project_root,
+                str(torch.__version__),
+                overlay_override=central_cfg.get("cpu_worker_torch_overlay"),
+                python_executable=sys.executable,
+            )
+            cpu_worker_torch_version = (
+                f"{str(torch.__version__).split('+', 1)[0]}+cpu"
+            )
+            print(
+                "Central-inference evaluation workers use isolated CPU torch "
+                f"{cpu_worker_torch_version} from {cpu_worker_overlay}."
+            )
     model_specs = _eval_central_model_specs(model1, model2, config)
     shared_memory_enabled = bool(
         central_cfg.get("shared_memory_enabled", True)
@@ -1862,6 +2012,8 @@ def _start_eval_central_runtime(
         "worker_shared_buffers": worker_shared_buffers,
         "model_labels": ("eval_model1", "eval_model2"),
         "model_specs": model_specs,
+        "cpu_worker_torch_overlay": cpu_worker_overlay,
+        "cpu_worker_torch_version": cpu_worker_torch_version,
         "server_processes": [],
         "closed": False,
         "stage_count": 0,
@@ -2237,9 +2389,7 @@ def _evaluate_models_with_central_inference(
         model1_label, model2_label = active_runtime.get(
             "model_labels", ("eval_model1", "eval_model2")
         )
-        return ctx.Process(
-            target=_eval_central_worker,
-            args=(
+        worker_args = (
                 rank,
                 config,
                 list(game_indices),
@@ -2256,8 +2406,20 @@ def _evaluate_models_with_central_inference(
                 dict(active_runtime.get("worker_shared_buffers", {}) or {}).get(int(rank)),
                 dict(active_runtime.get("model_specs", {}) or {}).get(model1_label),
                 dict(active_runtime.get("model_specs", {}) or {}).get(model2_label),
-            ),
-        )
+            )
+        cpu_overlay = active_runtime.get("cpu_worker_torch_overlay")
+        if cpu_overlay:
+            return ctx.Process(
+                target=bootstrap_cpu_torch_worker,
+                args=(
+                    str(cpu_overlay),
+                    active_runtime["cpu_worker_torch_version"],
+                    "src.training.rl.trainer",
+                    "_eval_central_worker",
+                    worker_args,
+                ),
+            )
+        return ctx.Process(target=_eval_central_worker, args=worker_args)
 
     def _register_started_worker(rank, proc):
         worker_processes_by_rank[int(rank)] = proc
@@ -2836,6 +2998,24 @@ def _wdl_targets_from_final_outcome(target_scalar):
     return torch.stack((target_win, target_draw, target_loss), dim=1)
 
 
+def _wdl_expected_score_loss(value_scalar, target_scalar, weights):
+    # MCTS backs up E[Z] = P(win) - P(loss). A clipped residual against
+    # individual {-1, 0, 1} outcomes shifts that optimum toward the median.
+    # Half squared error has gradient v - z and agrees with WDL CE in expectation.
+    return _weighted_mean(0.5 * (value_scalar.float() - target_scalar.float()).square(), weights)
+
+
+def sparse_policy_kl_from_ce(cross_entropy, targets, mask):
+    """KL(search || Policy) for unique legal sparse targets used by replay."""
+    target = torch.where(mask, targets.float(), 0.0)
+    mass = target.sum(dim=1, keepdim=True)
+    target = target / mass.clamp_min(1e-8)
+    entropy = -(target * target.clamp_min(1e-12).log()).sum(dim=1)
+    return (cross_entropy.float() - entropy).clamp_min(0.0).masked_fill(
+        mass.squeeze(1) <= 0, float('nan')
+    )
+
+
 def _legal_only_sparse_policy_loss(
     policy_logits,
     policy_indices,
@@ -3133,6 +3313,21 @@ def _reliable_sparse_policy_target_mask(policy_values, policy_mask):
     )
 
 
+def _root_q_evidence(visits, reference_visits, policy_target_proven):
+    """Use exact mate evidence directly without inventing search visits."""
+    reference_visits = max(1.0, float(reference_visits))
+    visit_confidence = torch.clamp(
+        torch.log1p(torch.clamp(visits, min=0.0)) / math.log1p(reference_visits),
+        min=0.25,
+        max=1.0,
+    )
+    measured = torch.isfinite(visits) & (visits > 0.0)
+    if policy_target_proven is None:
+        return measured, visit_confidence
+    proven = policy_target_proven.reshape(-1).bool()
+    return measured | proven, visit_confidence.masked_fill(proven, 1.0)
+
+
 def _search_q_auxiliary_loss(
     search_q_pred,
     root_q_targets,
@@ -3140,46 +3335,18 @@ def _search_q_auxiliary_loss(
     value_sample_weights,
     *,
     reference_visits=320,
+    policy_target_proven=None,
 ):
     """Distil the searched *state* value into the auxiliary value head.
 
-    ``best_q`` is an action-value selected with an optimistic max and is not a
-    valid leaf-state evaluator.  The auxiliary head is consumed as a scalar
-    value for the whole position, so its matching target is the MCTS root-Q.
-    Replay value weights remain part of this objective; previously they were
-    accidentally ignored by the search-Q loss.
+    Replay stores the improved policy's expected Q on measured actions.
+    The value of one selected action and the average of exploration visits
+    describe different policies and are not interchangeable with that target.
     """
-    predictions = search_q_pred.reshape(-1)
-    targets = root_q_targets.reshape(-1).to(dtype=predictions.dtype)
-    visits = search_visits.reshape(-1).to(dtype=predictions.dtype)
-    sample_weights = value_sample_weights.reshape(-1).to(dtype=predictions.dtype)
-    valid_mask = (
-        torch.isfinite(targets)
-        & torch.isfinite(visits)
-        & (visits > 0.0)
-        & torch.isfinite(sample_weights)
-        & (sample_weights > 0.0)
+    return _weighted_root_q_loss(
+        search_q_pred, root_q_targets, search_visits, value_sample_weights,
+        reference_visits, policy_target_proven, mask_invalid_predictions=False,
     )
-    bounded_targets = torch.where(
-        valid_mask.any(),
-        torch.clamp(targets, -1.0, 1.0),
-        torch.zeros_like(predictions),
-    )
-    reference_visits = max(1.0, float(reference_visits))
-    visit_confidence = torch.clamp(
-        torch.log1p(torch.clamp(visits, min=0.0)) / math.log1p(reference_visits),
-        min=0.25,
-        max=1.0,
-    )
-    effective_weights = torch.clamp(sample_weights, min=0.0) * visit_confidence
-    loss_rows = F.smooth_l1_loss(
-        predictions[valid_mask],
-        bounded_targets[valid_mask],
-        beta=0.15,
-        reduction="none",
-    )
-    loss = _weighted_mean(loss_rows, effective_weights[valid_mask])
-    return loss, valid_mask, bounded_targets
 
 
 def _value_search_consistency_loss(
@@ -3189,6 +3356,7 @@ def _value_search_consistency_loss(
     value_sample_weights,
     *,
     reference_visits=320,
+    policy_target_proven=None,
 ):
     """Give the production WDL value a small, confidence-weighted search signal.
 
@@ -3196,37 +3364,43 @@ def _value_search_consistency_loss(
     a W/D/L distribution, so this auxiliary constrains only ``P(win)-P(loss)``
     and never fabricates draw labels from search.
     """
-    predictions = value_scalar.reshape(-1)
+    return _weighted_root_q_loss(
+        value_scalar, root_q_targets, search_visits, value_sample_weights,
+        reference_visits, policy_target_proven, mask_invalid_predictions=True,
+    )
+
+
+def _weighted_root_q_loss(
+    prediction, root_q_targets, search_visits, value_sample_weights,
+    reference_visits, policy_target_proven, *, mask_invalid_predictions,
+):
+    """Use the same state targets and evidence weights for both Q objectives."""
+    predictions = prediction.reshape(-1)
     targets = root_q_targets.reshape(-1).to(dtype=predictions.dtype)
     visits = search_visits.reshape(-1).to(dtype=predictions.dtype)
     sample_weights = value_sample_weights.reshape(-1).to(dtype=predictions.dtype)
+    has_evidence, visit_confidence = _root_q_evidence(
+        visits, reference_visits, policy_target_proven,
+    )
     valid_mask = (
-        torch.isfinite(predictions)
-        & torch.isfinite(targets)
-        & torch.isfinite(visits)
-        & (visits > 0.0)
+        torch.isfinite(targets)
+        & has_evidence
         & torch.isfinite(sample_weights)
         & (sample_weights > 0.0)
     )
-    bounded_targets = torch.where(
-        valid_mask.any(),
-        torch.clamp(targets, -1.0, 1.0),
-        torch.zeros_like(predictions),
-    )
-    reference_visits = max(1.0, float(reference_visits))
-    visit_confidence = torch.clamp(
-        torch.log1p(torch.clamp(visits, min=0.0)) / math.log1p(reference_visits),
-        min=0.25,
-        max=1.0,
-    )
-    effective_weights = torch.clamp(sample_weights, min=0.0) * visit_confidence
+    if mask_invalid_predictions:
+        valid_mask = valid_mask & torch.isfinite(predictions)
+    bounded_targets = torch.where(valid_mask, targets.clamp(-1.0, 1.0), 0.0)
+    # Keep fixed shapes on CUDA. Mask before the loss so an invalid target
+    # or missing evidence cannot contribute NaN through a zero multiplier.
+    effective_weights = torch.where(valid_mask, sample_weights * visit_confidence, 0.0)
     loss_rows = F.smooth_l1_loss(
-        predictions[valid_mask],
-        bounded_targets[valid_mask],
+        torch.where(valid_mask, predictions, 0.0),
+        bounded_targets,
         beta=0.15,
         reduction="none",
     )
-    loss = _weighted_mean(loss_rows, effective_weights[valid_mask])
+    loss = _weighted_mean(loss_rows, effective_weights)
     return loss, valid_mask, bounded_targets
 
 
@@ -3286,6 +3460,7 @@ def train_on_batch_rl(
         search_visits,
         reply_action_indices,
         reply_targets,
+        game_ply_indices,
     ) = (
         replay_batch.boards,
         replay_batch.policy_indices,
@@ -3307,6 +3482,7 @@ def train_on_batch_rl(
         replay_batch.search_visits,
         replay_batch.reply_action_indices,
         replay_batch.reply_targets,
+        replay_batch.game_ply_indices,
     )
     if config["reinforcement_learning"].get("replay_fp16", False):
         boards = boards.float()
@@ -3371,7 +3547,11 @@ def train_on_batch_rl(
     orig_q_targets = orig_q_targets.to(device, non_blocking=True).reshape(-1).float()
     policy_kld_targets = policy_kld_targets.to(device, non_blocking=True).reshape(-1).float()
     search_visits = search_visits.to(device, non_blocking=True).reshape(-1).float()
+    policy_target_proven = replay_batch.policy_target_proven.to(device, non_blocking=True).reshape(-1).bool()
     effective_policy_mask = policy_mask
+    # Padding must not win argmax or acquire mass through the soft target's
+    # fractional power, even when an inactive slot contains a legal index.
+    policy_values = policy_values.masked_fill(~effective_policy_mask.bool(), 0.0)
 
     optimizer.zero_grad(set_to_none=True)
 
@@ -3386,12 +3566,27 @@ def train_on_batch_rl(
         1.0,
         max(0.0, float(model_cfg.get("bn_head_loss_weight", 0.8))),
     )
-    main_head_loss_weight = 1.0 - bn_head_loss_weight
-    soft_policy_temperature = float(model_cfg.get("soft_policy_temperature", 4.0))
+    bn_policy_head_loss_weight = min(
+        1.0,
+        max(0.0, float(rl_cfg.get("bn_policy_head_loss_weight", bn_head_loss_weight))),
+    )
+    bn_value_head_loss_weight = min(
+        1.0,
+        max(0.0, float(rl_cfg.get("bn_value_head_loss_weight", bn_head_loss_weight))),
+    )
+    main_policy_head_loss_weight = 1.0 - bn_policy_head_loss_weight
+    main_value_head_loss_weight = 1.0 - bn_value_head_loss_weight
+    soft_policy_temperature = float(
+        rl_cfg.get("soft_policy_temperature", model_cfg.get("soft_policy_temperature", 4.0))
+    )
     soft_policy_loss_weight = max(
         0.0,
-        float(model_cfg.get("soft_policy_loss_weight", 0.25)),
+        float(rl_cfg.get("soft_policy_loss_weight", model_cfg.get("soft_policy_loss_weight", 0.25))),
     )
+    if v10_training_aux and soft_policy_loss_weight > 0.0 and (
+        not math.isfinite(soft_policy_temperature) or soft_policy_temperature <= 1.0
+    ):
+        raise ValueError("RL soft_policy_temperature must be finite and greater than 1")
     use_amp = config["hardware"].get("use_amp", True)
     amp_dtype = torch.bfloat16 if config["hardware"].get("use_bfloat16", False) else torch.float16
 
@@ -3430,6 +3625,7 @@ def train_on_batch_rl(
                     return_moves_left=True,
                     return_search_aux=True,
                     return_training_aux=True,
+                    include_soft_policy=soft_policy_loss_weight > 0.0,
                     reply_action_indices=reply_action_indices,
                     dropout_profile="rl",
                 )
@@ -3506,8 +3702,8 @@ def train_on_batch_rl(
             & (search_q_deltas > USEFUL_SEARCH_Q_DELTA_MIN)
             & reliable_policy_target_mask
         )
-        # Keep the exact stored Gumbel improved-policy distribution. Direct CE
-        # is the complete policy objective; do not add a second winner-only loss.
+        # CE uses the stored distribution. The correction rank term below
+        # applies separately to confirmed changes of the preferred move.
         policy_training_values = policy_values
         if policy_indices.numel() == 0:
             target_moves = torch.zeros(
@@ -3570,8 +3766,25 @@ def train_on_batch_rl(
             search_q_deltas,
             policy_effective_weights,
         )
-        target_scalar = _final_outcome_targets(value_targets)
-        target_value_std = target_scalar.std(unbiased=False)
+        raw_value_targets = value_targets.reshape(-1).float()
+        valid_final_outcome = torch.isfinite(raw_value_targets)
+        target_scalar = torch.where(
+            valid_final_outcome,
+            _final_outcome_targets(raw_value_targets),
+            torch.zeros_like(raw_value_targets),
+        )
+        valid_outcome_float = valid_final_outcome.to(dtype=target_scalar.dtype)
+        outcome_count = valid_outcome_float.sum()
+        safe_outcome_count = outcome_count.clamp_min(1.0)
+        target_value_mean = (target_scalar * valid_outcome_float).sum() / safe_outcome_count
+        target_value_variance = (
+            torch.square(target_scalar - target_value_mean) * valid_outcome_float
+        ).sum() / safe_outcome_count
+        target_value_std = torch.where(
+            outcome_count > 0.0,
+            torch.sqrt(target_value_variance),
+            target_value_variance,
+        )
         if value_pred.dim() == 2 and value_pred.size(1) == 3:
             hard_target_wdl = _wdl_targets_from_final_outcome(target_scalar)
             target_wdl = hard_target_wdl
@@ -3595,6 +3808,10 @@ def train_on_batch_rl(
             torch.clamp(raw_value_sample_weights, min=0.0),
             torch.zeros_like(raw_value_sample_weights),
         )
+        effective_outcome_sample_weights = (
+            effective_value_sample_weights
+            * valid_outcome_float.to(dtype=effective_value_sample_weights.dtype)
+        )
         if policy_loss_per_row.numel() == 0:
             policy_loss = torch.zeros((), device=policy_pred.device, dtype=policy_pred.dtype)
         else:
@@ -3607,24 +3824,14 @@ def train_on_batch_rl(
                 policy_loss = policy_loss_per_row.sum() * 0.0
         value_primary_loss = _weighted_mean(
             value_primary_loss_rows,
-            effective_value_sample_weights,
+            effective_outcome_sample_weights,
         )
         value_scalar_aux_loss = torch.zeros(
             (), device=value_primary_loss.device, dtype=value_primary_loss.dtype
         )
         if hard_target_wdl is not None and value_scalar_aux_loss_weight > 0.0:
-            # WDL cross-entropy learns calibrated class probabilities, while
-            # this small scalar term directly trains the W-L quantity consumed
-            # by production MCTS.  IL already uses the same contract; RL had
-            # silently dropped it and therefore optimized only the class CE.
-            value_scalar_aux_loss = _weighted_mean(
-                F.smooth_l1_loss(
-                    value_scalar,
-                    target_scalar.to(dtype=value_scalar.dtype),
-                    beta=0.25,
-                    reduction="none",
-                ),
-                effective_value_sample_weights,
+            value_scalar_aux_loss = _wdl_expected_score_loss(
+                value_scalar, target_scalar, effective_outcome_sample_weights,
             )
         value_loss = (
             value_primary_loss
@@ -3637,23 +3844,24 @@ def train_on_batch_rl(
                 * float(rl_cfg.get("mcts_dynamic_budget_max_multiplier", 1.0) or 1.0)
             )),
         )
-        value_search_consistency_loss, _, _ = _value_search_consistency_loss(
-            value_scalar,
+        value_search_consistency_loss, root_q_mask, _ = _value_search_consistency_loss(
+            value_scalar if value_search_consistency_loss_weight > 0 else value_scalar.detach(),
             root_q_targets,
             search_visits,
             effective_value_sample_weights,
             reference_visits=search_reference_visits,
+            policy_target_proven=policy_target_proven,
         )
         # Keep a separate Q head for diagnostics/distillation. Production MCTS
         # still consumes only WDL; the small consistency term above is the only
         # route by which searched state value regularizes that production head.
-        root_q_mask = torch.isfinite(root_q_targets) & (search_visits > 0.0)
         search_q_loss, search_q_mask, bounded_root_q = _search_q_auxiliary_loss(
             search_q_pred,
             root_q_targets,
             search_visits,
             effective_value_sample_weights,
             reference_visits=search_reference_visits,
+            policy_target_proven=policy_target_proven,
         )
         moves_left_loss = torch.zeros((), device=policy_pred.device, dtype=policy_pred.dtype)
         if moves_left_loss_weight > 0.0 and moves_left_pred is not None:
@@ -3733,28 +3941,23 @@ def train_on_batch_rl(
                 bn_value_primary_rows = (bn_value_scalar - target_scalar) ** 2
             bn_value_primary_loss = _weighted_mean(
                 bn_value_primary_rows,
-                effective_value_sample_weights,
+                effective_outcome_sample_weights,
             )
             if hard_target_wdl is not None and value_scalar_aux_loss_weight > 0.0:
-                bn_value_scalar_aux_loss = _weighted_mean(
-                    F.smooth_l1_loss(
-                        bn_value_scalar,
-                        target_scalar.to(dtype=bn_value_scalar.dtype),
-                        beta=0.25,
-                        reduction="none",
-                    ),
-                    effective_value_sample_weights,
+                bn_value_scalar_aux_loss = _wdl_expected_score_loss(
+                    bn_value_scalar, target_scalar, effective_outcome_sample_weights,
                 )
             bn_value_loss = (
                 bn_value_primary_loss
                 + value_scalar_aux_loss_weight * bn_value_scalar_aux_loss
             )
             bn_value_search_consistency_loss, _, _ = _value_search_consistency_loss(
-                bn_value_scalar,
+                bn_value_scalar if value_search_consistency_loss_weight > 0 else bn_value_scalar.detach(),
                 root_q_targets,
                 search_visits,
                 effective_value_sample_weights,
                 reference_visits=search_reference_visits,
+                policy_target_proven=policy_target_proven,
             )
             if bn_moves_left_pred is not None and moves_left_loss_weight > 0.0:
                 bn_moves_left_loss, _ = _moves_left_auxiliary_loss(
@@ -3769,8 +3972,10 @@ def train_on_batch_rl(
                     search_visits,
                     effective_value_sample_weights,
                     reference_visits=search_reference_visits,
+                    policy_target_proven=policy_target_proven,
                 )
 
+        if v10_training_aux and soft_policy_loss_weight > 0.0:
             soft_row_mask = policy_rows_mask & (policy_effective_weights > 0.0)
             # Replay stores legality as padded (index,slot-mask) pairs, whereas
             # the shared helper accepts a list of usable indices. Drop masked
@@ -3801,8 +4006,8 @@ def train_on_batch_rl(
                 )
             )
             soft_policy_loss = (
-                main_head_loss_weight * soft_policy_main_loss
-                + bn_head_loss_weight * soft_policy_bn_loss
+                main_policy_head_loss_weight * soft_policy_main_loss
+                + bn_policy_head_loss_weight * soft_policy_bn_loss
             )
             soft_policy_valid_rows = soft_policy_valid_rows & bn_soft_policy_valid_rows
 
@@ -3841,8 +4046,8 @@ def train_on_batch_rl(
                 + search_q_loss_weight * bn_search_q_loss
             )
             policy_objective = (
-                main_head_loss_weight * main_policy_objective
-                + bn_head_loss_weight * bn_policy_objective
+                main_policy_head_loss_weight * main_policy_objective
+                + bn_policy_head_loss_weight * bn_policy_objective
             )
             # Keep the task-gradient probe aligned with the policy gradient
             # actually used by the optimizer. The soft-policy auxiliary is
@@ -3853,8 +4058,8 @@ def train_on_batch_rl(
                 policy_objective + soft_policy_loss_weight * soft_policy_loss
             )
             value_objective = (
-                main_head_loss_weight * main_value_objective
-                + bn_head_loss_weight * bn_value_objective
+                main_value_head_loss_weight * main_value_objective
+                + bn_value_head_loss_weight * bn_value_objective
             )
             loss = (
                 policy_objective
@@ -3862,15 +4067,38 @@ def train_on_batch_rl(
                 + soft_policy_loss_weight * soft_policy_loss
                 + reply_head_loss_weight * reply_head_loss
             )
+            # Soft-policy logits have separate auxiliary heads. Keep them out
+            # of the ordinary deployment and One-BN gradient measurements.
+            deployed_policy_component = main_policy_head_loss_weight * main_policy_objective
+            one_bn_policy_component = bn_policy_head_loss_weight * bn_policy_objective
+            wdl_component = value_weight * (
+                main_value_head_loss_weight * value_primary_loss
+                + bn_value_head_loss_weight * bn_value_primary_loss
+            )
         else:
             policy_objective = main_policy_objective
             policy_diagnostic_objective = policy_objective
             value_objective = main_value_objective
             loss = policy_objective + value_objective
+            deployed_policy_component = policy_objective
+            one_bn_policy_component = torch.zeros_like(policy_objective)
+            wdl_component = value_weight * value_primary_loss
+        auxiliary_component = (
+            loss
+            - deployed_policy_component
+            - one_bn_policy_component
+            - wdl_component
+        )
 
     if not bool(torch.isfinite(loss.detach()).item()):
+        bad_bn_stats = _nonfinite_batchnorm_running_stats(model)
+        bn_detail = (
+            " Non-finite BatchNorm running stats: " + ", ".join(bad_bn_stats)
+            if bad_bn_stats else ""
+        )
         raise FloatingPointError(
             'Non-finite RL loss before backward; check policy/value targets and weights.'
+            + bn_detail
         )
 
     if collect_gradient_diagnostics:
@@ -3885,27 +4113,62 @@ def train_on_batch_rl(
             'value_probe_norm': 0.0,
             'policy_value_cosine': 0.0,
         }
+    component_diagnostics_enabled = bool(
+        collect_gradient_diagnostics
+        and rl_cfg.get('gradient_component_diagnostics', False)
+    )
+    if component_diagnostics_enabled:
+        gradient_component_diagnostics = _gradient_component_probe(
+            {
+                'deployed_policy': deployed_policy_component,
+                'one_bn_policy': one_bn_policy_component,
+                'wdl': wdl_component,
+                'aux': auxiliary_component,
+            },
+            model,
+        )
+    else:
+        gradient_component_diagnostics = {}
+    gradient_component_diagnostics['grad_component_diagnostics_enabled'] = int(
+        component_diagnostics_enabled
+    )
     scaler.scale(loss).backward()
 
     grad_clip = config["reinforcement_learning"].get("grad_clip", 1.0)
+    max_preclip_grad_norm = float(
+        config["reinforcement_learning"].get(
+            "max_preclip_grad_norm", _RL_STABILITY_MAX_GRAD_NORM
+        )
+    )
     scaler.unscale_(optimizer)
     gradient_family_norms = (
         _gradient_family_norms(model)
         if collect_gradient_diagnostics
-        else {'backbone': 0.0, 'policy': 0.0, 'value': 0.0}
+        else {
+            'backbone': 0.0, 'policy': 0.0, 'value': 0.0,
+            'backbone_rms': 0.0, 'policy_rms': 0.0, 'value_rms': 0.0,
+        }
     )
     clip_limit = float(grad_clip) if float(grad_clip) > 0.0 else float('inf')
     total_grad_norm_tensor = torch.nn.utils.clip_grad_norm_(model.parameters(), clip_limit)
     total_grad_norm = float(total_grad_norm_tensor.detach().item())
-    grad_clip_scale = (
-        min(1.0, clip_limit / max(total_grad_norm, 1e-12))
-        if math.isfinite(clip_limit)
-        else 1.0
+    grad_step_skipped = _step_rl_optimizer_with_gradient_guard(
+        optimizer,
+        scaler,
+        model=model,
+        preclip_grad_norm=total_grad_norm,
+        max_preclip_grad_norm=max_preclip_grad_norm,
     )
-    grad_was_clipped = bool(grad_clip_scale < 1.0)
-
-    scaler.step(optimizer)
-    scaler.update()
+    if grad_step_skipped:
+        grad_clip_scale = 0.0
+        grad_was_clipped = True
+    else:
+        grad_clip_scale = (
+            min(1.0, clip_limit / max(total_grad_norm, 1e-12))
+            if math.isfinite(clip_limit)
+            else 1.0
+        )
+        grad_was_clipped = bool(grad_clip_scale < 1.0)
     with torch.no_grad():
         legal_top_slots = legal_policy_log_probs.masked_fill(
             ~valid_legal_mask,
@@ -3948,7 +4211,7 @@ def train_on_batch_rl(
         search_q_pred_f32 = search_q_pred.detach().float().reshape(-1)[search_q_mask_f32]
         search_q_target_f32 = bounded_root_q.detach().float().reshape(-1)[search_q_mask_f32]
         target_scalar_f32 = target_scalar.detach().float().reshape(-1)
-        value_row_count = int(value_scalar_f32.numel())
+        value_row_count = int(valid_final_outcome.sum().item())
         wdl_pred_sums = [0.0, 0.0, 0.0]
         wdl_target_sums = [0.0, 0.0, 0.0]
         wdl_brier_sum = 0.0
@@ -3956,37 +4219,47 @@ def train_on_batch_rl(
         wdl_ece_confidence_sums = [0.0] * 10
         wdl_ece_correct_sums = [0.0] * 10
         value_phase_wdl = {}
+        input_encoder_id = (
+            getattr(model, "input_encoder_id", None)
+            or (getattr(model, "model_spec", {}) or {}).get("input_spec", {}).get("encoder_id")
+            or config.get("model", {}).get("input_encoder_id")
+        )
+        fullmoves = replay_fullmove_indices(
+            boards, game_ply_indices, input_encoder_id,
+            max_fullmove=rl_cfg.get("value_phase_max_fullmove", 120),
+        )
         if value_probs is not None and hard_target_wdl is not None:
             value_probs_f32 = value_probs.detach().float()
             hard_target_wdl_f32 = hard_target_wdl.detach().float()
-            wdl_pred_sums = value_probs_f32.sum(dim=0).cpu().tolist()
-            wdl_target_sums = hard_target_wdl_f32.sum(dim=0).cpu().tolist()
+            valid_wdl_probs = value_probs_f32[valid_final_outcome]
+            valid_wdl_targets = hard_target_wdl_f32[valid_final_outcome]
+            wdl_pred_sums = valid_wdl_probs.sum(dim=0).cpu().tolist()
+            wdl_target_sums = valid_wdl_targets.sum(dim=0).cpu().tolist()
             wdl_brier_sum = float(
-                torch.square(value_probs_f32 - hard_target_wdl_f32).sum(dim=1).sum().item()
+                torch.square(valid_wdl_probs - valid_wdl_targets).sum(dim=1).sum().item()
             )
             confidence, predicted_class = value_probs_f32.max(dim=1)
             target_class = hard_target_wdl_f32.argmax(dim=1)
             correct = predicted_class.eq(target_class).float()
             bin_indices = torch.clamp((confidence * 10.0).long(), min=0, max=9)
             for bin_idx in range(10):
-                bin_mask = bin_indices == bin_idx
+                bin_mask = (bin_indices == bin_idx) & valid_final_outcome
                 if bin_mask.any():
                     wdl_ece_counts[bin_idx] = int(bin_mask.sum().item())
                     wdl_ece_confidence_sums[bin_idx] = float(confidence[bin_mask].sum().item())
                     wdl_ece_correct_sums[bin_idx] = float(correct[bin_mask].sum().item())
 
-            if boards.dim() >= 4 and boards.size(1) > 15:
-                fullmoves = torch.clamp(
-                    torch.round(boards[:, 15, 0, 0].float() * 100.0),
-                    min=1.0,
-                    max=float(rl_cfg.get("value_phase_max_fullmove", 120)),
-                )
+            if fullmoves is not None:
                 opening_max = int(rl_cfg.get("value_phase_opening_max_fullmove", 12))
                 endgame_min = int(rl_cfg.get("value_phase_endgame_min_fullmove", 40))
                 phase_masks = {
-                    "opening": fullmoves <= opening_max,
-                    "middlegame": (fullmoves > opening_max) & (fullmoves < endgame_min),
-                    "endgame": fullmoves >= endgame_min,
+                    "opening": (fullmoves <= opening_max) & valid_final_outcome,
+                    "middlegame": (
+                        (fullmoves > opening_max)
+                        & (fullmoves < endgame_min)
+                        & valid_final_outcome
+                    ),
+                    "endgame": (fullmoves >= endgame_min) & valid_final_outcome,
                 }
                 for phase_name, phase_mask in phase_masks.items():
                     phase_count = int(phase_mask.sum().item())
@@ -4012,20 +4285,12 @@ def train_on_batch_rl(
     if metrics_calc is not None:
         with torch.no_grad():
             rl_cfg = config.get("reinforcement_learning", {})
-            if boards.dim() >= 4 and boards.size(1) > 15:
-                fullmove_indices = torch.clamp(
-                    torch.round(boards[:, 15, 0, 0].float() * 100.0),
-                    min=1.0,
-                    max=float(rl_cfg.get("value_phase_max_fullmove", 120)),
-                )
-            else:
-                fullmove_indices = None
             metrics_calc.update(
                 policy_pred,
                 value_pred,
                 target_moves,
                 target_scalar.unsqueeze(1),
-                move_indices=fullmove_indices,
+                move_indices=fullmoves,
                 value_weight_min=float(rl_cfg.get("value_metric_weight_min", 0.20)),
                 value_max_moves=int(rl_cfg.get("value_metric_max_fullmove", 80)),
                 value_phase_opening_max=int(rl_cfg.get("value_phase_opening_max_fullmove", 12)),
@@ -4034,13 +4299,14 @@ def train_on_batch_rl(
                 target_policy_indices=policy_indices,
                 target_policy_values=policy_training_values,
                 target_wdl=hard_target_wdl,
+                value_mask=valid_final_outcome,
             )
             metrics_calc.update_value_phase_loss(
                 value_pred,
                 target_value=target_scalar.unsqueeze(1),
                 target_wdl=hard_target_wdl,
-                move_indices=fullmove_indices,
-                sample_weight=effective_value_sample_weights,
+                move_indices=fullmoves,
+                sample_weight=effective_outcome_sample_weights,
                 value_phase_opening_max=int(
                     rl_cfg.get("value_phase_opening_max_fullmove", 12)
                 ),
@@ -4049,6 +4315,65 @@ def train_on_batch_rl(
                 ),
             )
 
+    # Materialize the learner's scalar telemetry in one device-to-host copy.
+    # Calling .item() for each field serializes the GPU stream repeatedly even
+    # though every value is only consumed by the Python logger below.
+    diagnostic_tensors = {
+        "loss": loss,
+        "policy_loss": policy_loss,
+        "value_loss": value_loss,
+        "policy_entropy": policy_entropy,
+        "value_pred_std": value_pred_std,
+        "target_value_std": target_value_std,
+        "correction_rank_objective": policy_correction_rank_loss,
+        "bn_policy_loss": bn_policy_loss,
+        "bn_policy_correction_rank_loss": bn_policy_correction_rank_loss,
+        "bn_value_primary_loss": bn_value_primary_loss,
+        "bn_value_loss": bn_value_loss,
+        "bn_value_scalar_aux_loss": bn_value_scalar_aux_loss,
+        "bn_value_search_consistency_loss": bn_value_search_consistency_loss,
+        "bn_moves_left_loss": bn_moves_left_loss,
+        "bn_search_q_loss": bn_search_q_loss,
+        "soft_policy_loss": soft_policy_loss,
+        "soft_policy_main_loss": soft_policy_main_loss,
+        "soft_policy_bn_loss": soft_policy_bn_loss,
+        "soft_policy_valid_rows": soft_policy_valid_rows.sum(),
+        "reply_head_loss": reply_head_loss,
+        "reply_head_rows": reply_valid_mask.sum(),
+        "value_primary_loss": value_primary_loss,
+        "value_scalar_aux_loss": value_scalar_aux_loss,
+        "value_search_consistency_loss": value_search_consistency_loss,
+        "moves_left_loss": moves_left_loss,
+        "search_q_loss": search_q_loss,
+        "search_q_rows": search_q_mask.sum(),
+        "search_q_pred_sum": search_q_pred_f32.sum(),
+        "search_q_target_sum": search_q_target_f32.sum(),
+        "search_q_abs_error_sum": (search_q_pred_f32 - search_q_target_f32).abs().sum(),
+        "value_pred_sum": value_scalar_f32[valid_final_outcome].sum(),
+        "value_target_sum": target_scalar_f32[valid_final_outcome].sum(),
+        "root_q_pred_sum": root_q_pred_f32.sum(),
+        "root_q_target_sum": root_q_target_f32.sum(),
+        "root_q_abs_error_sum": root_q_error_f32.abs().sum(),
+        "root_q_error_sum": root_q_error_f32.sum(),
+        "root_q_pred_sq_sum": (root_q_pred_f32 * root_q_pred_f32).sum(),
+        "root_q_target_sq_sum": (root_q_target_f32 * root_q_target_f32).sum(),
+        "root_q_cross_sum": (root_q_pred_f32 * root_q_target_f32).sum(),
+    }
+    diagnostic_values = torch.stack([
+        value.detach().float().reshape(())
+        for value in diagnostic_tensors.values()
+    ]).cpu().tolist()
+    diagnostic_values = dict(zip(diagnostic_tensors, diagnostic_values))
+    batch_metrics = (
+        diagnostic_values.pop("loss"),
+        diagnostic_values.pop("policy_loss"),
+        diagnostic_values.pop("value_loss"),
+        diagnostic_values.pop("policy_entropy"),
+        diagnostic_values.pop("value_pred_std"),
+        diagnostic_values.pop("target_value_std"),
+    )
+    for key in ("soft_policy_valid_rows", "reply_head_rows", "search_q_rows"):
+        diagnostic_values[key] = int(diagnostic_values[key])
     policy_diagnostics = {
         "correction_rows": correction_count,
         "policy_rows": policy_row_count,
@@ -4058,7 +4383,6 @@ def train_on_batch_rl(
         "correction_loss_sum": correction_loss_sum,
         "correction_rank_rows": correction_rank_count,
         "correction_rank_loss_sum": correction_rank_loss_sum,
-        "correction_rank_objective": float(policy_correction_rank_loss.detach().item()),
         "correction_rank_weight": float(_POLICY_CORRECTION_RANK_WEIGHT),
         "policy_surprise_weight": policy_surprise_weight,
         "policy_surprise_effective_weight": policy_surprise_effective_weight,
@@ -4067,45 +4391,26 @@ def train_on_batch_rl(
         "policy_surprise_mean_kl": policy_surprise_mean_kl,
         "policy_surprise_max_weight_multiplier": policy_surprise_max_weight_multiplier,
         "bn_head_loss_weight": bn_head_loss_weight if v10_training_aux else 0.0,
-        "bn_policy_loss": float(bn_policy_loss.detach().item()),
-        "bn_policy_correction_rank_loss": float(
-            bn_policy_correction_rank_loss.detach().item()
+        "bn_policy_head_loss_weight": (
+            bn_policy_head_loss_weight if v10_training_aux else 0.0
         ),
-        "bn_value_primary_loss": float(bn_value_primary_loss.detach().item()),
-        "bn_value_loss": float(bn_value_loss.detach().item()),
-        "bn_value_scalar_aux_loss": float(bn_value_scalar_aux_loss.detach().item()),
-        "bn_value_search_consistency_loss": float(
-            bn_value_search_consistency_loss.detach().item()
+        "main_policy_head_loss_weight": (
+            main_policy_head_loss_weight if v10_training_aux else 1.0
         ),
-        "bn_moves_left_loss": float(bn_moves_left_loss.detach().item()),
-        "bn_search_q_loss": float(bn_search_q_loss.detach().item()),
-        "soft_policy_loss": float(soft_policy_loss.detach().item()),
-        "soft_policy_main_loss": float(soft_policy_main_loss.detach().item()),
-        "soft_policy_bn_loss": float(soft_policy_bn_loss.detach().item()),
-        "soft_policy_valid_rows": int(soft_policy_valid_rows.sum().item()),
+        "bn_value_head_loss_weight": (
+            bn_value_head_loss_weight if v10_training_aux else 0.0
+        ),
+        "main_value_head_loss_weight": (
+            main_value_head_loss_weight if v10_training_aux else 1.0
+        ),
         "soft_policy_loss_weight": soft_policy_loss_weight if v10_training_aux else 0.0,
-        "reply_head_loss": float(reply_head_loss.detach().item()),
         "reply_head_loss_weight": reply_head_loss_weight if v10_training_aux else 0.0,
-        "reply_head_rows": int(reply_valid_mask.sum().item()),
         "soft_policy_temperature": soft_policy_temperature if v10_training_aux else 0.0,
         "correction_top1_correct": correction_top1_correct,
         "effective_weight_sum": policy_effective_weight_sum,
         "correction_effective_weight_sum": correction_effective_weight_sum,
-        "value_primary_loss": float(value_primary_loss.detach().item()),
-        "value_scalar_aux_loss": float(value_scalar_aux_loss.detach().item()),
         "value_scalar_aux_weight": float(value_scalar_aux_loss_weight),
-        "value_search_consistency_loss": float(
-            value_search_consistency_loss.detach().item()
-        ),
-        "moves_left_loss": float(moves_left_loss.detach().item()),
-        "search_q_loss": float(search_q_loss.detach().item()),
         "search_q_weight": float(search_q_loss_weight),
-        "search_q_rows": int(search_q_mask.sum().item()),
-        "search_q_pred_sum": float(search_q_pred_f32.sum().item()),
-        "search_q_target_sum": float(search_q_target_f32.sum().item()),
-        "search_q_abs_error_sum": float(
-            (search_q_pred_f32 - search_q_target_f32).abs().sum().item()
-        ),
         "wdl_pred_sums": wdl_pred_sums,
         "wdl_target_sums": wdl_target_sums,
         "wdl_brier_sum": wdl_brier_sum,
@@ -4117,33 +4422,28 @@ def train_on_batch_rl(
         # means/correlation across uneven final batches without retaining any
         # per-position tensors.
         "value_rows": value_row_count,
-        "value_pred_sum": float(value_scalar_f32.sum().item()),
-        "value_target_sum": float(target_scalar_f32.sum().item()),
         "root_q_rows": root_q_row_count,
-        "root_q_pred_sum": float(root_q_pred_f32.sum().item()),
-        "root_q_target_sum": float(root_q_target_f32.sum().item()),
-        "root_q_abs_error_sum": float(root_q_error_f32.abs().sum().item()),
-        "root_q_error_sum": float(root_q_error_f32.sum().item()),
-        "root_q_pred_sq_sum": float((root_q_pred_f32 * root_q_pred_f32).sum().item()),
-        "root_q_target_sq_sum": float((root_q_target_f32 * root_q_target_f32).sum().item()),
-        "root_q_cross_sum": float((root_q_pred_f32 * root_q_target_f32).sum().item()),
         "total_grad_norm": total_grad_norm,
         "grad_clip_scale": grad_clip_scale,
         "grad_was_clipped": 1 if grad_was_clipped else 0,
+        "grad_step_skipped": 1 if grad_step_skipped else 0,
         "grad_backbone_norm": gradient_family_norms['backbone'],
         "grad_policy_head_norm": gradient_family_norms['policy'],
         "grad_value_head_norm": gradient_family_norms['value'],
+        "grad_backbone_rms": gradient_family_norms['backbone_rms'],
+        "grad_policy_head_rms": gradient_family_norms['policy_rms'],
+        "grad_value_head_rms": gradient_family_norms['value_rms'],
         **task_gradient_diagnostics,
+        **gradient_component_diagnostics,
+        **diagnostic_values,
     }
-    return (
-        loss.item(),
-        policy_loss.item(),
-        value_loss.item(),
-        float(policy_entropy.detach().item()),
-        float(value_pred_std.detach().item()),
-        float(target_value_std.detach().item()),
-        policy_diagnostics,
-    )
+    if rl_cfg.get('replay_sampling_strategy') == 'experimental':
+        # Reuse pre-step logits for the next iteration's sampling filter.
+        # Reanalyse separately verifies the gap in eval mode before search.
+        policy_diagnostics['replay_policy_gaps'] = sparse_policy_kl_from_ce(
+            policy_loss_per_row.detach(), policy_training_values, effective_policy_mask,
+        ).cpu().numpy()
+    return (*batch_metrics, policy_diagnostics)
 
 
 def evaluate_models(

@@ -8,6 +8,7 @@ def teacher_policy_weight_from_effective_simulations(
     *,
     nominal_simulations,
     min_budget_ratio,
+    policy_target_proven=False,
 ):
     """Map completed effective root visits to a policy weight.
 
@@ -15,9 +16,12 @@ def teacher_policy_weight_from_effective_simulations(
     (fresh visits plus any credited inherited visits), never the assigned
     ``simulation_budget``. ``None`` means the count is unavailable or invalid;
     callers can then preserve an existing replay weight. Below the configured
-    threshold, policy learning is masked. Otherwise the uncapped weight is the
+    threshold, policy learning is masked. An exact policy proof has unit
+    weight regardless of search effort. Otherwise the uncapped weight is the
     effective count divided by the nominal budget.
     """
+    if policy_target_proven:
+        return 1.0
     if effective_simulations is None or isinstance(effective_simulations, bool):
         return None
     try:

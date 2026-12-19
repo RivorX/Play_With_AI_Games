@@ -559,23 +559,6 @@ def _build_checkpoint_catalog(candidates, model, device, base_dir):
             catalog.append(entry)
             continue
         entry["checkpoint_role"] = checkpoint.get("checkpoint_role")
-        saved_il_dataset = (
-            checkpoint.get("il_dataset")
-            or checkpoint.get("v10_dataset")
-            or {}
-        )
-        if not isinstance(saved_il_dataset, dict):
-            saved_il_dataset = {}
-        entry["il_dataset_id"] = (
-            checkpoint.get("il_dataset_id")
-            or checkpoint.get("v10_dataset_id")
-            or saved_il_dataset.get("dataset_id")
-        )
-        sampler_state = checkpoint.get("adaptive_sampler_state")
-        saved_epoch_size = _safe_int(checkpoint.get("adaptive_epoch_size"))
-        if saved_epoch_size is None and isinstance(sampler_state, dict):
-            saved_epoch_size = _safe_int(sampler_state.get("epoch_size"))
-        entry["adaptive_epoch_size"] = saved_epoch_size
         optimizer_state = checkpoint.get("optimizer_state_dict")
         optimizer_policy = checkpoint.get("optimizer_policy")
         if optimizer_policy is None and isinstance(optimizer_state, dict):
@@ -955,14 +938,6 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
     transfer_freeze_epochs = int(startup_plan.get("transfer_freeze_epochs", 0) or 0)
     transfer_trainable_param_names = list(startup_plan.get("transfer_trainable_param_names") or [])
     transfer_post_unfreeze_lr = _safe_float(startup_plan.get("transfer_post_unfreeze_lr"))
-    adaptive_sampler_state = None
-    adaptive_dataset_id = None
-    adaptive_pool_factor = None
-    adaptive_epoch_size = None
-    il_dataset_id = None
-    il_legacy_data_transition = False
-    v10_dataset_id = None
-    v10_legacy_validation = False
     resume_rng_state = None
 
     if start_mode in {"resume", "transfer"}:
@@ -1020,38 +995,7 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
         if "model_state_dict" not in checkpoint:
             raise KeyError(f"Checkpoint missing 'model_state_dict': {selected_checkpoint}")
         if start_mode == "resume":
-            adaptive_sampler_state = checkpoint.get("adaptive_sampler_state")
-            adaptive_dataset_id = checkpoint.get("adaptive_dataset_id")
-            adaptive_pool_factor = _safe_float(checkpoint.get("adaptive_pool_factor"))
-            adaptive_epoch_size = _safe_int(checkpoint.get("adaptive_epoch_size"))
-            if adaptive_epoch_size is None and isinstance(adaptive_sampler_state, dict):
-                adaptive_epoch_size = _safe_int(adaptive_sampler_state.get("epoch_size"))
-            # The old V10 writer used v10_dataset_id. New shared-pipeline
-            # checkpoints write il_dataset_id for every registered encoder.
-            saved_dataset_settings = (
-                checkpoint.get("il_dataset")
-                or checkpoint.get("v10_dataset")
-                or {}
-            )
-            v10_dataset_id = checkpoint.get("v10_dataset_id")
-            il_dataset_id = (
-                checkpoint.get("il_dataset_id")
-                or v10_dataset_id
-                or saved_dataset_settings.get("dataset_id")
-            )
-            if il_dataset_id is not None:
-                il_dataset_id = str(il_dataset_id)
-            if not adaptive_dataset_id:
-                adaptive_dataset_id = il_dataset_id
-            if not adaptive_dataset_id and isinstance(adaptive_sampler_state, dict):
-                adaptive_dataset_id = adaptive_sampler_state.get("dataset_id")
-            # All old checkpoints predate the unified curated pool. Restore
-            # model/optimizer state, then start dataset and sampler continuity
-            # explicitly from the new pool.
-            il_legacy_data_transition = not bool(il_dataset_id)
-            v10_legacy_validation = il_legacy_data_transition
             resume_rng_state = checkpoint.get("rng_state")
-        if start_mode == "resume":
             target_wsd_plan = (
                 scheduler.phase_plan
                 if getattr(scheduler, "scheduler_name", "cosine") == "wsd"
@@ -1249,21 +1193,6 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
                         best_monitor_loss=best_val_loss,
                         latest_monitor_loss=checkpoint.get("early_stop_monitor_loss"),
                     )
-                if il_legacy_data_transition:
-                    # Preserve loaded model, optimizer and LR trajectory, but
-                    # establish a fresh comparison baseline for the curated
-                    # validation split used by the shared data pipeline.
-                    best_val_loss = float("inf")
-                    patience_counter = 0
-                    if getattr(scheduler, "scheduler_name", "cosine") == "wsd":
-                        scheduler.set_significant_improvement_reference(
-                            None,
-                            reset_bad_epochs=True,
-                        )
-                    print(
-                        "Resume: legacy checkpoint has no curated dataset identity. "
-                        "The validation monitor baseline was reset."
-                    )
                 if (
                     getattr(scheduler, "scheduler_name", "cosine") == "wsd"
                     and startup_plan.get("wsd_resume_schedule_choice") == "current"
@@ -1337,13 +1266,5 @@ def apply_il_startup_plan(startup_plan, model, optimizer, scheduler, scaler, dev
         "transfer_freeze_epochs": transfer_freeze_epochs,
         "transfer_trainable_param_names": transfer_trainable_param_names,
         "transfer_post_unfreeze_lr": transfer_post_unfreeze_lr,
-        "adaptive_sampler_state": adaptive_sampler_state,
-        "adaptive_dataset_id": adaptive_dataset_id,
-        "adaptive_pool_factor": adaptive_pool_factor,
-        "adaptive_epoch_size": adaptive_epoch_size,
-        "il_dataset_id": il_dataset_id,
-        "il_legacy_data_transition": il_legacy_data_transition,
-        "v10_dataset_id": v10_dataset_id,
-        "v10_legacy_validation": v10_legacy_validation,
         "resume_rng_state": resume_rng_state,
     }

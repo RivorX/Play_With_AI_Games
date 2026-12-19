@@ -114,6 +114,18 @@ def _fill_native_piece_masks(boards, piece_masks, *, paired_rows=False):
             piece_masks[:, plane_idx] = masks
 
 
+def _scratch_capacity(current, required, maximum, name):
+    """Grow scratch geometrically, capped only when the caller's shape allows."""
+    required = int(required)
+    if required < 0:
+        raise ValueError(f"{name} cannot have negative capacity {required}")
+    maximum = max(1, int(maximum), required)
+    current = int(current)
+    if required <= current:
+        return current
+    return min(maximum, max(1, required, current * 2))
+
+
 # Empty edge vectors carry no per-node state. Sharing the zero-length
 # allocations avoids creating a dozen tiny NumPy objects for every new leaf;
 # reset and root setup replace them with node-owned arrays before any writes.
@@ -150,6 +162,7 @@ _DEFAULT_REPLAY_MAX_POLICY_TARGETS = 256
 _REPLAY_SOURCE_UNKNOWN = 0
 _REPLAY_SOURCE_LEARNER = 1
 _REPLAY_SOURCE_FROZEN_BEST = 2
+_REPLAY_SOURCE_FROZEN_HISTORY = 3
 _DEFAULT_LOCAL_CUDA_GRAPH_BATCH_SIZES = (1, 2, 3, 4, 5, 6, 8, 16)
 _FEEDBACK_MULTIROOT_LOCAL_CUDA_GRAPH_BATCH_SIZES = (1, 2, 4, 6, 8, 12, 14, 16)
 
@@ -659,7 +672,7 @@ def _allocate_eval_easy_cut_simulation_budgets(
 
 
 def _gumbel_policy_target_telemetry(target_probs, prior_probs, visit_counts, value_sums):
-    """Describe one stored target; attach measured Q labels only to its top move."""
+    """Measure the stored policy's expected return and its top-move correction."""
     target = np.asarray(target_probs, dtype=np.float64)
     prior = np.asarray(prior_probs, dtype=np.float64)
     visits = np.asarray(visit_counts, dtype=np.float64)
@@ -712,6 +725,16 @@ def _gumbel_policy_target_telemetry(target_probs, prior_probs, visit_counts, val
         'mcts_changed_to_lower_q': None,
     }
     result['policy_kld'] = result['mcts_policy_kl']
+    # Sequential Halving deliberately spends visits on bad moves. Its
+    # exploration average is not the value of playing the improved policy.
+    # Edge sums are in child POV. Never use normalized Gumbel scores as Q.
+    measured = visits > 0
+    covered_mass = float(target[measured].sum())
+    result['policy_value'] = float('nan')
+    if covered_mass >= 0.5:
+        parent_q = -values[measured] / visits[measured]
+        expected = float(target[measured] @ parent_q) / covered_mass
+        result['policy_value'] = max(-1.0, min(1.0, expected))
     if visits[target_top_idx] > 0.0:
         target_q = -float(values[target_top_idx]) / float(visits[target_top_idx])
         if math.isfinite(target_q):
@@ -734,6 +757,7 @@ def _clear_gumbel_policy_target_telemetry(metadata):
     the prior: self-play aggregation treats ``prior_mcts_agree is None`` as an
     unavailable sample and excludes it from agreement/correction rates.
     """
+    metadata['policy_value'] = float('nan')
     for key in (
         'prior_mcts_agree',
         'prior_top_visit_prob',
@@ -1280,15 +1304,6 @@ def _gumbel_revisiting_feedback_boundaries(considered_actions, num_simulations):
     return tuple(boundaries)
 
 
-def _replay_source_code(learner_turn, game_opponent_mcts, opponent_label):
-    if learner_turn or game_opponent_mcts is None:
-        return _REPLAY_SOURCE_LEARNER
-    label = str(opponent_label or "")
-    if label == "best":
-        return _REPLAY_SOURCE_FROZEN_BEST
-    return _REPLAY_SOURCE_UNKNOWN
-
-
 def _search_correction_metadata(search_metadata):
     """Return the persisted top-change flag and measured Q delta."""
     metadata = search_metadata if isinstance(search_metadata, dict) else {}
@@ -1822,6 +1837,8 @@ def _maybe_compile_selfplay_model(
     rank,
     model_label="learner",
     warmup_batch_size=1,
+    warmup_dtype=torch.float32,
+    warmup_amp_dtype=None,
 ):
     if not _resolve_selfplay_compile_enabled(config, device):
         return model
@@ -1829,6 +1846,11 @@ def _maybe_compile_selfplay_model(
         return model
 
     rl_cfg = config.get('reinforcement_learning', {})
+    # Windows spawn starts a fresh interpreter. Prepare the compiler in the
+    # GPU process before attempting a compile or invalidating any cache.
+    from src.common.msvc import prepare_windows_msvc_environment
+
+    prepare_windows_msvc_environment()
     compile_root = _configure_selfplay_compile_cache(rank, device)
     lock_path = (
         compile_root / _SELFPLAY_COMPILE_LOCKFILE
@@ -1866,7 +1888,7 @@ def _maybe_compile_selfplay_model(
     )
     use_amp = bool(config.get('hardware', {}).get('use_amp', False) and device.type == 'cuda')
     use_bfloat16 = bool(config.get('hardware', {}).get('use_bfloat16', False))
-    amp_dtype = torch.bfloat16 if use_bfloat16 else torch.float16
+    amp_dtype = warmup_amp_dtype or (torch.bfloat16 if use_bfloat16 else torch.float16)
 
     if bool(rl_cfg.get('self_play_compile_reset_dynamo', False)):
         try:
@@ -1891,7 +1913,7 @@ def _maybe_compile_selfplay_model(
             8,
             8,
             device=device,
-            dtype=torch.float32,
+            dtype=warmup_dtype,
         )
         if device.type == 'cuda':
             dummy_input = dummy_input.to(memory_format=torch.channels_last)
@@ -2142,20 +2164,23 @@ def _repetition_count_before_node(node, root_position_counts, provenance_known=T
     if not provenance_known:
         return None
     key = node.get_position_key()
-    root = node
-    while root.parent is not None:
-        root = root.parent
     occurrences = int((root_position_counts or {}).get(key, 0))
-    if node is root:
+    cursor = node.parent
+    if cursor is None:
         return max(0, min(2, occurrences - 1))
+    if occurrences >= 2:
+        return 2
 
     # root_position_counts already includes the real-game root. Count only
     # simulated descendants strictly between root and the requested node.
-    cursor = node.parent
-    while cursor is not None and cursor is not root:
+    while (parent := cursor.parent) is not None:
         if cursor.get_position_key() == key:
             occurrences += 1
-        cursor = cursor.parent
+            # The encoder clamps exact repetition to two. Once reached, older
+            # ancestors cannot change the encoded value, so stop walking.
+            if occurrences >= 2:
+                return 2
+        cursor = parent
     return max(0, min(2, occurrences))
 
 
@@ -2208,10 +2233,19 @@ def _softmax_padded_legal_logits(legal_logits_batch, legal_counts):
     counts = np.asarray(legal_counts, dtype=np.int32)
     if counts.ndim != 1 or int(counts.shape[0]) != int(logits.shape[0]):
         raise ValueError("Legal-count vector does not match the logits batch.")
+    if np.any(counts < 0) or np.any(counts > logits.shape[1]):
+        raise ValueError("Legal-count vector exceeds the padded logits width.")
     if logits.shape[0] == 0 or logits.shape[1] == 0:
         return np.zeros_like(logits, dtype=np.float32)
 
     valid = np.arange(logits.shape[1], dtype=np.int32)[None, :] < counts[:, None]
+    invalid = valid & ~np.isfinite(logits)
+    if invalid.any():
+        row, action = np.argwhere(invalid)[0]
+        raise FloatingPointError(
+            "Policy inference produced a non-finite legal logit "
+            f"at batch row {int(row)}, legal action {int(action)}."
+        )
     masked_logits = np.where(valid, logits, -np.inf)
     row_max = np.max(masked_logits, axis=1, keepdims=True)
     row_max = np.where(np.isfinite(row_max), row_max, 0.0)
@@ -2280,6 +2314,35 @@ _SELFPLAY_SHARP_OPENING_LINES = (
     ("d2d4", "g8f6", "c2c4", "e7e5", "d4e5", "f6g4"),
 )
 _SELFPLAY_SELFPLAY_OPENING_LINES = _SELFPLAY_OPENING_LINES + _SELFPLAY_SHARP_OPENING_LINES
+
+
+@lru_cache(maxsize=2)
+def _wdl_scale_inputs(history_positions, exact_repetition):
+    """Unlabeled self-play prefixes, fixed regardless of the current search batch."""
+    encoder = get_input_encoder('planes_history_v2')
+    samples = []
+
+    def append_position(board, history):
+        samples.append(encoder.encode_history(
+            board, history, history_positions,
+            repetition_counts=([0] * (len(history) + 1) if exact_repetition else None),
+        ))
+
+    for line in _SELFPLAY_SELFPLAY_OPENING_LINES:
+        board = chess.new_board()
+        history = []
+        for uci in line:
+            history.append(chess.copy_board(board))
+            chess.apply_move(board, chess.move_from_uci(uci))
+        append_position(board, history)
+        history.append(chess.copy_board(board))
+        # Include suboptimal continuations, as encountered by the first
+        # halving round. Use a canonical order across chess backends.
+        for move in sorted(chess.legal_moves(board), key=chess.move_uci)[:6]:
+            chess.apply_move(board, move)
+            append_position(board, history)
+            chess.undo_move(board)
+    return torch.from_numpy(np.stack(samples))
 
 
 def _stratify_eval_opening_lines(lines):
@@ -2512,7 +2575,6 @@ class MCTSNode:
         "_root_virtual_loss",
         "_position_key_cache",
         "_tree_reuse_key_cache",
-        "_board_tensor",
         "_legal_moves",
         "_legal_indices",
         "terminal_value",
@@ -2538,7 +2600,6 @@ class MCTSNode:
 
         self._position_key_cache = None
         self._tree_reuse_key_cache = None
-        self._board_tensor = None
         self._legal_moves = None
         self._legal_indices = None
         self.terminal_value = None
@@ -2680,7 +2741,6 @@ class MCTSNode:
     def expand_children(self, legal_moves, legal_priors):
         self.edges.reset(legal_moves, legal_priors)
         self.expanded = True
-        self._board_tensor = None
         self._legal_moves = None
         self._legal_indices = None
         self._position_key_cache = None
@@ -2780,7 +2840,7 @@ def _optional_int32_search_count(value):
     return count if 0 <= count <= (1 << 31) - 1 else -1
 
 
-def _pack_positions_for_transfer(positions, max_policy_targets=None):
+def _pack_positions_for_transfer(positions, max_policy_targets=None, *, board_dtype=None):
     """
     Pack self-play positions into batched tensors for queue transport.
     """
@@ -2788,7 +2848,14 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
         return None
 
     batch_size = len(positions)
-    boards = torch.stack([pos[0] for pos in positions]).contiguous()
+    board_rows = [pos[0] for pos in positions]
+    if board_dtype is None:
+        boards = torch.stack(board_rows).contiguous()
+    else:
+        # Valid compact replay inputs use binary planes and integer-coded
+        # metadata, which round back to the same values through FP16.
+        boards = torch.empty((batch_size, *board_rows[0].shape), dtype=board_dtype)
+        torch.stack(board_rows, out=boards)
     values = torch.stack([pos[3] for pos in positions]).contiguous()
     max_len = max(int(pos[1].numel()) for pos in positions)
     if max_policy_targets is not None:
@@ -2826,6 +2893,7 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
     search_visits_inherited_credit = np.full((batch_size,), -1, dtype=np.int32)
     reply_action_indices = np.full((batch_size,), -1, dtype=np.int16)
     reply_targets = np.full((batch_size,), -1, dtype=np.int16)
+    policy_target_proven = np.zeros(batch_size, dtype=np.bool_)
     fens = []
     history_fens = []
 
@@ -2895,6 +2963,8 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
             reply_action_indices[row_idx] = int(pos[28])
         if len(pos) > 29 and pos[29] is not None:
             reply_targets[row_idx] = int(pos[29])
+        if len(pos) > 30:
+            policy_target_proven[row_idx] = bool(pos[30])
         if count <= 0:
             continue
         policy_indices[row_idx, :count] = _tensor_to_numpy(
@@ -2942,6 +3012,7 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None):
         'search_visits_inherited_credit': torch.from_numpy(search_visits_inherited_credit),
         'reply_action_indices': torch.from_numpy(reply_action_indices),
         'reply_targets': torch.from_numpy(reply_targets),
+        'policy_target_proven': torch.from_numpy(policy_target_proven),
         'num_positions': batch_size,
     }
 
@@ -3170,10 +3241,28 @@ class MultiGameBatchMCTS:
             1.0,
             max(0.0, float(rl_cfg.get('mcts_gumbel_q_scale_visit_exponent', 1.0))),
         )
+        self.gumbel_q_confidence_visits = float(rl_cfg.get('mcts_gumbel_q_confidence_visits', 0.0))
+        if not math.isfinite(self.gumbel_q_confidence_visits) or self.gumbel_q_confidence_visits < 0:
+            raise ValueError('gumbel_q_confidence_visits must be finite and >= 0')
+        self.gumbel_target_q_evidence = rl_cfg.get('mcts_gumbel_target_q_evidence', False)
+        target_k = rl_cfg.get('mcts_gumbel_target_q_confidence_visits')
+        self.gumbel_target_q_confidence_visits = (
+            self.gumbel_q_confidence_visits if target_k is None else float(target_k)
+        )
+        if not math.isfinite(self.gumbel_target_q_confidence_visits) or self.gumbel_target_q_confidence_visits < 0:
+            raise ValueError('gumbel_target_q_confidence_visits must be finite and >= 0')
         self.gumbel_q_range_floor = max(
             1e-8,
             float(rl_cfg.get('mcts_gumbel_q_range_floor', 0.25)),
         )
+        self._base_q_range_floor = self.gumbel_q_range_floor
+        self._calibrate_q_range = (
+            self.input_encoder_id == 'planes_history_v2'
+            and rl_cfg.get('mcts_gumbel_calibrate_q_range', False)
+        )
+        self._q_scale_generation = None
+        self._wdl_scale_std = None
+        self.root_mate_check = bool(rl_cfg.get('mcts_root_mate_check', True))
         self.gumbel_target_temperature = max(
             0.05,
             float(rl_cfg.get('mcts_gumbel_target_temperature', 0.95)),
@@ -3285,16 +3374,9 @@ class MultiGameBatchMCTS:
         # Tree reuse
         self.reuse_tree = config['reinforcement_learning'].get('mcts_reuse_tree', True)
         self.syzygy = _get_syzygy_oracle(config)
-        self.cache_node_tensors = False
         self.cache_history_tensors = bool(
             config['reinforcement_learning'].get('mcts_cache_history_tensors', True)
         )
-        # Exact v10 repetition planes depend on the complete root path, so a
-        # node-identity cache could leak one path's count into another. Legacy
-        # v10 checkpoints use an unknown (-1) repetition plane; their complete
-        # per-node encoding is path-independent and remains cacheable.
-        if self._encode_exact_repetition:
-            self.cache_history_tensors = False
         # History pairs are 4 KiB each in FP16. Keeping one on every expanded
         # node made tree RAM grow with all visits, although only recent
         # ancestors are revisited while assembling leaf inputs. A bounded LRU
@@ -3358,11 +3440,17 @@ class MultiGameBatchMCTS:
         self._board_planes = self._history_frame_planes
         self._history_planes = int(self.history_positions) * self._history_frame_planes
         self._input_planes = int(self.input_encoder.input_planes(self.history_positions))
-        self._legal_index_scratch = {}
-        self._legal_index_tensor_scratch = {}
-        self._board_input_scratch = {}
-        self._board_input_tensor_scratch = {}
-        self._native_board_plane_scratch = {}
+        # Scratch storage is grow-only, with an explicit row bound derived
+        # from the maximum inference batch and the model's temporal window.
+        # Exact-size dictionaries retain a separate allocation for every
+        # transient batch size seen during a search.
+        self._legal_index_scratch = None
+        self._legal_index_tensor_scratch = None
+        self._board_input_scratch = None
+        self._board_input_tensor_scratch = None
+        self._native_board_plane_scratch = None
+        self._native_v10_board_scratch = None
+        self._native_v10_history_scratch = None
         self._use_pinned_staging = bool(
             config.get('hardware', {}).get('pin_memory', True)
             and self.device.type == 'cuda'
@@ -3394,7 +3482,6 @@ class MultiGameBatchMCTS:
         self._native_mcts = get_native_mcts()
         if self._native_mcts is None:
             raise RuntimeError('native MCTS backend is required but unavailable')
-        self._native_input_planes_enabled = not self._path_dependent_repetition
         # The native forest persists across plies. Python only materializes
         # evaluated leaves and root telemetry; traversal, virtual visits,
         # backup, rerooting and periodic dead-branch compaction stay in C++.
@@ -3546,6 +3633,32 @@ class MultiGameBatchMCTS:
         except Exception:
             return None
 
+    @torch.inference_mode()
+    def _calibrate_wdl_scale(self, generation):
+        """Match Q normalization to WDL spread without changing backed-up values."""
+        if not self._calibrate_q_range or generation is None or generation == self._q_scale_generation:
+            return
+        inputs = _wdl_scale_inputs(self.history_positions, self._encode_exact_repetition)
+        values = []
+        for batch in inputs.split(64):
+            _, logits = predict_raw(
+                self.model, batch.to(self.device), use_amp=self.use_amp, amp_dtype=self.amp_dtype,
+            )
+            values.append(value_logits_to_scalar(logits.float()))
+        spread = float(torch.cat(values).std(unbiased=False).item())
+        if not math.isfinite(spread):
+            raise RuntimeError("MCTS WDL calibration received non-finite predictions")
+        # V10 IL measured ~0.073 and RL ~0.165 on these same inputs.
+        # Interpolate rather than switching abruptly between search regimes.
+        fraction = min(1.0, max(0.0, (spread - 0.08) / 0.08))
+        floor = max(self._base_q_range_floor, 0.25 + 0.50 * fraction)
+        if floor != self.gumbel_q_range_floor and self._native_forest is not None:
+            self._native_forest.close()
+            self._native_forest = None
+        self.gumbel_q_range_floor = floor
+        self._wdl_scale_std = spread
+        self._q_scale_generation = generation
+
     def _local_cuda_graph_auto_eligible(
         self,
         original_game_count,
@@ -3573,7 +3686,7 @@ class MultiGameBatchMCTS:
             original_game_count > 1
             and feedback_active
             and all_roots_adaptive
-            and type(self.model) is SECNNV9
+            and type(self.model) in (SECNNV9, NestedCNNV10)
         )
 
     def _local_cuda_graph_batch_sizes_for_call(self, *, auto_eligible, game_count):
@@ -3831,6 +3944,8 @@ class MultiGameBatchMCTS:
             str(np.dtype(self.history_storage_dtype)),
             bool(self._path_dependent_repetition),
             bool(self._encode_exact_repetition),
+            self.gumbel_q_confidence_visits,
+            self.gumbel_q_range_floor,
             str(self.repetition_plane_mode),
             bool(self.use_amp),
             str(self.amp_dtype),
@@ -4068,20 +4183,15 @@ class MultiGameBatchMCTS:
         return (white_tensor, black_tensor)
 
     def _history_tensor_pair_for_node(self, node, repetition_count=None):
-        if self._encode_exact_repetition:
-            # Exact repetition planes are path dependent. Do not reuse a pair
-            # cached only by node/transposition identity.
-            return self._history_tensor_pair_for_board(
-                node.board,
-                repetition_count=repetition_count,
-            )
         if not self.cache_history_tensors:
             return self._history_tensor_pair_for_board(
                 node.board,
                 repetition_count=repetition_count,
             )
 
-        cache_key = id(node)
+        # A promoted node can be observed with a different repetition
+        # provenance. Unknown, zero and each known count are distinct frames.
+        cache_key = (id(node), repetition_count) if self._encode_exact_repetition else id(node)
         cached_entry = self._history_tensor_cache.get(cache_key)
         if cached_entry is not None:
             node_ref, cached = cached_entry
@@ -4100,11 +4210,56 @@ class MultiGameBatchMCTS:
             self._history_tensor_cache.popitem(last=False)
         return cached
 
-    def _encode_native_history_pairs(self, pending):
-        """Encode the cache misses from one leaf batch in a single native call."""
+    def _encode_native_history_pairs(self, pending, *, cache_enabled=True):
+        """Encode distinct history frames from one leaf batch natively."""
         if not pending:
             return {}
 
+        if not self._path_dependent_repetition:
+            return self._encode_native_v9_history_pairs(pending)
+
+        profile_t0 = time.perf_counter() if self.profile_enabled else None
+        pending_items = list(pending.items())
+        pair_count = len(pending_items)
+        piece_masks, repetition_values = self._get_native_v10_history_scratch(pair_count)
+        encoded_pairs = np.empty(
+            (pair_count, 2, self._history_frame_planes, 8, 8),
+            dtype=self.history_storage_dtype,
+        )
+        boards = [node.board for _cache_key, (node, _rep) in pending_items]
+        _fill_native_piece_masks(boards, piece_masks)
+        from src.models.data.nested_cnn_v10.helpers import _normalize_repetition_count
+
+        for pair_idx, (_cache_key, (_node, repetition_count)) in enumerate(pending_items):
+            repetition_values[pair_idx] = _normalize_repetition_count(repetition_count)
+        self._native_mcts.encode_v10_history_pair_batch(
+            piece_masks,
+            repetition_values,
+            encoded_pairs,
+        )
+        resolved = {}
+        cache = self._history_tensor_cache
+        for pair_idx, (cache_key, (node, _repetition_count)) in enumerate(pending_items):
+            pair = encoded_pairs[pair_idx]
+            if cache_enabled:
+                # A surviving LRU entry must not retain the whole batch.
+                pair = pair.copy()
+            cached = (pair[0], pair[1])
+            if cache_enabled:
+                cache[cache_key] = (weakref.ref(node), cached)
+                cache.move_to_end(cache_key)
+            resolved[cache_key] = (node, cached)
+            if cache_enabled:
+                while len(cache) > self._history_tensor_cache_capacity:
+                    cache.popitem(last=False)
+
+        if profile_t0 is not None:
+            self._profile_add('board_to_tensor_time', time.perf_counter() - profile_t0)
+            self._profile_inc('board_to_tensor_calls', pair_count * 2)
+        return resolved
+
+    def _encode_native_v9_history_pairs(self, pending):
+        """Preserve the established V9 paired-row history packing path."""
         profile_t0 = time.perf_counter() if self.profile_enabled else None
         pending_items = list(pending.items())
         pair_count = len(pending_items)
@@ -4249,92 +4404,54 @@ class MultiGameBatchMCTS:
                 return
 
         profile_t0 = time.perf_counter() if self.profile_detail_enabled else None
-        native_batch = (
-            self._native_input_planes_enabled
-            and self.cache_history_tensors
-        )
+        native_batch = self._path_dependent_repetition or self.cache_history_tensors
+        cache_enabled = self.cache_history_tensors
         cache = self._history_tensor_cache
         pending = {}
-        resolved = {}
-        rows = []
+        missing_frames = []
         history_positions = int(self.history_positions)
-        for row_idx, node in enumerate(nodes):
-            entries = self._collect_node_history_entries(
-                node,
-                board_histories[game_indices[row_idx]],
-            )
+        for node, gi, destination in zip(nodes, game_indices, destinations):
+            entries = self._collect_node_history_entries(node, board_histories[gi])
             use_black_pov = node.board.turn == chess.BLACK
             first_slot = max(0, history_positions - len(entries))
-            if native_batch:
-                for entry in entries:
-                    if not isinstance(entry, MCTSNode):
-                        continue
-                    cache_key = id(entry)
-                    already_resolved = resolved.get(cache_key)
-                    if already_resolved is not None and already_resolved[0] is entry:
-                        continue
-                    cached_entry = cache.get(cache_key)
-                    if cached_entry is not None:
-                        node_ref, cached = cached_entry
-                        if node_ref() is entry:
-                            cache.move_to_end(cache_key)
-                            resolved[cache_key] = (entry, cached)
-                            continue
-                        del cache[cache_key]
-                    pending.setdefault(cache_key, entry)
-            gi = int(game_indices[row_idx])
-            rows.append((
-                node,
-                entries,
-                first_slot,
-                use_black_pov,
-                gi,
-                destinations[row_idx],
-            ))
-
-        if pending:
-            resolved.update(self._encode_native_history_pairs(pending))
-
-        for _node, entries, first_slot, use_black_pov, gi, destination in rows:
-            # Every non-padding frame is overwritten below. Initialize only the
-            # prefix that remains empty instead of clearing the whole history
-            # tensor for every evaluated leaf (normally four complete frames).
+            # The remaining frames are fully overwritten, including cache misses.
             if first_slot:
                 destination[:first_slot * self._board_planes].fill(0.0)
-            if self._path_dependent_repetition:
-                destination.reshape(
-                    history_positions,
-                    self._history_frame_planes,
-                    8,
-                    8,
-                )[:, 12].fill(-1.0)
+                if self._path_dependent_repetition:
+                    destination[12:first_slot * self._board_planes:self._board_planes].fill(-1.0)
             for slot, entry in enumerate(entries, start=first_slot):
                 begin = slot * self._board_planes
-                end = begin + self._board_planes
-                repetition_count = (
-                    _repetition_count_before_node(
-                        entry,
-                        root_position_counts[gi],
-                        root_repetition_known[gi],
+                frame = destination[begin:begin + self._board_planes]
+                if not native_batch or not isinstance(entry, MCTSNode):
+                    frame[:] = self._history_tensor_for_entry(entry, use_black_pov)
+                    continue
+
+                repetition_count = None
+                cache_key = id(entry)
+                if self._encode_exact_repetition:
+                    repetition_count = _repetition_count_before_node(
+                        entry, root_position_counts[gi], root_repetition_known[gi]
                     )
-                    if self._path_dependent_repetition
-                    and isinstance(entry, MCTSNode)
-                    else None
-                )
-                if native_batch and isinstance(entry, MCTSNode):
-                    cached = resolved.get(id(entry))
-                    if cached is not None and cached[0] is entry:
-                        pair = cached[1]
-                        tensor = pair[1] if use_black_pov else pair[0]
-                    else:
-                        tensor = self._history_tensor_for_entry(entry, use_black_pov)
-                else:
-                    tensor = self._history_tensor_for_entry(
-                        entry,
-                        use_black_pov,
-                        repetition_count=repetition_count,
+                    cache_key = (id(entry), repetition_count)
+                cached_entry = cache.get(cache_key) if cache_enabled else None
+                if cached_entry is not None:
+                    node_ref, pair = cached_entry
+                    if node_ref() is entry:
+                        cache.move_to_end(cache_key)
+                        frame[:] = pair[int(use_black_pov)]
+                        continue
+                    del cache[cache_key]
+
+                if cache_key not in pending:
+                    pending[cache_key] = (
+                        (entry, repetition_count) if self._path_dependent_repetition else entry
                     )
-                destination[begin:end] = tensor
+                missing_frames.append((frame, cache_key, use_black_pov))
+
+        if pending:
+            resolved = self._encode_native_history_pairs(pending, cache_enabled=cache_enabled)
+            for frame, cache_key, use_black_pov in missing_frames:
+                frame[:] = resolved[cache_key][1][int(use_black_pov)]
 
         if profile_t0 is not None:
             self._profile_add('batch_expand_history_time', time.perf_counter() - profile_t0)
@@ -4536,42 +4653,68 @@ class MultiGameBatchMCTS:
                 use_black_pov,
             )
 
-    def _current_tensor_for_node(self, node, out=None, repetition_count=None):
-        if not self.cache_node_tensors:
-            return self._board_to_tensor_profiled(
-                node.board,
-                storage_dtype=self.input_storage_dtype,
-                out=out,
-                repetition_count=repetition_count,
-            )
-
-        cached = getattr(node, "_board_tensor", None)
-        if cached is None:
-            cached = self._board_to_tensor_profiled(
-                node.board,
-                storage_dtype=self.input_storage_dtype,
-                repetition_count=repetition_count,
-            )
-            node._board_tensor = cached
-        if out is not None:
-            np.copyto(out, cached)
-            return out
-        return cached
-
     def _get_native_board_plane_scratch(self, batch_size):
         batch_size = int(batch_size)
-        scratch = self._native_board_plane_scratch.get(batch_size)
-        if scratch is None:
+        scratch = self._native_board_plane_scratch
+        maximum_rows = (
+            2 * int(self.eval_batch_size) * max(1, int(self.history_positions))
+        )
+        capacity = _scratch_capacity(
+            0 if scratch is None else scratch[0].shape[0],
+            batch_size,
+            maximum_rows,
+            'V9 history encoder scratch',
+        )
+        if scratch is None or scratch[0].shape[0] < capacity:
             scratch = (
-                np.empty((batch_size, 12), dtype=np.uint64),
-                np.empty(batch_size, dtype=np.uint8),
-                np.empty(batch_size, dtype=np.uint64),
-                np.empty(batch_size, dtype=np.uint64),
-                np.empty(batch_size, dtype=np.float32),
-                np.empty(batch_size, dtype=np.float32),
+                np.empty((capacity, 12), dtype=np.uint64),
+                np.empty(capacity, dtype=np.uint8),
+                np.empty(capacity, dtype=np.uint64),
+                np.empty(capacity, dtype=np.uint64),
+                np.empty(capacity, dtype=np.float32),
+                np.empty(capacity, dtype=np.float32),
             )
-            self._native_board_plane_scratch[batch_size] = scratch
-        return scratch
+            self._native_board_plane_scratch = scratch
+        return tuple(buffer[:batch_size] for buffer in scratch)
+
+    def _get_native_v10_board_scratch(self, batch_size):
+        batch_size = int(batch_size)
+        scratch = self._native_v10_board_scratch
+        capacity = _scratch_capacity(
+            0 if scratch is None else scratch[0].shape[0],
+            batch_size,
+            int(self.eval_batch_size),
+            'V10 current-frame encoder scratch',
+        )
+        if scratch is None or scratch[0].shape[0] < capacity:
+            scratch = (
+                np.empty((capacity, 12), dtype=np.uint64),
+                np.empty(capacity, dtype=np.uint8),
+                np.empty(capacity, dtype=np.uint8),
+                np.empty(capacity, dtype=np.int32),
+                np.empty(capacity, dtype=np.int64),
+                np.empty(capacity, dtype=np.float32),
+            )
+            self._native_v10_board_scratch = scratch
+        return tuple(buffer[:batch_size] for buffer in scratch)
+
+    def _get_native_v10_history_scratch(self, batch_size):
+        batch_size = int(batch_size)
+        scratch = self._native_v10_history_scratch
+        maximum_rows = int(self.eval_batch_size) * max(1, int(self.history_positions))
+        capacity = _scratch_capacity(
+            0 if scratch is None else scratch[0].shape[0],
+            batch_size,
+            maximum_rows,
+            'V10 history encoder scratch',
+        )
+        if scratch is None or scratch[0].shape[0] < capacity:
+            scratch = (
+                np.empty((capacity, 12), dtype=np.uint64),
+                np.empty(capacity, dtype=np.float32),
+            )
+            self._native_v10_history_scratch = scratch
+        return tuple(buffer[:batch_size] for buffer in scratch)
 
     def _pack_current_tensors_native(self, nodes, destination):
         (
@@ -4617,6 +4760,62 @@ class MultiGameBatchMCTS:
             fullmove_values,
             destination,
         )
+
+    def _pack_current_v10_tensors_native(
+        self,
+        nodes,
+        game_indices,
+        root_position_counts,
+        root_repetition_known,
+        destination,
+    ):
+        """Encode a V10 leaf batch, including repetition, in one native call."""
+        from src.models.data.nested_cnn_v10.helpers import (
+            _current_metadata_values,
+            _normalize_repetition_count,
+        )
+
+        profile_t0 = time.perf_counter() if self.profile_enabled else None
+        (
+            piece_masks,
+            black_to_move,
+            castling_flags,
+            en_passant_squares,
+            halfmove_clocks,
+            repetition_values,
+        ) = self._get_native_v10_board_scratch(len(nodes))
+        boards = [node.board for node in nodes]
+        _fill_native_piece_masks(boards, piece_masks)
+        for row_idx, (board, game_idx, node) in enumerate(
+            zip(boards, game_indices, nodes)
+        ):
+            black_to_move[row_idx] = int(board.turn == chess.BLACK)
+            flags, ep_square, halfmove_clock = _current_metadata_values(board)
+            castling_flags[row_idx] = flags
+            en_passant_squares[row_idx] = ep_square
+            halfmove_clocks[row_idx] = halfmove_clock
+            repetition_count = (
+                _repetition_count_before_node(
+                    node,
+                    root_position_counts[int(game_idx)],
+                    root_repetition_known[int(game_idx)],
+                )
+                if self._encode_exact_repetition
+                else None
+            )
+            repetition_values[row_idx] = _normalize_repetition_count(repetition_count)
+        self._native_mcts.encode_v10_current_batch(
+            piece_masks,
+            black_to_move,
+            castling_flags,
+            en_passant_squares,
+            halfmove_clocks,
+            repetition_values,
+            destination,
+        )
+        if profile_t0 is not None:
+            self._profile_add('board_to_tensor_time', time.perf_counter() - profile_t0)
+            self._profile_inc('board_to_tensor_calls', len(nodes))
 
     def _encode_legal_indices_native(self, nodes, legal_moves_per_node):
         result = [None] * len(nodes)
@@ -4725,29 +4924,61 @@ class MultiGameBatchMCTS:
 
     def _get_legal_index_scratch(self, batch_size, max_legal_count, dtype=np.int64):
         dtype = np.dtype(dtype)
-        key = (int(batch_size), int(max_legal_count), dtype.str)
-        scratch = self._legal_index_scratch.get(key)
-        if scratch is None:
-            scratch = np.empty((batch_size, max_legal_count), dtype=dtype)
-            self._legal_index_scratch[key] = scratch
-        return scratch
+        batch_size = int(batch_size)
+        max_legal_count = int(max_legal_count)
+        if max_legal_count < 0 or max_legal_count > int(MAX_LEGAL_MOVES):
+            raise ValueError(
+                f"Legal-index width {max_legal_count} exceeds {MAX_LEGAL_MOVES}"
+            )
+        scratch = self._legal_index_scratch
+        required = batch_size * max_legal_count
+        maximum = int(self.eval_batch_size) * int(MAX_LEGAL_MOVES)
+        capacity = _scratch_capacity(
+            0 if scratch is None else scratch.size,
+            required,
+            maximum,
+            'legal-index scratch',
+        )
+        if scratch is None or scratch.dtype != dtype or scratch.size < capacity:
+            scratch = np.empty(capacity, dtype=dtype)
+            self._legal_index_scratch = scratch
+        return scratch[:required].reshape(batch_size, max_legal_count)
 
     def _get_legal_index_source_tensor(self, legal_index_matrix):
         if not self._use_pinned_staging:
             return torch.from_numpy(legal_index_matrix)
 
-        key = tuple(int(dim) for dim in legal_index_matrix.shape)
-        scratch = self._legal_index_tensor_scratch.get(key)
-        if scratch is None:
-            scratch = torch.empty(key, dtype=torch.long, pin_memory=True)
-            self._legal_index_tensor_scratch[key] = scratch
-        scratch.copy_(torch.from_numpy(legal_index_matrix))
-        return scratch
+        rows, columns = (int(dim) for dim in legal_index_matrix.shape)
+        scratch = self._legal_index_tensor_scratch
+        required = rows * columns
+        maximum = int(self.eval_batch_size) * int(MAX_LEGAL_MOVES)
+        capacity = _scratch_capacity(
+            0 if scratch is None else scratch.numel(),
+            required,
+            maximum,
+            'pinned legal-index scratch',
+        )
+        if scratch is None or scratch.numel() < capacity:
+            self._legal_index_tensor_scratch = torch.empty(
+                capacity,
+                dtype=torch.long,
+                pin_memory=True,
+            )
+            scratch = self._legal_index_tensor_scratch
+        view = scratch[:required].view(rows, columns)
+        view.copy_(torch.from_numpy(legal_index_matrix))
+        return view
 
     def _get_board_input_scratch(self, batch_size):
-        key = int(batch_size)
-        scratch = self._board_input_scratch.get(key)
-        if scratch is None:
+        batch_size = int(batch_size)
+        scratch = self._board_input_scratch
+        capacity = _scratch_capacity(
+            0 if scratch is None else scratch.shape[0],
+            batch_size,
+            int(self.eval_batch_size),
+            'board-input scratch',
+        )
+        if scratch is None or scratch.shape[0] < capacity:
             if self._use_pinned_staging:
                 torch_dtype = (
                     torch.float16
@@ -4755,29 +4986,31 @@ class MultiGameBatchMCTS:
                     else torch.float32
                 )
                 tensor_scratch = torch.empty(
-                    (batch_size, self._input_planes, 8, 8),
+                    (capacity, self._input_planes, 8, 8),
                     dtype=torch_dtype,
                     pin_memory=True,
                 )
-                self._board_input_tensor_scratch[key] = tensor_scratch
+                self._board_input_tensor_scratch = tensor_scratch
                 scratch = tensor_scratch.numpy()
             else:
                 scratch = np.empty(
-                    (batch_size, self._input_planes, 8, 8),
+                    (capacity, self._input_planes, 8, 8),
                     dtype=self.input_storage_dtype,
                 )
-            self._board_input_scratch[key] = scratch
-        return scratch
+            self._board_input_scratch = scratch
+        return scratch[:batch_size]
 
     def _get_board_input_source_tensor(self, boards_np):
         if not self._use_pinned_staging:
             return torch.from_numpy(boards_np)
 
-        key = int(boards_np.shape[0])
-        tensor_scratch = self._board_input_tensor_scratch.get(key)
-        if tensor_scratch is None:
-            raise RuntimeError(f"Missing pinned board input scratch for batch size {key}")
-        return tensor_scratch
+        batch_size = int(boards_np.shape[0])
+        tensor_scratch = self._board_input_tensor_scratch
+        if tensor_scratch is None or tensor_scratch.shape[0] < batch_size:
+            raise RuntimeError(
+                f"Missing pinned board input scratch for batch size {batch_size}"
+            )
+        return tensor_scratch[:batch_size]
 
     @staticmethod
     def _captured_piece_value(board, move):
@@ -4920,7 +5153,7 @@ class MultiGameBatchMCTS:
 
         return np.where(visited, qvalues, completion_value)
 
-    def _gumbel_normalized_completed_qvalues(self, node):
+    def _gumbel_normalized_completed_qvalues(self, node, *, target_only=False, evidence=None):
         """Return the cached, normalized completed-Q vector for one node.
 
         Real visits/value sums only change after an inference batch returns.
@@ -4929,7 +5162,8 @@ class MultiGameBatchMCTS:
         """
         edges = node.edges
         if (
-            edges.completed_q_cache_version == edges.stats_version
+            not target_only
+            and edges.completed_q_cache_version == edges.stats_version
             and edges.completed_q_cache.size == edges.base_priors.size
         ):
             return edges.completed_q_cache
@@ -4945,9 +5179,8 @@ class MultiGameBatchMCTS:
         raw_value = float(max(-1.0, min(1.0, raw_value)))
 
         completed = edges.completed_q_cache
-        if completed.size != child_count:
+        if target_only or completed.size != child_count:
             completed = np.empty(child_count, dtype=np.float64)
-            edges.completed_q_cache = completed
         self._native_mcts.completed_q(
             edges.visit_counts,
             edges.value_sums,
@@ -4956,8 +5189,15 @@ class MultiGameBatchMCTS:
             self.gumbel_use_mixed_value,
             self.gumbel_q_range_floor,
             completed,
+            q_confidence_visits=(
+                self.gumbel_target_q_confidence_visits if target_only else self.gumbel_q_confidence_visits
+            ),
+            evidence=evidence,
         )
         self._native_completed_q_calls += 1
+        if target_only:
+            # Never reuse training-only scores for selection or budget decisions.
+            return completed
         edges.completed_q_cache = completed
         edges.completed_q_cache_version = edges.stats_version
         return edges.completed_q_cache
@@ -4993,11 +5233,25 @@ class MultiGameBatchMCTS:
             self.gumbel_q_scale_visit_exponent,
         )
 
-    def _gumbel_improved_policy(self, node, scale_visit_counts=None):
+    @staticmethod
+    def _target_q_evidence(state):
+        """One row per edge: distinct fresh nodes, inherited visits, prefix N and sum."""
+        leaves = state.get('_adaptive_fresh_leaf_ids_by_edge')
+        if not leaves:
+            return None
+        exact = state['_adaptive_exact_leaf_ids_by_edge']
+        evidence = np.empty((len(leaves), 4), dtype=np.float64)
+        evidence[:, 0] = [len(nn) + len(terminal) for nn, terminal in zip(leaves, exact)]
+        evidence[:, 1] = state['initial_visits']
+        evidence[:, 2] = state.get('_target_prefix_visits', state['initial_visits'])
+        evidence[:, 3] = state.get('_target_prefix_sums', state['initial_value_sums'])
+        return evidence
+
+    def _gumbel_improved_policy(self, node, scale_visit_counts=None, *, target_only=False, evidence=None):
         """Policy target softmax(log prior + completed Q), without root Gumbel."""
         edges = node.edges
         edges.ensure_gumbel_workspace()
-        use_cache = scale_visit_counts is None
+        use_cache = scale_visit_counts is None and not target_only
         if (
             use_cache
             and edges.improved_policy_cache_version == edges.stats_version
@@ -5005,7 +5259,7 @@ class MultiGameBatchMCTS:
         ):
             return edges.improved_policy_cache
 
-        completed = self._gumbel_normalized_completed_qvalues(node)
+        completed = self._gumbel_normalized_completed_qvalues(node, target_only=target_only, evidence=evidence)
         if scale_visit_counts is None:
             max_visit = float(np.max(edges.visit_counts)) if edges.visit_counts.size else 0.0
         else:
@@ -5281,8 +5535,48 @@ class MultiGameBatchMCTS:
                 ))
         return summary
 
-    def _syzygy_root_result(self, root, board, position_counts, repetition_known):
-        """Return a safe root move when forced or locally provable by Syzygy.
+    @staticmethod
+    def _apply_mate_proof(root, mates, root_result, metadata):
+        """Keep measured visits and raw Gumbel scores, teach only proven wins."""
+        winner = metadata.get('selected_move_override')
+        selected = winner if winner in mates else mates[0]
+        root_result.setdefault(selected, 0.0)
+        target = {move: 1.0 / len(mates) for move in mates}
+        metadata.update(
+            mcts_selected_move=winner, selected_move_override=selected,
+            selected_move_decision_source='mate_in_one',
+            policy_target_proven=True, policy_weight=1.0,
+            selection_score_applies_to_selected_move=False,
+            root_value=1.0, policy_value=1.0, played_q=1.0, best_q=1.0,
+            policy_target_probs_override=target, policy_target_by_move=target,
+            policy_target_intervention_applied=False,
+            policy_target_removed_prior_mass=0.0,
+        )
+        metadata.setdefault('completed_q_by_move', {}).update(dict.fromkeys(mates, 1.0))
+        if root.expanded and root.edges is not None:
+            edges = root.edges
+            probs = np.array([target.get(m, 0.0) for m in edges.moves])
+            telemetry = _gumbel_policy_target_telemetry(
+                probs, edges.base_priors, edges.visit_counts, edges.value_sums,
+            )
+            if telemetry is not None:
+                metadata.update(telemetry)
+            prior_idx = int(np.argmax(edges.base_priors))
+            agree = edges.moves[prior_idx] in mates
+            n = int(edges.visit_counts[prior_idx])
+            delta = 0.0 if agree else (
+                float(np.clip(1.0 + edges.value_sums[prior_idx] / n, 0.0, 2.0))
+                if n else None
+            )
+            metadata.update(
+                best_q=1.0, policy_value=1.0,
+                selected_prior_agree=float(edges.moves[prior_idx] == selected),
+                prior_mcts_agree=float(agree), selected_q_delta=delta,
+                mcts_q_delta=delta, mcts_changed_to_lower_q=0.0 if delta is not None else None,
+            )
+
+    def _root_proof_result(self, root, board, position_counts, repetition_known, *, noisy):
+        """Check exact mates before any prior-based pruning or tablebase ranking.
 
         Tablebase values are side-to-move values. Root history matters because
         the tablebase does not know whether a child move itself claims a
@@ -5297,7 +5591,7 @@ class MultiGameBatchMCTS:
         )
         if not legal_moves:
             return None
-        root_key = _board_position_key(board)
+        root_key = root.get_position_key()
         root_occurrences = int((position_counts or {}).get(root_key, 0))
         # The caller owns claimable/forced root draws. Do not disguise one as
         # a forced move or tablebase result in this lightweight path.
@@ -5306,6 +5600,24 @@ class MultiGameBatchMCTS:
             or chess.is_insufficient_material(board)
             or (repetition_known and root_occurrences >= 3)
         ):
+            return None
+        if self.root_mate_check:
+            # One private board per root. Native legality includes discovered
+            # checks, castling, en passant and underpromotions.
+            probe = _copy_board_fast(board)
+            mates = []
+            for move in legal_moves:
+                probe.apply(move)
+                if probe in chess.CHECKMATE:
+                    mates.append(move)
+                probe.undo()
+            if mates:
+                return {
+                    'selected_move': mates[0], 'mating_moves': tuple(mates),
+                    'legal_moves': legal_moves, 'best_value': 1.0,
+                    'stop_reason': 'mate_in_one',
+                }
+        if noisy:
             return None
         if len(legal_moves) == 1:
             return {
@@ -5333,7 +5645,7 @@ class MultiGameBatchMCTS:
 
             # Checkmate takes precedence over both the 50-move claim and a
             # third-occurrence draw (the normal leaf evaluator does the same).
-            if chess.is_check(child_board) and not chess.legal_moves(child_board):
+            if not self.root_mate_check and child_board in chess.CHECKMATE:
                 immediate_mates.append(move)
                 values.append(1.0)
                 continue
@@ -5362,6 +5674,7 @@ class MultiGameBatchMCTS:
         if immediate_mates:
             return {
                 'selected_move': immediate_mates[0],
+                'mating_moves': tuple(immediate_mates),
                 'legal_moves': legal_moves,
                 'root_values': None,
                 'best_value': 1.0,
@@ -5450,6 +5763,7 @@ class MultiGameBatchMCTS:
         time_limit_seconds=None,
         budget_mode=None,
         include_diagnostics=True,
+        simulation_deadline=None,
     ):
         """
         Run MCTS for multiple games and batch leaf evaluations across games.
@@ -5520,6 +5834,7 @@ class MultiGameBatchMCTS:
                     'Remote MCTS inference generation is unavailable or changing; '
                     'wait for model loading to finish before searching.'
                 )
+        self._calibrate_wdl_scale(evaluation_generation)
         game_count = len(game_states)
         boards = [None] * game_count
         roots = [None] * game_count
@@ -5668,29 +5983,25 @@ class MultiGameBatchMCTS:
         if profile_timing:
             self._profile_add('search_root_setup_time', perf_counter() - root_setup_t0)
 
-        # Exact tablebase ranking may replace the final move in deterministic
-        # play. Lightweight callers can skip the search entirely; diagnostic
-        # callers still run it and retain their policy/value targets. Self-play
-        # noise always follows the ordinary Gumbel path.
+        # Lightweight play can skip solved roots. Diagnostic callers keep
+        # real search statistics and receive exact mate labels separately.
         root_shortcuts = [None] * game_count
         root_proofs = [None] * game_count
-        if not add_root_noise and return_search_metadata:
+        if return_search_metadata and (self.root_mate_check or not add_root_noise):
             for idx, board in enumerate(boards):
-                root_result = self._syzygy_root_result(
+                root_result = self._root_proof_result(
                     roots[idx],
                     board,
                     root_position_counts[idx],
                     root_repetition_known[idx],
+                    noisy=add_root_noise,
                 )
                 if root_result is None:
                     continue
-                if root_result['stop_reason'] == 'forced_move':
-                    if not include_diagnostics:
-                        root_shortcuts[idx] = root_result
-                else:
+                if not include_diagnostics:
+                    root_shortcuts[idx] = root_result
+                elif root_result['stop_reason'] != 'forced_move':
                     root_proofs[idx] = root_result
-                    if not include_diagnostics:
-                        root_shortcuts[idx] = root_result
 
         time_budget_active = effective_budget_mode == 'time'
         search_efficiency_feedback_requested = bool(
@@ -5754,6 +6065,7 @@ class MultiGameBatchMCTS:
                 q_scale_visit_knee=self.gumbel_q_scale_visit_knee,
                 q_scale_visit_exponent=self.gumbel_q_scale_visit_exponent,
                 q_range_floor=self.gumbel_q_range_floor,
+                q_confidence_visits=self.gumbel_q_confidence_visits,
                 use_mixed_value=self.gumbel_use_mixed_value,
             )
             self._native_forest = native_forest
@@ -5884,7 +6196,11 @@ class MultiGameBatchMCTS:
                 # A selected batch is always fully evaluated and backed up.
                 # The soft deadline is observed before starting the next batch,
                 # so neither native nor Python virtual losses can be stranded.
-                if deadline is not None and perf_counter() >= deadline:
+                if (deadline is not None and perf_counter() >= deadline) or (
+                    root_selection_states is not None
+                    and simulation_deadline is not None
+                    and perf_counter() >= simulation_deadline
+                ):
                     break
                 # Keep decisions in coarse batches. This preserves central GPU
                 # batching even though roots receive different total budgets.
@@ -6335,18 +6651,17 @@ class MultiGameBatchMCTS:
                     initial_root_visits[idx],
                     quality=tree_reuse_quality[idx]['quality'],
                 )
+        # Solved roots consume no simulations in either budget mode, even
+        # under the standard (single-pass) schedule or with a reused tree.
         action_budgets = [
-            (
-                0
-                if root_shortcuts[idx] is not None
-                else max(1, int(simulation_budgets[idx]))
-            )
-            if time_budget_active
-            else max(
-                0,
-                int(simulation_budgets[idx])
-                - int(setup_visits[idx])
-                - int(inherited_visit_credits[idx]),
+            0 if root_shortcuts[idx] is not None else (
+                max(1, int(simulation_budgets[idx]))
+                if time_budget_active else max(
+                    0,
+                    int(simulation_budgets[idx])
+                    - int(setup_visits[idx])
+                    - int(inherited_visit_credits[idx]),
+                )
             )
             for idx in range(game_count)
         ]
@@ -6757,6 +7072,10 @@ class MultiGameBatchMCTS:
                         - np.asarray(state['initial_visits'], dtype=np.float64),
                     )
 
+                if (self.gumbel_target_q_evidence and include_diagnostics
+                        and '_target_prefix_visits' not in state):
+                    state['_target_prefix_visits'] = root.edges.visit_counts.copy()
+                    state['_target_prefix_sums'] = root.edges.value_sums.copy()
                 final_counts = _gumbel_final_visit_counts(root, state)
                 eligible, _ = _gumbel_final_action_eligibility(final_counts)
                 if int(eligible.sum()) < 2:
@@ -6812,6 +7131,11 @@ class MultiGameBatchMCTS:
                 visited = fresh_visits > 0.0
                 fresh_q[visited] = -fresh_sums[visited] / fresh_visits[visited]
                 q_gap = float(fresh_q[int(winner)] - fresh_q[challenger])
+                # The stop/transfer gate must not inherit confidence from
+                # old visits. Bound its evidence by the less sampled finalist.
+                if self.gumbel_q_confidence_visits > 0.0:
+                    support = min(fresh_visits[int(winner)], fresh_visits[challenger])
+                    q_gap *= float(support / (support + self.gumbel_q_confidence_visits))
                 state['_adaptive_q_gap'] = q_gap
                 leaf_ids = state.get('_adaptive_fresh_leaf_ids_by_edge', ())
                 winner_leaf_count = (
@@ -7534,6 +7858,8 @@ class MultiGameBatchMCTS:
             feedback_state = gumbel_root_states[idx]
             basic_metadata = {
                 'mcts_algorithm': self.mcts_algorithm,
+                'gumbel_q_confidence_visits': self.gumbel_q_confidence_visits,
+                'gumbel_target_q_confidence_visits': self.gumbel_target_q_confidence_visits,
                 'simulations_used': int(fresh_used + inherited_visit_credits[idx]),
                 'fresh_simulations_used': int(fresh_used),
                 'actual_fresh_simulations': int(fresh_used),
@@ -7818,7 +8144,12 @@ class MultiGameBatchMCTS:
                 basic_metadata['selected_move_decision_source'] = (
                     'syzygy_root' if shortcut['best_value'] is not None else 'forced_move'
                 )
-                if shortcut['best_value'] is not None:
+                if shortcut.get('mating_moves'):
+                    self._apply_mate_proof(
+                        root, shortcut['mating_moves'], root_result, basic_metadata,
+                    )
+                    basic_metadata.pop('mcts_selected_move', None)
+                elif shortcut['best_value'] is not None:
                     basic_metadata['syzygy_root_value'] = shortcut['best_value']
                 result.append(root_result)
                 search_metadata.append(basic_metadata)
@@ -7975,7 +8306,18 @@ class MultiGameBatchMCTS:
                         gumbel_state,
                     ),
                 )
-                policy_target_probs = self._gumbel_policy_target(improved)
+                target_policy = improved
+                evidence = None
+                if (self.gumbel_target_q_evidence and self.gumbel_target_q_confidence_visits > 0
+                        and dynamic_budget_feedback_active and metadata.get('nn_provenance_complete')):
+                    evidence = self._target_q_evidence(gumbel_state)
+                metadata['gumbel_target_q_evidence_applied'] = evidence is not None
+                if evidence is not None or self.gumbel_target_q_confidence_visits != self.gumbel_q_confidence_visits:
+                    target_policy = self._gumbel_improved_policy(
+                        root, scale_visit_counts=self._gumbel_root_q_scale_visit_counts(root, gumbel_state),
+                        target_only=True, evidence=evidence,
+                    )
+                policy_target_probs = self._gumbel_policy_target(target_policy)
                 stable_idx = gumbel_state.get('_stable_selected_idx')
                 use_stable = bool(
                     time_budget_active
@@ -8084,6 +8426,7 @@ class MultiGameBatchMCTS:
                     self.gumbel_scale if add_root_noise else self.gumbel_eval_scale
                 )
                 metadata['gumbel_q_range_floor'] = float(self.gumbel_q_range_floor)
+                metadata['gumbel_wdl_scale_std'] = self._wdl_scale_std
                 metadata['gumbel_q_scale_visit_knee'] = float(
                     self.gumbel_q_scale_visit_knee
                 )
@@ -8192,7 +8535,9 @@ class MultiGameBatchMCTS:
             elif fresh_visits:
                 metadata['policy_visit_counts_override'] = fresh_visits
             proof = root_proofs[idx]
-            if proof is not None:
+            if proof is not None and proof.get('mating_moves'):
+                self._apply_mate_proof(root, proof['mating_moves'], root_result, metadata)
+            elif proof is not None:
                 metadata['mcts_selected_move'] = metadata.get(
                     'selected_move_override'
                 )
@@ -8302,27 +8647,26 @@ class MultiGameBatchMCTS:
         # The same leaf can appear multiple times in one batch.
         # Evaluate each unique node once and fan-out value to duplicates.
         dedup_t0 = perf_counter() if profile_timing else None
-        node_occurrences = {}
+        first_game = {}
+        other_games = set()
         unique_entries = []
-        for idx, node in enumerate(nodes):
+        for node, gi in zip(nodes, game_indices):
             node_id = id(node)
-            if node_id not in node_occurrences:
-                node_occurrences[node_id] = [idx]
-                unique_entries.append((node, game_indices[idx]))
-            else:
-                node_occurrences[node_id].append(idx)
-        if adaptive_stats is not None:
-            seen_root_nodes = set()
-            for node, gi in zip(nodes, game_indices):
-                key = (int(gi), id(node))
-                if key in seen_root_nodes:
-                    stats = adaptive_stats[int(gi)]
-                    if stats is not None:
-                        stats['mcts_duplicate_leaf_selections'] += 1
-                else:
-                    seen_root_nodes.add(key)
+            if node_id not in first_game:
+                first_game[node_id] = gi
+                unique_entries.append((node, gi))
+            elif adaptive_stats is not None:
+                # Deduplicate NN work globally, but count repeat selections
+                # within each game even when callers share a node.
+                if gi != first_game[node_id]:
+                    key = (int(gi), node_id)
+                    if key not in other_games:
+                        other_games.add(key)
+                        continue
+                stats = adaptive_stats[int(gi)]
+                if stats is not None:
+                    stats['mcts_duplicate_leaf_selections'] += 1
         node_sources = {} if evaluation_trace is not None else None
-        inherited_node_ids = set()
         if profile_timing:
             self._profile_add('batch_expand_dedup_terminal_time', perf_counter() - dedup_t0)
 
@@ -8334,8 +8678,12 @@ class MultiGameBatchMCTS:
         legal_counts = []
         max_legal_count = 0
         for node, gi in unique_entries:
-            if node.raw_value is not None or node.expanded:
-                inherited_node_ids.add(id(node))
+            if adaptive_stats is not None and (node.raw_value is not None or node.expanded):
+                stats = adaptive_stats[int(gi)]
+                if stats is not None:
+                    stats['inherited_leaf_evaluations'] += 1
+                    if node_sources is not None:
+                        node_sources[id(node)] = 'inherited'
             # A promoted root still needs children/visits so callers can choose
             # a move. Reuse exact terminal values only while the node is a
             # simulated descendant.
@@ -8346,7 +8694,6 @@ class MultiGameBatchMCTS:
             board = node.board
             self._profile_sample_finish('board_materialize', board_t0, board_scale)
             terminal_t0, terminal_scale = self._profile_sample_begin('terminal_checks')
-            is_check = chess.is_check(board)
             is_path_draw = _is_search_path_draw_candidate(
                 node,
                 board,
@@ -8355,7 +8702,7 @@ class MultiGameBatchMCTS:
             self._profile_sample_finish('terminal_checks', terminal_t0, terminal_scale)
             # A non-check draw cannot be checkmate, so avoid generating and
             # encoding legal moves for a leaf whose value is already known.
-            if is_path_draw and not is_check:
+            if is_path_draw and not chess.is_check(board):
                 terminal_values[id(node)] = 0.0
                 continue
 
@@ -8366,7 +8713,7 @@ class MultiGameBatchMCTS:
             self._profile_sample_finish('batch_expand_legal_moves', legal_t0, legal_scale)
             legal_count = len(legal_moves)
             if legal_count <= 0:
-                node.terminal_value = -1.0 if is_check else 0.0
+                node.terminal_value = -1.0 if is_path_draw or chess.is_check(board) else 0.0
                 terminal_values[id(node)] = node.terminal_value
                 continue
             if is_path_draw:
@@ -8402,23 +8749,14 @@ class MultiGameBatchMCTS:
                     'batch_expand_move_index_time',
                     perf_counter() - index_t0,
                 )
-        values_by_node_id = {}
-
         if adaptive_stats is not None:
-            for node, gi in unique_entries:
-                stats = adaptive_stats[int(gi)]
-                if stats is not None and id(node) in inherited_node_ids:
-                    stats['inherited_leaf_evaluations'] += 1
-                    if node_sources is not None:
-                        node_sources[id(node)] = 'inherited'
-            for node, gi in unique_entries:
-                node_id = id(node)
-                if node_id in terminal_values:
-                    stats = adaptive_stats[int(gi)]
-                    if stats is not None:
-                        stats['exact_leaf_evaluations'] += 1
-                    if node_sources is not None:
-                        node_sources[node_id] = 'exact_terminal'
+            for node_id in terminal_values:
+                stats = adaptive_stats[int(first_game[node_id])]
+                if stats is not None:
+                    stats['exact_leaf_evaluations'] += 1
+                if node_sources is not None:
+                    node_sources[node_id] = 'exact_terminal'
+        values_by_node_id = terminal_values
 
         if non_terminal_nodes:
             batch_n = len(non_terminal_nodes)
@@ -8465,7 +8803,15 @@ class MultiGameBatchMCTS:
                     else self._get_board_input_scratch(batch_n)
                 )
                 tensor_pack_t0 = perf_counter() if profile_timing else None
-                if self._native_input_planes_enabled:
+                if self._path_dependent_repetition:
+                    self._pack_current_v10_tensors_native(
+                        non_terminal_nodes,
+                        non_terminal_game_indices,
+                        root_position_counts,
+                        root_repetition_known,
+                        boards_np[:, self._history_planes:, :, :],
+                    )
+                else:
                     self._pack_current_tensors_native(
                         non_terminal_nodes,
                         boards_np[:, self._history_planes:, :, :],
@@ -8479,22 +8825,6 @@ class MultiGameBatchMCTS:
                         root_repetition_known,
                         boards_np[:, :self._history_planes, :, :],
                     )
-                for row_idx, (node, gi) in enumerate(zip(non_terminal_nodes, non_terminal_game_indices)):
-                    if not self._native_input_planes_enabled:
-                        repetition_count = (
-                            _repetition_count_before_node(
-                                node,
-                                root_position_counts[gi],
-                                root_repetition_known[gi],
-                            )
-                            if self._path_dependent_repetition
-                            else None
-                        )
-                        self._current_tensor_for_node(
-                            node,
-                            out=boards_np[row_idx, self._history_planes:, :, :],
-                            repetition_count=repetition_count,
-                        )
                 if profile_timing:
                     self._profile_add(
                         'batch_expand_tensor_pack_time',
@@ -8617,6 +8947,10 @@ class MultiGameBatchMCTS:
                             h2d_legal_start.record()
                         legal_index_tensor = self._get_legal_index_source_tensor(legal_index_matrix).to(
                             self.device,
+                            # A central batch can return the full policy when a
+                            # concurrent request asks for WDL without legal moves.
+                            # Transport indices are int16, torch.gather needs long.
+                            dtype=torch.long,
                             non_blocking=True,
                         )
                         if h2d_legal_end is not None:
@@ -8918,11 +9252,7 @@ class MultiGameBatchMCTS:
                 self._profile_add('batch_expand_cpu_policy_time', perf_counter() - cpu_policy_t0)
 
         fanout_t0 = perf_counter() if profile_timing else None
-        all_values = [0.0] * len(nodes)
-        for node_id, indices in node_occurrences.items():
-            value = values_by_node_id.get(node_id, terminal_values.get(node_id, 0.0))
-            for idx in indices:
-                all_values[idx] = value
+        all_values = [values_by_node_id[id(node)] for node in nodes]
         if profile_timing:
             self._profile_add('batch_expand_value_fanout_time', perf_counter() - fanout_t0)
 

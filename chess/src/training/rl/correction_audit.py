@@ -7,7 +7,7 @@ from typing import Iterable
 
 import torch
 
-from .batch import ReplayBatch
+from .batch import ReplayBatch, replay_fullmove_indices
 
 
 CORRECTION_AUDIT_MAX_ROWS = 2048
@@ -28,6 +28,14 @@ class CorrectionAuditSnapshot:
     phase: torch.Tensor
     search_q_delta: torch.Tensor | None = None
     target_entropy: torch.Tensor | None = None
+    bn_top1: torch.Tensor | None = None
+    bn_target_probability: torch.Tensor | None = None
+    bn_target_kl: torch.Tensor | None = None
+    bn_target_entropy: torch.Tensor | None = None
+    bn_value_wdl_ce: torch.Tensor | None = None
+    bn_value_brier: torch.Tensor | None = None
+    bn_value_mae: torch.Tensor | None = None
+    bn_root_q_error: torch.Tensor | None = None
 
     @property
     def rows(self) -> int:
@@ -40,7 +48,40 @@ def freeze_replay_batch(batch: Iterable[torch.Tensor]) -> tuple[torch.Tensor, ..
     return tuple(tensor.detach().cpu().clone() for tensor in batch)
 
 
-def _model_outputs(model, boards: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+def _training_aux_owner(model):
+    owner = model
+    seen = set()
+    while owner is not None and id(owner) not in seen:
+        seen.add(id(owner))
+        nested = getattr(owner, "_orig_mod", None)
+        if nested is None:
+            nested = getattr(owner, "module", None)
+        if nested is None or nested is owner:
+            break
+        owner = nested
+    return owner
+
+
+def _model_outputs(
+    model, boards: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    owner = _training_aux_owner(model)
+    if bool(getattr(owner, "supports_training_aux", False)):
+        outputs = model(
+            boards,
+            apply_log_softmax=False,
+            return_moves_left=True,
+            return_search_aux=True,
+            return_training_aux=True,
+            dropout_profile="rl",
+            include_soft_policy=False,
+        )
+        main_policy, main_value, _, _ = outputs["main"]
+        bn_outputs = outputs.get("bn")
+        if bn_outputs is None:
+            return main_policy, main_value, None, None
+        bn_policy, bn_value, _, _ = bn_outputs
+        return main_policy, main_value, bn_policy, bn_value
     output = model(
         boards,
         apply_log_softmax=False,
@@ -49,8 +90,8 @@ def _model_outputs(model, boards: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     )
     if isinstance(output, (tuple, list)):
         value = output[1] if len(output) > 1 else None
-        return output[0], value
-    return output, None
+        return output[0], value, None, None
+    return output, None, None, None
 
 
 def evaluate_correction_cohort(
@@ -60,6 +101,7 @@ def evaluate_correction_cohort(
     *,
     use_amp: bool,
     use_bfloat16: bool,
+    use_batch_stats_for_bn: bool = True,
     batch_size: int = CORRECTION_AUDIT_BATCH_SIZE,
     value_phase_opening_max: int = 12,
     value_phase_endgame_min: int = 40,
@@ -75,6 +117,7 @@ def evaluate_correction_cohort(
     policy_values = replay_batch.policy_values
     policy_mask = replay_batch.policy_mask
     value_targets = replay_batch.value_targets
+    game_ply_indices = replay_batch.game_ply_indices
     legal_indices = replay_batch.legal_indices
     legal_mask = replay_batch.legal_mask
     root_q_targets = replay_batch.root_q_targets
@@ -94,11 +137,17 @@ def evaluate_correction_cohort(
     chunk_size = max(1, int(batch_size))
     amp_enabled = bool(use_amp and device.type == "cuda")
     amp_dtype = torch.bfloat16 if use_bfloat16 else torch.float16
+    input_dtype = boards.dtype if amp_enabled else next(model.parameters(), boards).dtype
     # The learner may deliberately keep some submodules (for example a frozen
     # BatchNorm layer) in eval mode while the rest of the model trains. A single
     # root-level flag cannot restore that mixed state.
     module_modes = tuple((module, bool(module.training)) for module in model.modules())
     model.eval()
+    owner = _training_aux_owner(model)
+    has_training_aux = bool(getattr(owner, "supports_training_aux", False))
+    old_dropout_profiles = getattr(owner, "dropout_profiles", None)
+    trunk_bn = getattr(owner, "training_trunk_bn", None)
+    old_bn_tracking = getattr(trunk_bn, "track_running_stats", None)
 
     top1_parts = []
     probability_parts = []
@@ -110,12 +159,42 @@ def evaluate_correction_cohort(
     phase_parts = []
     search_q_delta_parts = []
     target_entropy_parts = []
+    bn_top1_parts = []
+    bn_probability_parts = []
+    bn_target_kl_parts = []
+    bn_target_entropy_parts = []
+    bn_value_wdl_ce_parts = []
+    bn_value_brier_parts = []
+    bn_value_mae_parts = []
+    bn_root_q_error_parts = []
     try:
+        if has_training_aux:
+            # V10 exposes the One-BN head only through its training auxiliary
+            # forward. Disable DropPath and head dropout. When the learner uses
+            # batch statistics, measure BN on the same frozen chunks before
+            # and after without updating the running calibration.
+            model.train(True)
+            for module in model.modules():
+                if module is not model:
+                    module.training = False
+            owner.training = True
+            if old_bn_tracking is not None and use_batch_stats_for_bn:
+                trunk_bn.training = True
+                trunk_bn.track_running_stats = False
+            if isinstance(old_dropout_profiles, dict):
+                owner.dropout_profiles = {
+                    key: {
+                        name: 0.0
+                        for name in value
+                    } if isinstance(value, dict) else value
+                    for key, value in old_dropout_profiles.items()
+                }
         with torch.inference_mode():
             for start in range(0, row_count, chunk_size):
                 end = min(row_count, start + chunk_size)
                 board_chunk = boards[start:end].to(
                     device,
+                    dtype=input_dtype,
                     memory_format=torch.channels_last,
                     non_blocking=True,
                 )
@@ -132,16 +211,32 @@ def evaluate_correction_cohort(
                 search_visits_chunk = search_visits[start:end].to(
                     device, non_blocking=True
                 ).float().view(-1)
+                value_weights = replay_batch.value_sample_weights[start:end].to(
+                    device, non_blocking=True
+                ).float().reshape(-1)
+                proven = replay_batch.policy_target_proven[
+                    start:end
+                ].to(device, non_blocking=True).bool().reshape(-1)
+                has_root_q = (
+                    (proven | (torch.isfinite(search_visits_chunk) & (search_visits_chunk > 0)))
+                    & torch.isfinite(value_weights) & (value_weights > 0)
+                )
 
                 with torch.amp.autocast(
                     "cuda",
                     enabled=amp_enabled,
                     dtype=amp_dtype,
                 ):
-                    policy_logits, value_logits = _model_outputs(model, board_chunk)
+                    policy_logits, value_logits, bn_policy_logits, bn_value_logits = _model_outputs(
+                        model, board_chunk
+                    )
                     policy_logits = policy_logits.float()
                     if value_logits is not None:
                         value_logits = value_logits.float()
+                    if bn_policy_logits is not None:
+                        bn_policy_logits = bn_policy_logits.float()
+                    if bn_value_logits is not None:
+                        bn_value_logits = bn_value_logits.float()
 
                 policy_size = int(policy_logits.shape[1])
                 valid_policy = (
@@ -202,6 +297,7 @@ def evaluate_correction_cohort(
                     legal_targets * (safe_target_logs - legal_log_probs)
                 ).sum(dim=1)
                 target_entropy = -(legal_targets * safe_target_logs).sum(dim=1)
+                valid_value_target = torch.isfinite(value_target_chunk)
                 if (
                     value_logits is not None
                     and value_logits.ndim == 2
@@ -223,6 +319,9 @@ def evaluate_correction_cohort(
                     )
                     value_log_probs = torch.log_softmax(value_logits, dim=1)
                     value_probs = torch.softmax(value_logits, dim=1)
+                    safe_target_class = torch.where(
+                        valid_value_target, target_class, torch.zeros_like(target_class)
+                    )
                     value_wdl_ce = -torch.gather(
                         value_log_probs, 1, target_class.unsqueeze(1)
                     ).squeeze(1)
@@ -233,9 +332,21 @@ def evaluate_correction_cohort(
                     value_scalar = value_probs[:, 0] - value_probs[:, 2]
                     value_mae = torch.abs(value_scalar - target_scalar)
                     root_q_error = torch.where(
-                        torch.isfinite(root_q_chunk) & (search_visits_chunk > 0.0),
+                        torch.isfinite(root_q_chunk) & has_root_q,
                         value_scalar - torch.clamp(root_q_chunk, -1.0, 1.0),
                         torch.full_like(value_scalar, float("nan")),
+                    )
+                    value_wdl_ce = torch.where(
+                        valid_value_target, value_wdl_ce,
+                        torch.full_like(value_wdl_ce, float("nan")),
+                    )
+                    value_brier = torch.where(
+                        valid_value_target, value_brier,
+                        torch.full_like(value_brier, float("nan")),
+                    )
+                    value_mae = torch.where(
+                        valid_value_target, value_mae,
+                        torch.full_like(value_mae, float("nan")),
                     )
                 else:
                     value_wdl_ce = torch.full(
@@ -244,29 +355,91 @@ def evaluate_correction_cohort(
                     value_brier = torch.full_like(value_wdl_ce, float("nan"))
                     value_mae = torch.full_like(value_wdl_ce, float("nan"))
                     root_q_error = torch.full_like(value_wdl_ce, float("nan"))
-                if board_chunk.dim() >= 4 and board_chunk.size(1) > 15:
-                    fullmoves = torch.clamp(
-                        torch.round(board_chunk[:, 15, 0, 0].float() * 100.0),
-                        min=1.0,
+                if bn_policy_logits is not None:
+                    bn_legal_logits = torch.gather(
+                        bn_policy_logits, 1, safe_legal_indices
+                    ).masked_fill(~valid_legal, -torch.inf)
+                    bn_legal_log_probs = torch.log_softmax(bn_legal_logits, dim=1)
+                    bn_legal_log_probs = torch.where(
+                        valid_legal, bn_legal_log_probs,
+                        torch.zeros_like(bn_legal_log_probs),
                     )
-                    phase = torch.where(
-                        fullmoves <= float(value_phase_opening_max),
-                        torch.zeros_like(fullmoves, dtype=torch.int8),
-                        torch.where(
-                            fullmoves >= float(value_phase_endgame_min),
-                            torch.full_like(fullmoves, 2, dtype=torch.int8),
-                            torch.ones_like(fullmoves, dtype=torch.int8),
-                        ),
+                    bn_target_kl = (
+                        legal_targets * (safe_target_logs - bn_legal_log_probs)
+                    ).sum(dim=1)
+                    bn_target_entropy = target_entropy
+                    bn_predicted_slots = bn_legal_logits.argmax(dim=1, keepdim=True)
+                    bn_predicted_moves = torch.gather(
+                        safe_legal_indices, 1, bn_predicted_slots
+                    ).squeeze(1)
+                    bn_target_probability = None
+                else:
+                    bn_target_kl = bn_target_entropy = bn_predicted_moves = bn_target_probability = None
+                if bn_value_logits is not None and bn_value_logits.ndim == 2 and int(bn_value_logits.shape[1]) == 3:
+                    bn_value_log_probs = torch.log_softmax(bn_value_logits, dim=1)
+                    bn_value_probs = torch.softmax(bn_value_logits, dim=1)
+                    bn_value_wdl_ce = -torch.gather(
+                        bn_value_log_probs, 1, safe_target_class.unsqueeze(1)
+                    ).squeeze(1)
+                    bn_value_target_wdl = torch.nn.functional.one_hot(
+                        safe_target_class, num_classes=3
+                    ).float()
+                    bn_value_brier = torch.square(
+                        bn_value_probs - bn_value_target_wdl
+                    ).sum(dim=1)
+                    bn_value_scalar = bn_value_probs[:, 0] - bn_value_probs[:, 2]
+                    bn_value_mae = torch.abs(bn_value_scalar - target_scalar)
+                    bn_root_q_error = torch.where(
+                        torch.isfinite(root_q_chunk) & has_root_q,
+                        bn_value_scalar - torch.clamp(root_q_chunk, -1.0, 1.0),
+                        torch.full_like(bn_value_scalar, float("nan")),
+                    )
+                    invalid_value = torch.full_like(
+                        bn_value_wdl_ce, float("nan")
+                    )
+                    bn_value_wdl_ce = torch.where(
+                        valid_value_target, bn_value_wdl_ce, invalid_value
+                    )
+                    bn_value_brier = torch.where(
+                        valid_value_target, bn_value_brier, invalid_value
+                    )
+                    bn_value_mae = torch.where(
+                        valid_value_target, bn_value_mae, invalid_value
                     )
                 else:
-                    phase = torch.full(
-                        (end - start,), -1, dtype=torch.int8, device=device
-                    )
+                    bn_value_wdl_ce = bn_value_brier = bn_value_mae = bn_root_q_error = None
+                input_encoder_id = (
+                    getattr(model, "input_encoder_id", None)
+                    or (getattr(model, "model_spec", {}) or {}).get("input_spec", {}).get("encoder_id")
+                )
+                fullmoves = replay_fullmove_indices(
+                    board_chunk,
+                    game_ply_indices[start:end],
+                    input_encoder_id,
+                )
+                phase = torch.full(
+                    (end - start,), -1, dtype=torch.int8, device=device
+                )
+                if fullmoves is not None:
+                    valid_phase = torch.isfinite(fullmoves)
+                    phase[valid_phase & (fullmoves <= float(value_phase_opening_max))] = 0
+                    phase[valid_phase & (fullmoves >= float(value_phase_endgame_min))] = 2
+                    phase[
+                        valid_phase
+                        & (fullmoves > float(value_phase_opening_max))
+                        & (fullmoves < float(value_phase_endgame_min))
+                    ] = 1
                 target_legal_matches = (
                     valid_legal & (safe_legal_indices == target_moves.unsqueeze(1))
                 )
                 target_is_legal = target_legal_matches.any(dim=1)
-                valid_rows = valid_policy.any(dim=1) & valid_legal.any(dim=1) & target_is_legal
+                valid_rows = (
+                    valid_policy.any(dim=1)
+                    & valid_legal.any(dim=1)
+                    & target_is_legal
+                    & torch.isfinite(legal_targets).all(dim=1)
+                    & (legal_targets.sum(dim=1) > 0.0)
+                )
                 if not bool(valid_rows.any()):
                     continue
 
@@ -279,6 +452,10 @@ def evaluate_correction_cohort(
                 target_legal_slots = target_legal_matches.to(torch.int64).argmax(
                     dim=1, keepdim=True
                 )
+                if bn_policy_logits is not None:
+                    bn_target_probability = torch.exp(torch.gather(
+                        bn_legal_log_probs, 1, target_legal_slots
+                    ).squeeze(1))
                 target_probabilities = torch.exp(
                     torch.gather(legal_log_probs, 1, target_legal_slots).squeeze(1)
                 )
@@ -292,12 +469,26 @@ def evaluate_correction_cohort(
                 phase_parts.append(phase[valid_rows].cpu())
                 search_q_delta_parts.append(search_q_delta_chunk[valid_rows].cpu())
                 target_entropy_parts.append(target_entropy[valid_rows].cpu())
+                if bn_predicted_moves is not None:
+                    bn_top1_parts.append((bn_predicted_moves == target_moves)[valid_rows].cpu())
+                    bn_probability_parts.append(bn_target_probability[valid_rows].cpu())
+                    bn_target_kl_parts.append(bn_target_kl[valid_rows].cpu())
+                    bn_target_entropy_parts.append(bn_target_entropy[valid_rows].cpu())
+                if bn_value_wdl_ce is not None:
+                    bn_value_wdl_ce_parts.append(bn_value_wdl_ce[valid_rows].cpu())
+                    bn_value_brier_parts.append(bn_value_brier[valid_rows].cpu())
+                    bn_value_mae_parts.append(bn_value_mae[valid_rows].cpu())
+                    bn_root_q_error_parts.append(bn_root_q_error[valid_rows].cpu())
     finally:
         # Restore the root through its public mode transition so architectures
         # with eval-time reparameterization can restore their training graph.
         model.train(module_modes[0][1])
         for module, was_training in module_modes[1:]:
             module.training = was_training
+        if has_training_aux and old_dropout_profiles is not None:
+            owner.dropout_profiles = old_dropout_profiles
+        if old_bn_tracking is not None:
+            trunk_bn.track_running_stats = old_bn_tracking
 
     if not top1_parts:
         empty_bool = torch.empty(0, dtype=torch.bool)
@@ -318,19 +509,40 @@ def evaluate_correction_cohort(
         torch.cat(phase_parts),
         torch.cat(search_q_delta_parts),
         torch.cat(target_entropy_parts),
+        torch.cat(bn_top1_parts) if bn_top1_parts else None,
+        torch.cat(bn_probability_parts) if bn_probability_parts else None,
+        torch.cat(bn_target_kl_parts) if bn_target_kl_parts else None,
+        torch.cat(bn_target_entropy_parts) if bn_target_entropy_parts else None,
+        torch.cat(bn_value_wdl_ce_parts) if bn_value_wdl_ce_parts else None,
+        torch.cat(bn_value_brier_parts) if bn_value_brier_parts else None,
+        torch.cat(bn_value_mae_parts) if bn_value_mae_parts else None,
+        torch.cat(bn_root_q_error_parts) if bn_root_q_error_parts else None,
     )
+
+
+def _finite_mean(tensor: torch.Tensor | None) -> float:
+    if tensor is None:
+        return float("nan")
+    finite = tensor[torch.isfinite(tensor)]
+    return float(finite.float().mean().item()) if finite.numel() else float("nan")
 
 
 def holdout_metrics(
     before: CorrectionAuditSnapshot | None,
     after: CorrectionAuditSnapshot | None,
+    *, noncorrection_mask=None,
 ) -> dict[str, float | int]:
     """Measure generalization on fresh positions excluded from optimizer replay."""
     metrics: dict[str, float | int] = {
         "holdout_rows": 0,
+        "holdout_noncorrection_rows": 0,
+        "holdout_noncorrection_kl_reduction": float("nan"),
         "holdout_policy_kl_before": float("nan"),
         "holdout_policy_kl_after": float("nan"),
         "holdout_policy_kl_reduction": float("nan"),
+        "holdout_policy_kl_bn_before": float("nan"),
+        "holdout_policy_kl_bn_after": float("nan"),
+        "holdout_policy_kl_bn_reduction": float("nan"),
         "holdout_value_wdl_ce_before": float("nan"),
         "holdout_value_wdl_ce_after": float("nan"),
         "holdout_value_wdl_ce_reduction": float("nan"),
@@ -343,31 +555,61 @@ def holdout_metrics(
         "holdout_root_q_mae_before": float("nan"),
         "holdout_root_q_mae_after": float("nan"),
         "holdout_root_q_mae_reduction": float("nan"),
+        "holdout_value_wdl_ce_bn_before": float("nan"),
+        "holdout_value_wdl_ce_bn_after": float("nan"),
+        "holdout_value_wdl_ce_bn_reduction": float("nan"),
+        "holdout_value_brier_bn_before": float("nan"),
+        "holdout_value_brier_bn_after": float("nan"),
+        "holdout_value_brier_bn_reduction": float("nan"),
+        "holdout_value_mae_bn_before": float("nan"),
+        "holdout_value_mae_bn_after": float("nan"),
+        "holdout_value_mae_bn_reduction": float("nan"),
+        "holdout_root_q_mae_bn_before": float("nan"),
+        "holdout_root_q_mae_bn_after": float("nan"),
+        "holdout_root_q_mae_bn_reduction": float("nan"),
     }
     for phase_name in ("opening", "middlegame", "endgame"):
         metrics[f"holdout_root_q_mae_{phase_name}_reduction"] = float("nan")
     if before is None or after is None or before.rows != after.rows or after.rows <= 0:
         return metrics
 
-    def _mean(tensor):
-        finite = tensor[torch.isfinite(tensor)]
-        return float(finite.mean().item()) if finite.numel() else float("nan")
+    if noncorrection_mask is not None:
+        mask = torch.as_tensor(noncorrection_mask, dtype=torch.bool).reshape(-1)
+        if mask.numel() == after.rows:
+            finite = mask & torch.isfinite(before.target_kl) & torch.isfinite(after.target_kl)
+            metrics["holdout_noncorrection_rows"] = int(finite.sum())
+            metrics["holdout_noncorrection_kl_reduction"] = _finite_mean(
+                before.target_kl[finite] - after.target_kl[finite]
+            )
 
-    policy_before = _mean(before.target_kl)
-    policy_after = _mean(after.target_kl)
-    value_ce_before = _mean(before.value_wdl_ce)
-    value_ce_after = _mean(after.value_wdl_ce)
-    value_brier_before = _mean(before.value_brier)
-    value_brier_after = _mean(after.value_brier)
-    value_mae_before = _mean(before.value_mae)
-    value_mae_after = _mean(after.value_mae)
-    root_q_mae_before = _mean(before.root_q_error.abs())
-    root_q_mae_after = _mean(after.root_q_error.abs())
+    policy_before = _finite_mean(before.target_kl)
+    policy_after = _finite_mean(after.target_kl)
+    policy_bn_before = _finite_mean(before.bn_target_kl)
+    policy_bn_after = _finite_mean(after.bn_target_kl)
+    value_ce_before = _finite_mean(before.value_wdl_ce)
+    value_ce_after = _finite_mean(after.value_wdl_ce)
+    value_brier_before = _finite_mean(before.value_brier)
+    value_brier_after = _finite_mean(after.value_brier)
+    value_mae_before = _finite_mean(before.value_mae)
+    value_mae_after = _finite_mean(after.value_mae)
+    root_q_mae_before = _finite_mean(before.root_q_error.abs())
+    root_q_mae_after = _finite_mean(after.root_q_error.abs())
+    value_ce_bn_before = _finite_mean(before.bn_value_wdl_ce)
+    value_ce_bn_after = _finite_mean(after.bn_value_wdl_ce)
+    value_brier_bn_before = _finite_mean(before.bn_value_brier)
+    value_brier_bn_after = _finite_mean(after.bn_value_brier)
+    value_mae_bn_before = _finite_mean(before.bn_value_mae)
+    value_mae_bn_after = _finite_mean(after.bn_value_mae)
+    root_q_bn_before = _finite_mean(before.bn_root_q_error.abs() if before.bn_root_q_error is not None else None)
+    root_q_bn_after = _finite_mean(after.bn_root_q_error.abs() if after.bn_root_q_error is not None else None)
     metrics.update({
         "holdout_rows": int(after.rows),
         "holdout_policy_kl_before": policy_before,
         "holdout_policy_kl_after": policy_after,
         "holdout_policy_kl_reduction": policy_before - policy_after,
+        "holdout_policy_kl_bn_before": policy_bn_before,
+        "holdout_policy_kl_bn_after": policy_bn_after,
+        "holdout_policy_kl_bn_reduction": policy_bn_before - policy_bn_after,
         "holdout_value_wdl_ce_before": value_ce_before,
         "holdout_value_wdl_ce_after": value_ce_after,
         "holdout_value_wdl_ce_reduction": value_ce_before - value_ce_after,
@@ -380,6 +622,18 @@ def holdout_metrics(
         "holdout_root_q_mae_before": root_q_mae_before,
         "holdout_root_q_mae_after": root_q_mae_after,
         "holdout_root_q_mae_reduction": root_q_mae_before - root_q_mae_after,
+        "holdout_value_wdl_ce_bn_before": value_ce_bn_before,
+        "holdout_value_wdl_ce_bn_after": value_ce_bn_after,
+        "holdout_value_wdl_ce_bn_reduction": value_ce_bn_before - value_ce_bn_after,
+        "holdout_value_brier_bn_before": value_brier_bn_before,
+        "holdout_value_brier_bn_after": value_brier_bn_after,
+        "holdout_value_brier_bn_reduction": value_brier_bn_before - value_brier_bn_after,
+        "holdout_value_mae_bn_before": value_mae_bn_before,
+        "holdout_value_mae_bn_after": value_mae_bn_after,
+        "holdout_value_mae_bn_reduction": value_mae_bn_before - value_mae_bn_after,
+        "holdout_root_q_mae_bn_before": root_q_bn_before,
+        "holdout_root_q_mae_bn_after": root_q_bn_after,
+        "holdout_root_q_mae_bn_reduction": root_q_bn_before - root_q_bn_after,
     })
     for phase_id, phase_name in enumerate(("opening", "middlegame", "endgame")):
         before_mask = before.phase.eq(phase_id) & torch.isfinite(before.root_q_error)
@@ -418,6 +672,16 @@ def correction_audit_metrics(
         "correction_audit_target_kl_after": float("nan"),
         "correction_audit_target_kl_reduction": float("nan"),
         "correction_audit_target_kl_closed_fraction": float("nan"),
+        "correction_audit_bn_top1_before": float("nan"),
+        "correction_audit_bn_top1_after": float("nan"),
+        "correction_audit_bn_top1_gain": float("nan"),
+        "correction_audit_bn_target_probability_before": float("nan"),
+        "correction_audit_bn_target_probability_after": float("nan"),
+        "correction_audit_bn_target_probability_gain": float("nan"),
+        "correction_audit_bn_target_kl_before": float("nan"),
+        "correction_audit_bn_target_kl_after": float("nan"),
+        "correction_audit_bn_target_kl_reduction": float("nan"),
+        "correction_audit_bn_target_kl_closed_fraction": float("nan"),
         "correction_audit_retention": float("nan"),
         "correction_audit_retention_rows": 0,
     }
@@ -430,11 +694,13 @@ def correction_audit_metrics(
         target_kl_after = float(after.target_kl.mean().item())
         target_kl_reduction = target_kl_before - target_kl_after
 
-        def _finite_mean(tensor: torch.Tensor | None) -> float:
-            if tensor is None:
-                return float("nan")
-            finite = tensor[torch.isfinite(tensor)]
-            return float(finite.mean().item()) if finite.numel() else float("nan")
+        bn_top1_before = _finite_mean(before.bn_top1)
+        bn_top1_after = _finite_mean(after.bn_top1)
+        bn_probability_before = _finite_mean(before.bn_target_probability)
+        bn_probability_after = _finite_mean(after.bn_target_probability)
+        bn_target_kl_before = _finite_mean(before.bn_target_kl)
+        bn_target_kl_after = _finite_mean(after.bn_target_kl)
+        bn_target_kl_reduction = bn_target_kl_before - bn_target_kl_after
 
         metrics.update({
             "correction_audit_rows": after.rows,
@@ -451,6 +717,20 @@ def correction_audit_metrics(
             "correction_audit_target_kl_reduction": target_kl_reduction,
             "correction_audit_target_kl_closed_fraction": (
                 target_kl_reduction / max(1e-8, target_kl_before)
+            ),
+            "correction_audit_bn_top1_before": bn_top1_before,
+            "correction_audit_bn_top1_after": bn_top1_after,
+            "correction_audit_bn_top1_gain": bn_top1_after - bn_top1_before,
+            "correction_audit_bn_target_probability_before": bn_probability_before,
+            "correction_audit_bn_target_probability_after": bn_probability_after,
+            "correction_audit_bn_target_probability_gain": (
+                bn_probability_after - bn_probability_before
+            ),
+            "correction_audit_bn_target_kl_before": bn_target_kl_before,
+            "correction_audit_bn_target_kl_after": bn_target_kl_after,
+            "correction_audit_bn_target_kl_reduction": bn_target_kl_reduction,
+            "correction_audit_bn_target_kl_closed_fraction": (
+                bn_target_kl_reduction / max(1e-8, bn_target_kl_before)
             ),
         })
 

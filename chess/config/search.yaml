@@ -11,6 +11,8 @@ reinforcement_learning:
   search:
     # The current supported root search algorithm.
     algorithm: gumbel
+    # Verify all legal root moves for immediate mate, including low-prior moves.
+    root_mate_check: true
     # `revisiting` gives eliminated root actions another chance in later
     # passes. Select `standard` to use a single Sequential Halving schedule.
     # Adaptive fixed-simulation searches use revisiting passes for feedback
@@ -28,7 +30,7 @@ reinforcement_learning:
     # legacy schedule; positive caps apply only to one root.
     single_root_batch_cap: 0
     # null auto-enables native revisiting for supported one-root eval models
-    # and SECNNV9 feedback batches when every root is adaptive. false disables
+    # and V9/V10 feedback batches when every root is adaptive. false disables
     # graphs; true opts other local search/model combinations in explicitly.
     local_cuda_graph_forward: null
     # `feedback` freezes completed Q/prior checkpoints and spends the shared
@@ -55,6 +57,12 @@ reinforcement_learning:
     gumbel_q_scale_visit_exponent: 1.0
     # Minimum range used when scaling sibling completed-Q differences.
     gumbel_q_range_floor: 0.25
+    # k in n / (n + k). Zero preserves the original Gumbel ranking.
+    gumbel_q_confidence_visits: 0.0
+    # Shrink uncertain Q only for the final Policy target. null inherits search k.
+    gumbel_target_q_confidence_visits: 1.0
+    # Experimental distinct-leaf support and Q drift at feedback checkpoints.
+    gumbel_target_q_evidence: false
     gumbel_use_mixed_value: true
     # Temperature applied to the completed-Q policy target; it does not change
     # MCTS action selection.

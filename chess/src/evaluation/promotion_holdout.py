@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import sqlite3
 import tempfile
@@ -796,6 +797,198 @@ def promotion_holdout_ledger_status(
             "unverified_lineage": unverified,
             "bank_identity": _holdout_bank_identity(),
             "ledger_path": str(Path(db_path) if db_path is not None else _LEDGER_DEFAULT_PATH),
+        }
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def _available_promotion_holdout_roots(
+    connection, *, reserved_indices=(), preferred_start_index=0
+) -> list[dict]:
+    """List unused roots in the eligible bank, respecting legacy suite burns."""
+    _ensure_bank()
+    assert _BANK_RECORDS is not None and _PROMOTION_HOLDOUT_BANK is not None
+    reserved = {int(index) for index in reserved_indices}
+    occupied_suite_ids = {
+        str(row[0]) for row in connection.execute("SELECT suite_id FROM used_suites")
+    }
+    occupied_roots = {
+        str(row[0]) for row in connection.execute("SELECT root_signature FROM used_roots")
+    }
+    capacity = len(_BANK_RECORDS)
+    start_index = int(preferred_start_index)
+    if not 0 <= start_index < capacity:
+        raise ValueError(
+            f"preferred holdout start index {start_index} is outside bank capacity {capacity}"
+        )
+    order = tuple(range(start_index, capacity)) + tuple(range(0, start_index))
+    available = []
+    for index in order:
+        record, openings = _BANK_RECORDS[index], _PROMOTION_HOLDOUT_BANK[index]
+        suite_id = str(record["suite_id"])
+        if index in reserved or suite_id in occupied_suite_ids:
+            continue
+        signatures = _suite_root_signatures(openings)
+        for opening_index, (opening, signature) in enumerate(zip(openings, signatures)):
+            if signature in occupied_roots:
+                continue
+            available.append({
+                "suite_index": index,
+                "suite_id": suite_id,
+                "opening_index": opening_index,
+                "opening": opening,
+                "root_signature": signature,
+            })
+    return available
+
+
+def promotion_holdout_root_status(
+    *, db_path=None, reserved_indices=(), preferred_start_index=0
+) -> dict:
+    """Return exact unused model-root capacity for partial-root arena allocation."""
+    # Seed exposure evidence before querying the exact root-level capacity.
+    suite_status = promotion_holdout_ledger_status(
+        db_path=db_path,
+        reserved_indices=reserved_indices,
+        preferred_start_index=preferred_start_index,
+    )
+    connection = _holdout_ledger_connect(db_path)
+    try:
+        connection.execute("BEGIN")
+        available = _available_promotion_holdout_roots(
+            connection,
+            reserved_indices=reserved_indices,
+            preferred_start_index=preferred_start_index,
+        )
+        connection.commit()
+        return {
+            **suite_status,
+            "root_capacity": sum(len(suite) for suite in (_PROMOTION_HOLDOUT_BANK or ())),
+            "remaining_roots": len(available),
+            "available_root_count": len(available),
+        }
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def reserve_promotion_holdout_roots(
+    *, run_identity, attempt_index, count=128, mode="paired_arena",
+    reserved_indices=(), preferred_start_index=0, db_path=None,
+) -> dict:
+    """Atomically reserve a uniform random sample of distinct eligible roots.
+
+    Only the selected root signatures are burned in ``used_roots``. The parent
+    suites remain available to other root-level allocations, while legacy
+    suite allocation continues to exclude any suite intersecting these roots.
+    """
+    count = int(count)
+    if count < 1:
+        raise ValueError("root reservation count must be positive")
+    status = promotion_holdout_root_status(
+        db_path=db_path,
+        reserved_indices=reserved_indices,
+        preferred_start_index=preferred_start_index,
+    )
+    if status["remaining_roots"] < count:
+        raise RuntimeError(
+            "promotion holdout roots exhausted: "
+            f"need {count} unique roots, only {status['remaining_roots']} remain"
+        )
+    _ensure_bank()
+    assert _BANK_RECORDS is not None
+    connection = _holdout_ledger_connect(db_path)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        available = _available_promotion_holdout_roots(
+            connection,
+            reserved_indices=reserved_indices,
+            preferred_start_index=preferred_start_index,
+        )
+        population_size = len(available)
+        if population_size < count:
+            raise RuntimeError(
+                "promotion holdout roots exhausted during reservation: "
+                f"need {count} unique roots, only {population_size} remain"
+            )
+
+        bank_id = _holdout_bank_identity()
+        random_nonce = os.urandom(16)
+        token = hashlib.sha256(
+            f"{run_identity}:{attempt_index}:{mode}:{bank_id}:".encode("utf-8")
+            + random_nonce
+        ).hexdigest()
+        chooser = random.Random(int.from_bytes(random_nonce, "big"))
+        selected = chooser.sample(available, count)
+        suite_counts = Counter(item["suite_id"] for item in selected)
+        provenance = json.dumps({
+            "kind": "atomic_root_reservation",
+            "token": token,
+            "run_identity": str(run_identity),
+            "attempt_index": int(attempt_index),
+        }, sort_keys=True)
+        connection.executemany(
+            "INSERT INTO used_roots VALUES (?, ?, ?)",
+            [
+                (item["root_signature"], item["suite_id"], provenance)
+                for item in selected
+            ],
+        )
+        selected_details = [
+            {
+                "suite_index": int(item["suite_index"]),
+                "suite_id": str(item["suite_id"]),
+                "opening_index": int(item["opening_index"]),
+                "root_signature": str(item["root_signature"]),
+            }
+            for item in selected
+        ]
+        suite_indices = {
+            str(record["suite_id"]): int(record["index"])
+            for record in _BANK_RECORDS
+        }
+        detail = {
+            "bank_identity": bank_id,
+            "population_size": population_size,
+            "root_count": count,
+            "suites": [
+                {
+                    "suite_id": suite_id,
+                    "suite_index": suite_indices[suite_id],
+                    "root_count": int(root_count),
+                }
+                for suite_id, root_count in sorted(suite_counts.items())
+            ],
+            "roots": selected_details,
+        }
+        connection.execute(
+            "INSERT INTO reservations VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                token, str(run_identity), int(attempt_index), str(mode),
+                "reserved_burned", json.dumps(detail, sort_keys=True),
+            ),
+        )
+        connection.commit()
+        return {
+            "token": token,
+            "bank_identity": bank_id,
+            "population_size": population_size,
+            "root_count": count,
+            "suite_ids": sorted(suite_counts),
+            "roots": [
+                {
+                    **{key: item[key] for key in (
+                        "suite_index", "suite_id", "opening_index", "root_signature"
+                    )},
+                    "opening": item["opening"],
+                }
+                for item in selected
+            ],
         }
     except Exception:
         connection.rollback()

@@ -745,6 +745,8 @@ class RLLoggerMixin:
 
         def _opponent_bucket(label):
             label = str(label or 'current').strip().lower()
+            if label == 'recent' or label.startswith('recent_'):
+                return 'recent'
             return 'best' if label == 'best' else 'current'
 
         opponent_buckets = {
@@ -757,7 +759,7 @@ class RLLoggerMixin:
                 'losses': 0,
                 'score_rate': '',
             }
-            for label in ('current', 'best')
+            for label in ('current', 'best', 'recent')
         }
         opponent_debug = dict(_value(selfplay_stats, 'opponent_debug', {}) or {})
         opponent_source_counts = dict(_value(selfplay_stats, 'opponent_source_counts', {}) or {})
@@ -785,23 +787,6 @@ class RLLoggerMixin:
         except (TypeError, ValueError):
             expected_opponent_games = 0
         opponent_count_error = opponent_games_total - expected_opponent_games
-        if (
-            expected_opponent_games > 0
-            and opponent_games_total > 0
-            and opponent_games_total != expected_opponent_games
-        ):
-            # Streaming telemetry used to report every source assignment twice.
-            # Preserve the observed mix while restoring the game-count invariant;
-            # keep the raw discrepancy in its own column for diagnosis.
-            current_games = int(round(
-                expected_opponent_games
-                * int(opponent_buckets['current']['games'])
-                / float(opponent_games_total)
-            ))
-            current_games = max(0, min(expected_opponent_games, current_games))
-            opponent_buckets['current']['games'] = current_games
-            opponent_buckets['best']['games'] = expected_opponent_games - current_games
-            opponent_games_total = expected_opponent_games
         for bucket in opponent_buckets.values():
             games = int(bucket['games'])
             if opponent_games_total > 0:
@@ -871,7 +856,6 @@ class RLLoggerMixin:
         changed_rate = _float(selfplay_stats, 'mcts_prior_changed_rate')
         higher_q_rate = _float(selfplay_stats, 'mcts_changed_to_higher_q_rate')
         lower_q_rate = _float(selfplay_stats, 'mcts_changed_to_lower_q_when_changed_rate')
-        opponent_adaptive_factors = dict(opponent_debug.get('adaptive_factors', {}) or {})
 
         record = {
             'iteration': int(iteration),
@@ -935,6 +919,10 @@ class RLLoggerMixin:
             'train_batch_size': _value(replay_stats, 'train_batch_size'),
             'train_steps': _value(replay_stats, 'train_steps'),
             'train_selected_samples': _value(replay_stats, 'train_selected_samples'),
+            'train_draw_ratio': _value(replay_stats, 'train_draw_ratio'),
+            'train_draw_mix_json': _value(replay_stats, 'train_draw_mix_json'),
+            'train_applied_draw_ratio': _value(replay_stats, 'train_applied_draw_ratio'),
+            'train_exposures_json': _value(replay_stats, 'train_exposures_json'),
             'train_replay_coverage': _value(replay_stats, 'train_replay_coverage'),
             'train_replay_passes': _value(replay_stats, 'train_replay_passes'),
             'replay_games': _value(replay_stats, 'replay_games'),
@@ -960,6 +948,8 @@ class RLLoggerMixin:
             'replay_decisive_fraction': _value(replay_stats, 'decisive_fraction'),
             'replay_draw_fraction': _value(replay_stats, 'draw_fraction'),
             'replay_value_mean': _value(replay_stats, 'value_mean'),
+            'replay_value_target_coverage': _value(replay_stats, 'value_target_coverage'),
+            'replay_recent_value_target_coverage': _value(replay_stats, 'recent_value_target_coverage'),
             'replay_value_std': _value(replay_stats, 'value_std'),
             'replay_value_positive_fraction': _value(replay_stats, 'value_positive_fraction'),
             'replay_value_neutral_fraction': _value(replay_stats, 'value_neutral_fraction'),
@@ -968,6 +958,7 @@ class RLLoggerMixin:
             'policy_weight_mean': _value(replay_stats, 'policy_weight_mean'),
             'policy_weight_p10': _value(replay_stats, 'policy_weight_p10'),
             'policy_weight_low_fraction': _value(replay_stats, 'policy_weight_low_fraction'),
+            'policy_weight_zero_fraction': _value(replay_stats, 'policy_weight_zero_fraction'),
             'value_weight_mean': _value(replay_stats, 'value_weight_mean'),
             'value_weight_p10': _value(replay_stats, 'value_weight_p10'),
             'value_weight_low_fraction': _value(replay_stats, 'value_weight_low_fraction'),
@@ -986,8 +977,10 @@ class RLLoggerMixin:
             'selfplay_best_vs_best': _value(replay_stats, 'selfplay_best_vs_best'),
             'replay_source_learner_fraction': _value(replay_stats, 'source_learner_fraction'),
             'replay_source_frozen_best_fraction': _value(replay_stats, 'source_frozen_best_fraction'),
+            'replay_source_frozen_history_fraction': _value(replay_stats, 'source_frozen_history_fraction'),
             'replay_policy_weight_learner_share': _value(replay_stats, 'source_learner_policy_weight_share'),
             'replay_policy_weight_frozen_best_share': _value(replay_stats, 'source_frozen_best_policy_weight_share'),
+            'replay_policy_weight_frozen_history_share': _value(replay_stats, 'source_frozen_history_policy_weight_share'),
             'policy_target_len_mean': _value(replay_stats, 'policy_target_len_mean'),
             'policy_target_len_p90': _value(replay_stats, 'policy_target_len_p90'),
             'policy_target_entropy_mean': _value(replay_stats, 'policy_target_entropy_mean'),
@@ -1052,6 +1045,8 @@ class RLLoggerMixin:
             'holdout_policy_kl_before': _value(replay_stats, 'holdout_policy_kl_before'),
             'holdout_policy_kl_after': _value(replay_stats, 'holdout_policy_kl_after'),
             'holdout_policy_kl_reduction': _value(replay_stats, 'holdout_policy_kl_reduction'),
+            'holdout_noncorrection_rows': _value(replay_stats, 'holdout_noncorrection_rows'),
+            'holdout_noncorrection_kl_reduction': _value(replay_stats, 'holdout_noncorrection_kl_reduction'),
             'holdout_value_wdl_ce_before': _value(replay_stats, 'holdout_value_wdl_ce_before'),
             'holdout_value_wdl_ce_after': _value(replay_stats, 'holdout_value_wdl_ce_after'),
             'holdout_value_wdl_ce_reduction': _value(replay_stats, 'holdout_value_wdl_ce_reduction'),
@@ -1100,6 +1095,7 @@ class RLLoggerMixin:
             'selfplay_decisive_rate': _value(selfplay_stats, 'decisive_rate'),
             'selfplay_auto_draw_rate': _value(selfplay_stats, 'auto_draw_rate'),
             'selfplay_truncated_rate': _value(selfplay_stats, 'truncated_rate'),
+            'selfplay_truncated_policy_positions': _value(selfplay_stats, 'truncated_policy_positions'),
             'selfplay_avg_game_value': _value(selfplay_stats, 'avg_game_value'),
             'selfplay_value_std': _value(selfplay_stats, 'value_std'),
             'selfplay_adjudicated_games': _value(selfplay_stats, 'adjudicated_games'),
@@ -1206,6 +1202,7 @@ class RLLoggerMixin:
                 replay_stats, 'search_control_sampled_regret_p90'
             ),
             'reanalyse_selected': _value(replay_stats, 'reanalyse_selected'),
+            'reanalyse_log_json': _value(replay_stats, 'reanalyse_log_json'),
             'reanalyse_updated': _value(replay_stats, 'reanalyse_updated'),
             'reanalyse_skipped': _value(replay_stats, 'reanalyse_skipped'),
             'reanalyse_correction_fraction': _value(
@@ -1232,9 +1229,7 @@ class RLLoggerMixin:
             ),
             'opponent_mix_error': opponent_mix_error,
             'opponent_count_error': opponent_count_error,
-            'opponent_promotion_transition_progress': opponent_adaptive_factors.get(
-                '_promotion_transition_progress', ''
-            ),
+            'opponent_promotion_transition_progress': '',
             'mcts_avg_sims': mcts_avg_sims,
             'mcts_fresh_sims': _value(
                 selfplay_stats, 'search_fresh_simulations_used_avg'
@@ -1341,8 +1336,7 @@ class RLLoggerMixin:
                 selfplay_stats, 'gumbel_width_adapted_rate'
             ),
         }
-        for label in ('current', 'best'):
-            bucket = opponent_buckets[label]
+        for label, bucket in opponent_buckets.items():
             record.update({
                 f'opponent_{label}_planned_share': bucket['planned_share'],
                 f'opponent_{label}_actual_share': bucket['actual_share'],
@@ -1575,6 +1569,15 @@ class RLLoggerMixin:
         no_mcts_score = kwargs.get('no_mcts_score_rate', '')
         anchor_score = kwargs.get('anchor_score_rate', '')
         anchor_no_mcts_score = kwargs.get('anchor_no_mcts_score_rate', '')
+        gradient_components = {
+            key: value
+            for key, value in sorted((train_metrics or {}).items())
+            if str(key).startswith('grad_component_')
+        }
+        gradient_components_json = (
+            json.dumps(gradient_components, separators=(',', ':'), sort_keys=True)
+            if gradient_components else ''
+        )
         record = {
             'iteration': iteration,
             'schema_version': RL_LOG_SCHEMA_VERSION,
@@ -1589,6 +1592,10 @@ class RLLoggerMixin:
             # `policy_loss` and `value_loss` are the production/deployment head
             # metrics. These columns describe the training-only v10 branches.
             'bn_head_loss_weight': train_metrics.get('bn_head_loss_weight', '') if train_metrics else '',
+            'bn_policy_head_loss_weight': train_metrics.get('bn_policy_head_loss_weight', '') if train_metrics else '',
+            'main_policy_head_loss_weight': train_metrics.get('main_policy_head_loss_weight', '') if train_metrics else '',
+            'bn_value_head_loss_weight': train_metrics.get('bn_value_head_loss_weight', '') if train_metrics else '',
+            'main_value_head_loss_weight': train_metrics.get('main_value_head_loss_weight', '') if train_metrics else '',
             'bn_policy_loss': train_metrics.get('bn_policy_loss', '') if train_metrics else '',
             'bn_value_loss': train_metrics.get('bn_value_loss', '') if train_metrics else '',
             'soft_policy_loss': train_metrics.get('soft_policy_loss', '') if train_metrics else '',
@@ -1662,36 +1669,71 @@ class RLLoggerMixin:
             'correction_audit_target_kl_after': train_metrics.get('correction_audit_target_kl_after', '') if train_metrics else '',
             'correction_audit_target_kl_reduction': train_metrics.get('correction_audit_target_kl_reduction', '') if train_metrics else '',
             'correction_audit_target_kl_closed_fraction': train_metrics.get('correction_audit_target_kl_closed_fraction', '') if train_metrics else '',
+            'correction_audit_bn_top1_before': train_metrics.get('correction_audit_bn_top1_before', '') if train_metrics else '',
+            'correction_audit_bn_top1_after': train_metrics.get('correction_audit_bn_top1_after', '') if train_metrics else '',
+            'correction_audit_bn_top1_gain': train_metrics.get('correction_audit_bn_top1_gain', '') if train_metrics else '',
+            'correction_audit_bn_target_probability_before': train_metrics.get('correction_audit_bn_target_probability_before', '') if train_metrics else '',
+            'correction_audit_bn_target_probability_after': train_metrics.get('correction_audit_bn_target_probability_after', '') if train_metrics else '',
+            'correction_audit_bn_target_probability_gain': train_metrics.get('correction_audit_bn_target_probability_gain', '') if train_metrics else '',
+            'correction_audit_bn_target_kl_before': train_metrics.get('correction_audit_bn_target_kl_before', '') if train_metrics else '',
+            'correction_audit_bn_target_kl_after': train_metrics.get('correction_audit_bn_target_kl_after', '') if train_metrics else '',
+            'correction_audit_bn_target_kl_reduction': train_metrics.get('correction_audit_bn_target_kl_reduction', '') if train_metrics else '',
+            'correction_audit_bn_target_kl_closed_fraction': train_metrics.get('correction_audit_bn_target_kl_closed_fraction', '') if train_metrics else '',
             'correction_audit_retention': train_metrics.get('correction_audit_retention', '') if train_metrics else '',
             'correction_audit_retention_rows': train_metrics.get('correction_audit_retention_rows', '') if train_metrics else '',
             'holdout_rows': train_metrics.get('holdout_rows', '') if train_metrics else '',
             'holdout_policy_kl_before': train_metrics.get('holdout_policy_kl_before', '') if train_metrics else '',
             'holdout_policy_kl_after': train_metrics.get('holdout_policy_kl_after', '') if train_metrics else '',
             'holdout_policy_kl_reduction': train_metrics.get('holdout_policy_kl_reduction', '') if train_metrics else '',
+            'holdout_noncorrection_rows': train_metrics.get('holdout_noncorrection_rows', '') if train_metrics else '',
+            'holdout_noncorrection_kl_reduction': train_metrics.get('holdout_noncorrection_kl_reduction', '') if train_metrics else '',
+            'holdout_policy_kl_bn_before': train_metrics.get('holdout_policy_kl_bn_before', '') if train_metrics else '',
+            'holdout_policy_kl_bn_after': train_metrics.get('holdout_policy_kl_bn_after', '') if train_metrics else '',
+            'holdout_policy_kl_bn_reduction': train_metrics.get('holdout_policy_kl_bn_reduction', '') if train_metrics else '',
             'holdout_value_wdl_ce_before': train_metrics.get('holdout_value_wdl_ce_before', '') if train_metrics else '',
             'holdout_value_wdl_ce_after': train_metrics.get('holdout_value_wdl_ce_after', '') if train_metrics else '',
             'holdout_value_wdl_ce_reduction': train_metrics.get('holdout_value_wdl_ce_reduction', '') if train_metrics else '',
+            'holdout_value_wdl_ce_bn_before': train_metrics.get('holdout_value_wdl_ce_bn_before', '') if train_metrics else '',
+            'holdout_value_wdl_ce_bn_after': train_metrics.get('holdout_value_wdl_ce_bn_after', '') if train_metrics else '',
+            'holdout_value_wdl_ce_bn_reduction': train_metrics.get('holdout_value_wdl_ce_bn_reduction', '') if train_metrics else '',
             'holdout_value_brier_before': train_metrics.get('holdout_value_brier_before', '') if train_metrics else '',
             'holdout_value_brier_after': train_metrics.get('holdout_value_brier_after', '') if train_metrics else '',
             'holdout_value_brier_reduction': train_metrics.get('holdout_value_brier_reduction', '') if train_metrics else '',
+            'holdout_value_brier_bn_before': train_metrics.get('holdout_value_brier_bn_before', '') if train_metrics else '',
+            'holdout_value_brier_bn_after': train_metrics.get('holdout_value_brier_bn_after', '') if train_metrics else '',
+            'holdout_value_brier_bn_reduction': train_metrics.get('holdout_value_brier_bn_reduction', '') if train_metrics else '',
             'holdout_value_mae_before': train_metrics.get('holdout_value_mae_before', '') if train_metrics else '',
             'holdout_value_mae_after': train_metrics.get('holdout_value_mae_after', '') if train_metrics else '',
             'holdout_value_mae_reduction': train_metrics.get('holdout_value_mae_reduction', '') if train_metrics else '',
+            'holdout_value_mae_bn_before': train_metrics.get('holdout_value_mae_bn_before', '') if train_metrics else '',
+            'holdout_value_mae_bn_after': train_metrics.get('holdout_value_mae_bn_after', '') if train_metrics else '',
+            'holdout_value_mae_bn_reduction': train_metrics.get('holdout_value_mae_bn_reduction', '') if train_metrics else '',
             'holdout_root_q_mae_before': train_metrics.get('holdout_root_q_mae_before', '') if train_metrics else '',
             'holdout_root_q_mae_after': train_metrics.get('holdout_root_q_mae_after', '') if train_metrics else '',
             'holdout_root_q_mae_reduction': train_metrics.get('holdout_root_q_mae_reduction', '') if train_metrics else '',
+            'holdout_root_q_mae_bn_before': train_metrics.get('holdout_root_q_mae_bn_before', '') if train_metrics else '',
+            'holdout_root_q_mae_bn_after': train_metrics.get('holdout_root_q_mae_bn_after', '') if train_metrics else '',
+            'holdout_root_q_mae_bn_reduction': train_metrics.get('holdout_root_q_mae_bn_reduction', '') if train_metrics else '',
             'holdout_root_q_mae_opening_reduction': train_metrics.get('holdout_root_q_mae_opening_reduction', '') if train_metrics else '',
             'holdout_root_q_mae_middlegame_reduction': train_metrics.get('holdout_root_q_mae_middlegame_reduction', '') if train_metrics else '',
             'holdout_root_q_mae_endgame_reduction': train_metrics.get('holdout_root_q_mae_endgame_reduction', '') if train_metrics else '',
             'grad_total_norm': train_metrics.get('grad_total_norm', '') if train_metrics else '',
+            'grad_total_norm_max': train_metrics.get('grad_total_norm_max', '') if train_metrics else '',
+            'grad_skipped_steps': train_metrics.get('grad_skipped_steps', '') if train_metrics else '',
             'grad_clip_fraction': train_metrics.get('grad_clip_fraction', '') if train_metrics else '',
             'grad_clip_scale_mean': train_metrics.get('grad_clip_scale_mean', '') if train_metrics else '',
             'grad_backbone_norm': train_metrics.get('grad_backbone_norm', '') if train_metrics else '',
             'grad_policy_head_norm': train_metrics.get('grad_policy_head_norm', '') if train_metrics else '',
             'grad_value_head_norm': train_metrics.get('grad_value_head_norm', '') if train_metrics else '',
+            'grad_backbone_rms': train_metrics.get('grad_backbone_rms', '') if train_metrics else '',
+            'grad_policy_head_rms': train_metrics.get('grad_policy_head_rms', '') if train_metrics else '',
+            'grad_value_head_rms': train_metrics.get('grad_value_head_rms', '') if train_metrics else '',
             'grad_policy_probe_norm': train_metrics.get('grad_policy_probe_norm', '') if train_metrics else '',
             'grad_value_probe_norm': train_metrics.get('grad_value_probe_norm', '') if train_metrics else '',
             'grad_policy_value_cosine': train_metrics.get('grad_policy_value_cosine', '') if train_metrics else '',
+            'gradient_components_json': gradient_components_json,
+            'train_samples_per_sec': train_metrics.get('train_samples_per_sec', '') if train_metrics else '',
+            'promotion_arena_json': train_metrics.get('promotion_arena_json', '') if train_metrics else '',
             'value_mae': train_metrics.get('value_mae', '') if train_metrics else '',
             'value_wdl_acc': train_metrics.get('value_wdl_acc', '') if train_metrics else '',
             'value_wdl_brier': train_metrics.get('value_wdl_brier', '') if train_metrics else '',
@@ -1813,6 +1855,7 @@ class RLLoggerMixin:
             ),
             'anchor_games': anchor_games,
             'anchor_score_rate': anchor_score,
+            'anchor_eval_simulations': kwargs.get('anchor_eval_simulations', ''),
             'anchor_true_win_rate': kwargs.get('anchor_true_win_rate', ''),
             'anchor_score_lower_bound': kwargs.get(
                 'anchor_score_lower_bound', _score_lower_bound(anchor_score, anchor_games)
@@ -1824,6 +1867,11 @@ class RLLoggerMixin:
                 _score_lower_bound(anchor_no_mcts_score, anchor_no_mcts_games),
             ),
             'anchor_mcts_no_mcts_gap': kwargs.get('anchor_mcts_no_mcts_gap', ''),
+            'historical_eval_iteration': (train_metrics or {}).get('historical_eval_iteration', ''),
+            'historical_eval_games': (train_metrics or {}).get('historical_eval_games', ''),
+            'historical_eval_score_rate': (train_metrics or {}).get('historical_eval_score_rate', ''),
+            'historical_eval_score_lower_bound': (train_metrics or {}).get('historical_eval_score_lower_bound', ''),
+            'historical_eval_simulations': (train_metrics or {}).get('historical_eval_simulations', ''),
             'rl_best_model': 1 if bool(kwargs.get('rl_best_model', False)) else '',
             'best_iteration': kwargs.get('best_iteration', ''),
             'estimated_elo_nn': estimated_elo_nn,

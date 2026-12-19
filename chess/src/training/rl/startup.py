@@ -447,38 +447,19 @@ def _choose_new_init_mode(has_default_init, has_checkpoints):
         print("Invalid choice. Enter 1, 2, 3, or press Enter for default.")
 
 
-def _build_checkpoint_catalog(candidates, model, device, base_dir):
-    target_state = model.state_dict()
+def _build_metadata_catalog(candidates, base_dir, *, defer_large_payloads=True):
+    """Build a picker catalog without loading model tensors for every candidate."""
     catalog = []
-
     for checkpoint_path in candidates:
-        entry = load_checkpoint_metadata(checkpoint_path, base_dir)
+        entry = load_checkpoint_metadata(
+            checkpoint_path,
+            base_dir,
+            defer_large_payloads=defer_large_payloads,
+        )
+        entry.setdefault("path", str(checkpoint_path))
         entry["estimated_elo"] = entry.get("elo")
         entry["optimizer_present"] = bool(entry.get("optimizer", False))
-        entry["compatibility_ratio"] = None
-        entry["strict_resume_ok"] = False
-
-        if entry.get("error"):
-            catalog.append(entry)
-            continue
-
-        try:
-            checkpoint = load_checkpoint_file(str(checkpoint_path), device)
-        except Exception as exc:
-            entry["error"] = f"load failed: {exc}"
-            catalog.append(entry)
-            continue
-
-        model_state = checkpoint.get("model_state_dict")
-        if not isinstance(model_state, dict):
-            entry["error"] = "missing model_state_dict"
-            catalog.append(entry)
-            continue
-
-        compat = _compute_compatibility(target_state, model_state)
-        entry.update(compat)
         catalog.append(entry)
-
     return sort_entries_by_folder_and_elo(catalog)
 
 
@@ -487,7 +468,7 @@ def _print_checkpoint_catalog(catalog, start_mode):
         print("\nNo checkpoints available.")
         return
 
-    mode_label = "Resume" if start_mode == "resume" else "Transfer"
+    mode_label = start_mode.capitalize()
     display_catalog = []
     for entry in catalog:
         display_entry = dict(entry)
@@ -505,8 +486,6 @@ def _print_checkpoint_catalog(catalog, start_mode):
         show_modified=True,
         show_swa=True,
         show_opt=True,
-        show_compat=True,
-        show_strict=True,
         group_by_folder=True,
     )
 
@@ -584,7 +563,7 @@ def plan_rl_startup(
     preferred_rl_version=None,
     preferred_architecture_id=None,
 ):
-    """Choose the startup mode first, then finalize it once the model exists."""
+    """Select a checkpoint before model construction, then validate it once."""
     initial_plan = dict(initial_plan or {})
     available_checkpoints = initial_plan.get("available_checkpoints")
     if available_checkpoints is None:
@@ -592,7 +571,7 @@ def plan_rl_startup(
             models_dir, best_model_rl_path, rl_dir, fallback_best_paths
         )
     forced_checkpoint = initial_plan.get("forced_checkpoint")
-    selected_checkpoint = None
+    selected_checkpoint = initial_plan.get("selected_checkpoint")
     checkpoint_catalog = []
     start_mode = initial_plan.get("start_mode")
     new_init_mode = initial_plan.get("new_init_mode", "default")
@@ -635,98 +614,130 @@ def plan_rl_startup(
             )
 
     if model is None:
+        if start_mode == "new":
+            if new_init_mode == "default":
+                if default_new_checkpoint is not None and Path(default_new_checkpoint).is_file():
+                    selected_checkpoint = Path(default_new_checkpoint)
+            elif new_init_mode == "select":
+                checkpoint_catalog = _build_metadata_catalog(
+                    available_checkpoints,
+                    models_dir,
+                    defer_large_payloads=True,
+                )
+                _print_checkpoint_catalog(checkpoint_catalog, start_mode)
+                selected_checkpoint = _choose_checkpoint_path(checkpoint_catalog)
+                if selected_checkpoint is None:
+                    print("WARNING: No valid init checkpoint selected. Falling back to default init.")
+                    new_init_mode = "default"
+                    if default_new_checkpoint is not None and Path(default_new_checkpoint).is_file():
+                        selected_checkpoint = Path(default_new_checkpoint)
+            elif new_init_mode == "scratch":
+                selected_checkpoint = None
+        elif start_mode in {"resume", "transfer"}:
+            checkpoint_catalog = _build_metadata_catalog(
+                available_checkpoints,
+                models_dir,
+                defer_large_payloads=(start_mode != "resume"),
+            )
+            if start_mode == "resume":
+                checkpoint_catalog = [
+                    entry for entry in checkpoint_catalog
+                    if not entry.get("error") and bool(entry.get("optimizer"))
+                ]
+            if forced_checkpoint is not None:
+                forced_path = Path(forced_checkpoint).resolve()
+                forced_entries = [
+                    entry for entry in checkpoint_catalog
+                    if not entry.get("error")
+                    and Path(str(entry.get("path", ""))).resolve() == forced_path
+                ]
+                if len(forced_entries) != 1:
+                    requirement = (
+                        "a readable RL checkpoint with optimizer state"
+                        if start_mode == "resume"
+                        else "a readable checkpoint"
+                    )
+                    raise RuntimeError(
+                        f"The explicitly requested {start_mode} checkpoint is not "
+                        f"a unique {requirement}: {forced_path}"
+                    )
+                selected_checkpoint = forced_entries[0]["path"]
+            else:
+                _print_checkpoint_catalog(checkpoint_catalog, start_mode)
+                selected_checkpoint = _choose_checkpoint_path(
+                    checkpoint_catalog,
+                    prefer_newest=(start_mode == "resume"),
+                )
+        if start_mode in {"resume", "transfer"} and selected_checkpoint is None:
+            raise RuntimeError(
+                f"No valid checkpoint was selected for RL startup mode {start_mode!r}. "
+                "Choose NEW explicitly if a fresh run is intended."
+            )
+
+        selected_entry = _find_checkpoint_entry(checkpoint_catalog, selected_checkpoint)
+        selected_checkpoint_label = None
+        if selected_checkpoint is not None:
+            selected_checkpoint_label = _path_relative_to_base(selected_checkpoint, models_dir)
         return {
             "start_mode": start_mode,
+            "selected_checkpoint": selected_checkpoint,
+            "selected_checkpoint_label": selected_checkpoint_label,
+            "selected_entry": selected_entry,
             "new_init_mode": new_init_mode,
             "available_checkpoints": available_checkpoints,
             "forced_checkpoint": forced_checkpoint,
+            "selection_complete": True,
         }
 
-    if start_mode == "new":
-        if new_init_mode == "select":
-            print("\nScanning checkpoints (metrics + compatibility)...")
-            checkpoint_catalog = _build_checkpoint_catalog(available_checkpoints, model, device, models_dir)
-            _print_checkpoint_catalog(checkpoint_catalog, "transfer")
-            selected_checkpoint = _choose_checkpoint_path(checkpoint_catalog)
-            if selected_checkpoint is None:
-                print("WARNING: No valid init checkpoint selected. Falling back to default init.")
-                new_init_mode = "default"
-    elif start_mode in {"resume", "transfer"}:
-        print("\nScanning checkpoints (metrics + compatibility)...")
-        checkpoint_catalog = _build_checkpoint_catalog(available_checkpoints, model, device, models_dir)
-        if start_mode == "resume":
-            checkpoint_catalog = [
-                entry
-                for entry in checkpoint_catalog
-                if bool(entry.get("optimizer"))
-                and bool(entry.get("strict_resume_ok"))
-            ]
-            preferred_resume_entries = [
-                entry
-                for entry in checkpoint_catalog
-                if (
-                    not preferred_rl_version
-                    or _normalize_rl_run_version(entry.get("rl_run_version"))
-                    == _normalize_rl_run_version(preferred_rl_version)
-                )
-                and (
-                    not preferred_architecture_id
-                    or str(entry.get("architecture_id") or "se_cnn_v9")
-                    == str(preferred_architecture_id)
-                )
-            ]
-            if preferred_resume_entries:
-                # Put the configured run first; other compatible runs remain
-                # visible for a deliberate interactive selection.
-                preferred_paths = {
-                    str(Path(entry["path"]).resolve())
-                    for entry in preferred_resume_entries
-                }
-                checkpoint_catalog = preferred_resume_entries + [
-                    entry
-                    for entry in checkpoint_catalog
-                    if str(Path(entry["path"]).resolve()) not in preferred_paths
-                ]
-        _print_checkpoint_catalog(checkpoint_catalog, start_mode)
-        if forced_checkpoint is not None:
-            forced_path = Path(forced_checkpoint).resolve()
-            forced_entries = [
-                entry
-                for entry in checkpoint_catalog
-                if not entry.get("error")
-                and Path(str(entry.get("path", ""))).resolve() == forced_path
-            ]
-            if len(forced_entries) != 1:
+    if initial_plan.get("selection_complete"):
+        if selected_checkpoint is not None:
+            selected_checkpoint = Path(selected_checkpoint)
+            selected_entry = dict(initial_plan.get("selected_entry") or {})
+            checkpoint = initial_plan.get("selected_checkpoint_data")
+            if not isinstance(checkpoint, dict):
+                checkpoint = load_checkpoint_file(str(selected_checkpoint), "cpu")
+            model_state = checkpoint.get("model_state_dict")
+            if not isinstance(model_state, dict):
                 raise RuntimeError(
-                    "The explicitly requested resume checkpoint is not a unique, "
-                    "strictly compatible RL checkpoint with optimizer state: "
-                    f"{forced_path}"
+                    f"Selected RL startup checkpoint has no model_state_dict: {selected_checkpoint}"
                 )
-            selected_checkpoint = forced_entries[0]["path"]
-        else:
-            selected_checkpoint = _choose_checkpoint_path(
-                checkpoint_catalog,
-                prefer_newest=(start_mode == "resume"),
+            selected_entry.update(
+                _compute_compatibility(model.state_dict(), model_state)
             )
+            selected_entry["optimizer"] = isinstance(
+                checkpoint.get("optimizer_state_dict"), dict
+            )
+            selected_entry["optimizer_present"] = selected_entry["optimizer"]
+            selected_entry["_checkpoint"] = checkpoint
+            if start_mode == "resume" and (
+                not selected_entry["optimizer"]
+                or not selected_entry["strict_resume_ok"]
+            ):
+                raise RuntimeError(
+                    "The selected RL resume checkpoint is not strictly compatible "
+                    "with the selected architecture and optimizer: "
+                    f"{selected_checkpoint}"
+                )
+            checkpoint_catalog = [selected_entry]
+        elif start_mode in {"resume", "transfer"}:
+            raise RuntimeError(
+                f"RL startup mode {start_mode!r} requires an explicit compatible checkpoint."
+            )
+        selected_checkpoint_label = initial_plan.get("selected_checkpoint_label")
+        if selected_checkpoint is not None and not selected_checkpoint_label:
+            selected_checkpoint_label = _path_relative_to_base(selected_checkpoint, models_dir)
+        return {
+            "start_mode": start_mode,
+            "selected_checkpoint": selected_checkpoint,
+            "selected_checkpoint_label": selected_checkpoint_label,
+            "selected_entry": checkpoint_catalog[0] if checkpoint_catalog else None,
+            "new_init_mode": new_init_mode,
+            "selection_complete": True,
+        }
 
-    if start_mode in {"resume", "transfer"} and selected_checkpoint is None:
-        raise RuntimeError(
-            f"No valid checkpoint was selected for RL startup mode {start_mode!r}. "
-            "Choose NEW explicitly if a fresh run is intended."
-        )
-
-    selected_entry = _find_checkpoint_entry(checkpoint_catalog, selected_checkpoint)
-    selected_checkpoint_label = None
-    if selected_checkpoint is not None:
-        selected_checkpoint_label = _path_relative_to_base(selected_checkpoint, models_dir)
-
-    return {
-        "start_mode": start_mode,
-        "selected_checkpoint": selected_checkpoint,
-        "selected_checkpoint_label": selected_checkpoint_label,
-        "selected_entry": selected_entry,
-        "new_init_mode": new_init_mode,
-    }
+    raise RuntimeError(
+        "RL startup model validation requires a completed checkpoint selection."
+    )
 
 
 def apply_rl_startup_plan(
@@ -758,7 +769,9 @@ def apply_rl_startup_plan(
 
     if start_mode in {"resume", "transfer"} and selected_checkpoint is not None:
         print(f"\nLoading startup checkpoint: {selected_checkpoint_label}")
-        checkpoint = load_checkpoint_file(str(selected_checkpoint), device)
+        checkpoint = selected_entry.pop("_checkpoint", None)
+        if not isinstance(checkpoint, dict):
+            checkpoint = load_checkpoint_file(str(selected_checkpoint), device)
 
         architecture_mismatch = _architecture_mismatch(model, checkpoint)
         if architecture_mismatch:
@@ -822,11 +835,16 @@ def apply_rl_startup_plan(
         init_path = None
         if new_init_mode == "select" and selected_checkpoint is not None:
             init_path = Path(selected_checkpoint)
-        elif new_init_mode == "default" and default_new_checkpoint is not None:
-            init_path = Path(default_new_checkpoint)
+        elif new_init_mode == "default":
+            if selected_checkpoint is not None:
+                init_path = Path(selected_checkpoint)
+            elif default_new_checkpoint is not None:
+                init_path = Path(default_new_checkpoint)
         if init_path is not None and init_path.exists():
             print(f"\nInitializing RL from: {init_path}")
-            checkpoint = load_checkpoint_file(str(init_path), device)
+            checkpoint = selected_entry.pop("_checkpoint", None)
+            if not isinstance(checkpoint, dict):
+                checkpoint = load_checkpoint_file(str(init_path), device)
             architecture_mismatch = _architecture_mismatch(model, checkpoint)
             if architecture_mismatch:
                 raise ValueError(

@@ -89,10 +89,17 @@ class RegretOpeningArchive:
                 rejected += 1
                 continue
             history_fens = tuple(candidate.get("history_fens", ()) or ())
+            counts = candidate.get("history_repetition_counts")
+            if counts is not None:
+                counts = tuple(counts)
+                if len(counts) != len(history_fens) or any(c not in (None, 0, 1, 2) for c in counts):
+                    raise ValueError("Invalid search-control history repetition counts.")
             key = self._key(fen, history_fens)
             existing_id = self._key_to_id.get(key)
             if existing_id is not None:
                 entry = self._entries[existing_id]
+                if counts is not None:
+                    entry["history_repetition_counts"] = counts
                 entry["regret"] = (
                     (1.0 - self.ema_alpha) * float(entry["regret"])
                     + self.ema_alpha * regret
@@ -123,6 +130,7 @@ class RegretOpeningArchive:
                 "id": entry_id,
                 "fen": str(fen),
                 "history_fens": history_fens,
+                "history_repetition_counts": counts,
                 "regret": regret,
                 "inserted_iteration": int(iteration),
                 "updated_iteration": int(iteration),
@@ -185,6 +193,7 @@ class RegretOpeningArchive:
             {
                 "fen": entries[int(idx)]["fen"],
                 "history_fens": list(entries[int(idx)]["history_fens"]),
+                "history_repetition_counts": entries[int(idx)].get("history_repetition_counts"),
                 "archive_id": int(entries[int(idx)]["id"]),
                 "regret": float(entries[int(idx)]["regret"]),
             }

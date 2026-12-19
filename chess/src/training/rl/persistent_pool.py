@@ -130,6 +130,8 @@ def borrow_selfplay_central_runtime():
         "server_response_senders": sender_maps,
         "worker_response_receivers": pool.inference_response_receivers,
         "worker_shared_buffers": pool.inference_shared_buffers,
+        "cpu_worker_torch_overlay": pool.cpu_worker_torch_overlay,
+        "cpu_worker_torch_version": pool.cpu_worker_torch_version,
         "worker_server_idx": worker_server_idx,
         # These labels already have compiled wrappers in the self-play server.
         "model_labels": tuple(pool.model_specs_by_label),
@@ -206,7 +208,7 @@ class _PersistentSelfPlayPool:
         self.mp_ctx = mp.get_context('spawn')
         # Bound packed replay chunks. Queue.put then applies backpressure instead
         # of letting every worker retain arbitrarily many serialized game batches.
-        self.result_queue = self.mp_ctx.Queue(maxsize=max(4, 2 * len(self.worker_specs)))
+        self.result_queue = self.mp_ctx.Queue(maxsize=max(4, len(self.worker_specs)))
         # One inherited queue of individual game descriptors lets every worker
         # refill a freed game slot immediately.  This removes fixed per-process
         # quotas and leaves only one global drain wave at the end of an iteration.
@@ -462,7 +464,7 @@ class _PersistentSelfPlayPool:
 
         self.started = True
 
-    def _prepare_central_inference_models(self, task_id, model_state, model_state_path, opponent_payload):
+    def _prepare_central_inference_models(self, task_id, model_state, model_state_path):
         if not self.central_inference_enabled or not self.inference_request_queues:
             return
         task_id = str(task_id)
@@ -486,25 +488,6 @@ class _PersistentSelfPlayPool:
             })
             self.model_specs_by_label["learner"] = learner_spec
             self._central_loaded_labels.add("learner")
-
-        for entry in list((opponent_payload or {}).get("pool_entries", []) or []):
-            label = str((entry or {}).get("label") or "current")
-            if label == "current" or label in self._central_loaded_labels:
-                continue
-            state = (entry or {}).get("state")
-            if state is None:
-                continue
-            model_spec = (entry or {}).get("model_spec")
-            if model_spec is None:
-                model_spec = _resolve_payload_model_spec(self.config, state)
-            models_to_load.append({
-                "label": label,
-                "state": state,
-                "state_path": None,
-                "model_spec": model_spec,
-            })
-            self.model_specs_by_label[label] = model_spec
-            self._central_loaded_labels.add(label)
 
         if models_to_load or clear:
             request_t0 = time.perf_counter()
@@ -592,26 +575,6 @@ class _PersistentSelfPlayPool:
             pass
         return result_file, progress_file
 
-    def _worker_opponent_payload(self, opponent_payload):
-        if not self.central_inference_enabled:
-            return opponent_payload or {}
-        payload = opponent_payload or {}
-        return {
-            "label": payload.get("label", "current"),
-            "plan_labels": list(payload.get("plan_labels", []) or []),
-            "pool_entries": [
-                {
-                    "label": str((entry or {}).get("label") or "current"),
-                    "model_spec": self.model_specs_by_label.get(
-                        str((entry or {}).get("label") or "current"),
-                        (entry or {}).get("model_spec"),
-                    ),
-                }
-                for entry in list(payload.get("pool_entries", []) or [])
-                if str((entry or {}).get("label") or "current") != "current"
-            ],
-        }
-
     def dispatch_task(
         self,
         rank,
@@ -620,7 +583,6 @@ class _PersistentSelfPlayPool:
         temperature,
         num_games,
         runtime_overrides=None,
-        opponent_payload=None,
         model_state=None,
         stream_results_to_queue=False,
         hard_start_positions=None,
@@ -628,15 +590,13 @@ class _PersistentSelfPlayPool:
         initial_game_jobs=None,
     ):
         result_file, progress_file = self._prepare_task_files(rank, task_id)
-        self._prepare_central_inference_models(task_id, model_state, model_state_path, opponent_payload)
+        self._prepare_central_inference_models(task_id, model_state, model_state_path)
         worker_model_state = None if self.central_inference_enabled else model_state
-        worker_opponent_payload = self._worker_opponent_payload(opponent_payload)
         self.task_queues[rank].put({
             'cmd': 'play',
             'task_id': task_id,
             'model_state': worker_model_state,
             'model_state_path': str(model_state_path),
-            'opponent_payload': worker_opponent_payload,
             'model_specs_by_label': copy.deepcopy(self.model_specs_by_label),
             'num_games': int(num_games),
             'result_file_path': str(result_file),
@@ -670,7 +630,6 @@ class _PersistentSelfPlayPool:
         temperature,
         runtime_overrides=None,
         worker_model_state_paths=None,
-        worker_opponent_payloads=None,
         model_state=None,
         stream_results_to_queue=False,
         worker_hard_start_positions=None,
@@ -678,11 +637,9 @@ class _PersistentSelfPlayPool:
         result_files = []
         progress_files = []
         worker_model_state_paths = worker_model_state_paths or {}
-        worker_opponent_payloads = worker_opponent_payloads or {}
         worker_hard_start_positions = worker_hard_start_positions or {}
 
         for rank, games_for_worker in self.worker_specs:
-            opponent_payload = worker_opponent_payloads.get(rank) or {}
             result_file, progress_file = self.dispatch_task(
                 rank=rank,
                 task_id=task_id,
@@ -690,7 +647,6 @@ class _PersistentSelfPlayPool:
                 temperature=temperature,
                 runtime_overrides=runtime_overrides,
                 num_games=int(games_for_worker),
-                opponent_payload=opponent_payload,
                 model_state=model_state,
                 stream_results_to_queue=stream_results_to_queue,
                 hard_start_positions=worker_hard_start_positions.get(rank, []),

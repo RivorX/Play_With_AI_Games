@@ -1160,11 +1160,11 @@ class NestedCNNV10(nn.Module):
     ) -> torch.Tensor:
         trunk = F.silu(self.stem_norm(self.stem_conv(x)), inplace=False)
         # Rare V10 boards can drive residual activations far beyond the stem
-        # scale. Bound that cumulative gain during IL training while leaving
+        # scale, especially when replay history has unknown repetitions.
+        # Bound that cumulative gain during both IL and RL training, leaving
         # healthy features untouched. The detached gate keeps this control
         # out of the backward graph and adds no checkpoint state.
-        il_training_envelope = self.training and drop_path_profile == "il"
-        if il_training_envelope:
+        if self.training:
             stem_rms = (
                 trunk.detach()
                 .float()
@@ -1180,7 +1180,7 @@ class NestedCNNV10(nn.Module):
             key = str(block_index)
             if key in self.directional_context:
                 trunk = self.directional_context[key](trunk)
-            if il_training_envelope:
+            if self.training:
                 output_rms = (
                     trunk.detach()
                     .float()

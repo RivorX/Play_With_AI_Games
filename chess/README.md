@@ -72,7 +72,7 @@ Wejście zawiera bieżącą pozycję, historię pozycji oraz metadane szachowe (
 
 `train_il.py` przygotowuje dane z PGN i trenuje model w mixed precision. Najlepszy checkpoint jest wybierany przez monitor walidacyjny. Ustawienia treningu są w `chess/config/default.yaml`.
 
-Wybierz model parametrem `--architecture`, np. `python .\chess\scripts\train_il.py --architecture nested_cnn_v10`. Modele IL odczytują ten sam wersjonowany zbiór z targetami polityki i WDL. Każdy model koduje wejście zgodnie ze swoją specyfikacją. Domyślna epoka pobiera do 17 mln pozycji treningowych, a stała walidacja do 3 mln. Wspólny sampler uwzględnia soft policy, jakość, różnorodność i postęp wyliczany z predykcji już dostępnych podczas treningu. Po pierwszych aktualizacjach różne modele mogą wybierać różne próbki z tej samej puli. Checkpoint zapisuje identyfikator zbioru i stan samplera.
+Wybierz model parametrem `--architecture`, np. `python .\chess\scripts\train_il.py --architecture nested_cnn_v10`. Modele IL odczytują ten sam wersjonowany zbiór z targetami polityki i WDL. Każdy model koduje wejście zgodnie ze swoją specyfikacją. Domyślna epoka pobiera do 17 mln pozycji treningowych, a stała walidacja do 3 mln. Wspólny sampler uwzględnia soft policy, jakość, różnorodność i postęp wyliczany z predykcji już dostępnych podczas treningu. Po pierwszych aktualizacjach różne modele mogą wybierać różne próbki z tej samej puli. Przy każdym uruchomieniu IL, także w trybie `RESUME`, sampler zaczyna od nowa na danych wskazanych przez bieżącą konfigurację.
 
 Najważniejsze artefakty:
 
@@ -83,7 +83,17 @@ Najważniejsze artefakty:
 
 ### RL — Reinforcement Learning
 
-`train_rl.py` generuje partie jednym zamrożonym snapshotem learnera dla obu stron. Każda pozycja dostaje target polityki z pełnego Gumbel MCTS i wynik WDL; dane trafiają do FIFO replayu. Co pewien czas learner rozgrywa sparingi z najlepszym checkpointem, a promotion wymaga przejścia bramek jakości i bezpieczeństwa.
+Po uruchomieniu `python .\chess\scripts\train_rl.py` wybierz `NEW → SELECT`, aby rozpocząć trening z wybranego checkpointa IL. Trener odczytuje z niego architekturę i dobiera profil przed uruchomieniem workerów. Do kontynuacji treningu RL służy `RESUME`. W menu wyboru wag pliki powyżej 128 MiB pokazują ścieżkę, rozmiar i datę. Trener wczytuje ich metadane dopiero po wyborze pliku.
+
+`NEW → DEFAULT` preferuje najlepszy checkpoint IL V10, a w razie jego braku szuka V9. Parametr `--architecture` pozwala ograniczyć start do wskazanej architektury. Nowe bufory replay zapisują pola binarne planszy po jednym bicie. Przy wznowieniu starszego treningu bufor zachowuje dotychczasowy format zapisu.
+
+W każdej iteracji jeden model gra oboma kolorami. Zwykle jest nim learner. Jeśli w dwóch kolejnych ocenach MCTS nawet górna granica wyniku (wynik + 1,28 × błąd standardowy dla par otwarć) pozostaje poniżej 50%, champion generuje partie i odświeża targety replayu przez jedną iterację. Learner nadal trenuje i gra na arenie. Potem wraca do self-play. Kolejne przełączenie wymaga dwóch nowych regresji. Samo odrzucenie promocji ani wynik bez MCTS nie przełączają modelu.
+
+Adaptacyjny Gumbel MCTS dostarcza targetów Policy dla replayu. Zakończone partie uczą WDL, a pozycje z partii uciętych zachowują sygnał Policy i dostępne targety z searchu. Champion rehearsal korzysta z zachowanych pozycji w replayu.
+
+V10 domyślnie mierzy rozrzut ocen WDL na stałych pozycjach self-play i dopasowuje minimalny zakres Q w Gumbel MCTS. Jest to ustawienie eksperymentalne. Aby porównać je ze stałym zakresem, ustaw `reinforcement_learning.search.gumbel_calibrate_q_range` na `false`. Przy wczytywaniu replayu sprzed wersji 9 starsze średnie Q z eksploracji są pomijane do czasu odświeżenia pozycji. Wyniki partii i targety Policy pozostają dostępne.
+
+Learner kontynuuje uczenie niezależnie od promocji championa. Domyślnie co cztery iteracje jedna arena SPRT porównuje modele na otwarciach ze zmianą kolorów. Brak rozstrzygnięcia pozostawia championa. Wariant `legacy_funnel` zachowuje selekcję i osobną arenę confirmation. Porównania learnera z zamrożonym IL i poprzednim championem mierzą postęp na stałym budżecie MCTS. Szczegóły pomiarów i konfiguracji opisuje [audyt RL83](docs/rl83-audit.md).
 
 Stockfish nie jest uczestnikiem treningu: służy wyłącznie do niezależnego raportowania Elo. Self-play, targety i promotion pozostają całkowicie wewnętrzne dla modelu i MCTS.
 
@@ -184,6 +194,6 @@ Selekcja zapisuje duże indeksy kandydatów w plikach mapowanych i scala wybrane
 
 `epoch_positions` określa nominalną liczbę próbek treningowych w epoce, a `validation_positions` limit stałej walidacji. W trybie `data.sampling.pool_mode: auto` cel puli wynosi `ceil(epoch_positions * max(1, imitation_learning.epochs / target_mean_exposure))`. Przy 17 mln próbek, 50 epokach i `target_mean_exposure: 4.0` daje to 212,5 mln pozycji (12,5×). Faktyczną pulę ogranicza rozmiar dostępnego zbioru po filtracji. Średnia 4× dotyczy całej puli, a liczba ekspozycji poszczególnych pozycji zależy od samplera.
 
-Liczbowy `data.sampling.pool_factor` pozwala wybrać stały mnożnik. Podanie `data.il_dataset.dataset_id` otwiera konkretną zapisaną pulę również wtedy, gdy kolejny bieg ma inną liczbę epok. Trening wznowiony z checkpointu wspólnego pipeline'u wraca do przypisanej puli i odtwarza stan samplera. `max_games_per_source` umożliwia małe próby na początku każdego PGN. Starsze override'y z kluczem `data.v10_dataset` są nadal odczytywane.
+Liczbowy `data.sampling.pool_factor` pozwala wybrać stały mnożnik. Podanie `data.il_dataset.dataset_id` otwiera konkretną zapisaną pulę również wtedy, gdy kolejny bieg ma inną liczbę epok. Checkpoint IL przechowuje stan modelu i treningu. Wyboru puli i historii próbkowania z wcześniejszych checkpointów trener już nie odtwarza. `max_games_per_source` umożliwia małe próby na początku każdego PGN. Starsze override'y z kluczem `data.v10_dataset` są nadal odczytywane.
 
 Cache kompilacji i natywnego MCTS trafia do `chess/.cache/` i jest ignorowany przez Git.

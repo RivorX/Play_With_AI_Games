@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 from filelock import FileLock
 
-_API_VERSION = 26
+_API_VERSION = 30
 _INSTANCE = None
 _INSTANCE_LOCK = threading.Lock()
 
@@ -235,6 +235,31 @@ class NativeMCTSKernels:
         lib.mcts_v10_current_frame_pair_f32.restype = ctypes.c_int32
         lib.mcts_v10_current_frame_pair_f16.argtypes = current_pair_args
         lib.mcts_v10_current_frame_pair_f16.restype = ctypes.c_int32
+        current_batch_args = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int64, ctypes.c_void_p,
+        ]
+        lib.mcts_v10_current_batch_f32.argtypes = current_batch_args
+        lib.mcts_v10_current_batch_f32.restype = ctypes.c_int32
+        lib.mcts_v10_current_batch_f16.argtypes = current_batch_args
+        lib.mcts_v10_current_batch_f16.restype = ctypes.c_int32
+        history_pair_batch_args = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
+            ctypes.c_int64, ctypes.c_void_p,
+        ]
+        lib.mcts_v10_history_pair_batch_f32.argtypes = history_pair_batch_args
+        lib.mcts_v10_history_pair_batch_f32.restype = ctypes.c_int32
+        lib.mcts_v10_history_pair_batch_f16.argtypes = history_pair_batch_args
+        lib.mcts_v10_history_pair_batch_f16.restype = ctypes.c_int32
+        replay_decode_args = [
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.mcts_decode_replay_planes_f32.argtypes = replay_decode_args
+        lib.mcts_decode_replay_planes_f32.restype = ctypes.c_int32
+        lib.mcts_decode_replay_planes_f16.argtypes = replay_decode_args
+        lib.mcts_decode_replay_planes_f16.restype = ctypes.c_int32
         lib.mcts_encode_move_hashes.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -252,8 +277,8 @@ class NativeMCTSKernels:
 
         lib.mcts_completed_q.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
-            ctypes.c_double, ctypes.c_int32, ctypes.c_double,
-            ctypes.c_void_p,
+            ctypes.c_double, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+            ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.mcts_completed_q.restype = ctypes.c_int32
         lib.mcts_improved_policy.argtypes = [
@@ -290,7 +315,7 @@ class NativeMCTSKernels:
 
         lib.mcts_forest_create.argtypes = [
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_int32,
+            ctypes.c_double, ctypes.c_double, ctypes.c_int32,
             ctypes.c_int32, ctypes.c_int32,
         ]
         lib.mcts_forest_create.restype = ctypes.c_void_p
@@ -497,6 +522,151 @@ class NativeMCTSKernels:
         )
         if status != 0:
             raise RuntimeError(f"mcts_v10_history_pair failed with status {status}")
+
+    def decode_replay_planes(self, source, offsets, kinds, output):
+        if source.ndim != 2 or source.dtype != np.uint8 or not source.flags.c_contiguous:
+            raise ValueError("Packed replay input must be a contiguous uint8 matrix.")
+        if (
+            offsets.ndim != 1
+            or kinds.shape != offsets.shape
+            or offsets.dtype != np.int32
+            or kinds.dtype != np.int32
+            or not offsets.flags.c_contiguous
+            or not kinds.flags.c_contiguous
+            or not offsets.flags.aligned
+            or not kinds.flags.aligned
+        ):
+            raise ValueError("Replay decoder layout must contain contiguous int32 vectors.")
+        rows, width = source.shape
+        channels = len(offsets)
+        if (
+            output.shape != (rows, channels, 8, 8)
+            or output.dtype not in (np.dtype(np.float16), np.dtype(np.float32))
+            or not output.flags.c_contiguous
+            or not output.flags.aligned
+            or not output.flags.writeable
+        ):
+            raise ValueError("Replay decoder output must be writable contiguous FP16/FP32 boards.")
+        if rows == 0:
+            return
+        kernel = (
+            self._library.mcts_decode_replay_planes_f16
+            if output.dtype == np.float16 else self._library.mcts_decode_replay_planes_f32
+        )
+        result = kernel(
+            _pointer(source), rows, width, channels,
+            _pointer(offsets), _pointer(kinds), _pointer(output),
+        )
+        if result == -3:
+            raise ValueError("Compact planes_history_v2 replay contains an invalid material-difference code.")
+        if result != 0:
+            raise RuntimeError(f"Native replay decoder failed with status {result}")
+
+    def encode_v10_current_batch(
+        self,
+        piece_bitboards: np.ndarray,
+        black_to_move: np.ndarray,
+        castling_flags: np.ndarray,
+        en_passant_squares: np.ndarray,
+        halfmove_clocks: np.ndarray,
+        repetition_values: np.ndarray,
+        output: np.ndarray,
+    ) -> None:
+        batch_size = int(piece_bitboards.shape[0])
+        if (
+            piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (batch_size, 12)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be aligned contiguous uint64 with shape (batch, 12)")
+        expected_vectors = (
+            (black_to_move, np.uint8, "black_to_move"),
+            (castling_flags, np.uint8, "castling_flags"),
+            (en_passant_squares, np.int32, "en_passant_squares"),
+            (halfmove_clocks, np.int64, "halfmove_clocks"),
+            (repetition_values, np.float32, "repetition_values"),
+        )
+        for values, dtype, name in expected_vectors:
+            if (
+                values.dtype != np.dtype(dtype)
+                or values.shape != (batch_size,)
+                or not values.flags.c_contiguous
+                or not values.flags.aligned
+            ):
+                raise ValueError(f"{name} must be aligned contiguous {np.dtype(dtype)} with shape (batch,)")
+        if (
+            output.shape != (batch_size, 32, 8, 8)
+            or output.dtype not in (np.dtype(np.float16), np.dtype(np.float32))
+            or not output.flags.aligned
+            or not output.flags.writeable
+            or output.strides[0] < 32 * 8 * 8 * output.dtype.itemsize
+            or output.strides[0] % output.dtype.itemsize != 0
+            or output.strides[1:] != (
+                8 * 8 * output.dtype.itemsize,
+                8 * output.dtype.itemsize,
+                output.dtype.itemsize,
+            )
+        ):
+            raise ValueError("output must have shape (batch, 32, 8, 8) with contiguous planes")
+        if output.dtype == np.float16:
+            function = self._library.mcts_v10_current_batch_f16
+        else:
+            function = self._library.mcts_v10_current_batch_f32
+        status = function(
+            _pointer(piece_bitboards), _pointer(black_to_move), _pointer(castling_flags),
+            _pointer(en_passant_squares), _pointer(halfmove_clocks), _pointer(repetition_values),
+            batch_size, int(output.strides[0] // output.dtype.itemsize), _pointer(output),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_current_batch failed with status {status}")
+
+    def encode_v10_history_pair_batch(
+        self,
+        piece_bitboards: np.ndarray,
+        repetition_values: np.ndarray,
+        output: np.ndarray,
+    ) -> None:
+        batch_size = int(piece_bitboards.shape[0])
+        if (
+            piece_bitboards.dtype != np.uint64
+            or piece_bitboards.shape != (batch_size, 12)
+            or not piece_bitboards.flags.c_contiguous
+            or not piece_bitboards.flags.aligned
+        ):
+            raise ValueError("piece_bitboards must be aligned contiguous uint64 with shape (batch, 12)")
+        if (
+            repetition_values.dtype != np.float32
+            or repetition_values.shape != (batch_size,)
+            or not repetition_values.flags.c_contiguous
+            or not repetition_values.flags.aligned
+        ):
+            raise ValueError("repetition_values must be aligned contiguous float32 with shape (batch,)")
+        if (
+            output.shape != (batch_size, 2, 13, 8, 8)
+            or output.dtype not in (np.dtype(np.float16), np.dtype(np.float32))
+            or not output.flags.aligned
+            or not output.flags.writeable
+            or output.strides[0] < 2 * 13 * 8 * 8 * output.dtype.itemsize
+            or output.strides[0] % output.dtype.itemsize != 0
+            or output.strides[1:] != (
+                13 * 8 * 8 * output.dtype.itemsize,
+                8 * 8 * output.dtype.itemsize,
+                8 * output.dtype.itemsize,
+                output.dtype.itemsize,
+            )
+        ):
+            raise ValueError("output must have shape (batch, 2, 13, 8, 8) with contiguous pairs")
+        if output.dtype == np.float16:
+            function = self._library.mcts_v10_history_pair_batch_f16
+        else:
+            function = self._library.mcts_v10_history_pair_batch_f32
+        status = function(
+            _pointer(piece_bitboards), _pointer(repetition_values), batch_size,
+            int(output.strides[0] // output.dtype.itemsize), _pointer(output),
+        )
+        if status != 0:
+            raise RuntimeError(f"mcts_v10_history_pair_batch failed with status {status}")
 
     def write_v10_history_frame_planes(
         self,
@@ -871,11 +1041,21 @@ class NativeMCTSKernels:
         use_mixed_value: bool,
         q_range_floor: float,
         output: np.ndarray,
+        q_confidence_visits: float = 0.0,
+        evidence: np.ndarray | None = None,
     ) -> None:
+        if evidence is not None and (
+            evidence.dtype != np.float64 or evidence.shape != (visits.size, 4)
+            or not evidence.flags.c_contiguous
+        ):
+            raise ValueError("completed_q evidence must be a contiguous float64 (edges, 4) array")
+        if (output.dtype != np.float64 or output.size < visits.size
+                or not output.flags.c_contiguous or not output.flags.writeable):
+            raise ValueError("completed_q requires a writable contiguous float64 output per edge")
         status = self._library.mcts_completed_q(
             _pointer(visits), _pointer(value_sums), _pointer(priors), visits.size,
-            raw_value, int(use_mixed_value), q_range_floor,
-            _pointer(output),
+            raw_value, int(use_mixed_value), q_range_floor, q_confidence_visits,
+            _pointer(output), None if evidence is None else _pointer(evidence),
         )
         if status != 0:
             raise RuntimeError(f"mcts_completed_q failed with status {status}")
@@ -992,6 +1172,7 @@ class NativeMCTSKernels:
         q_scale_visit_exponent: float,
         q_range_floor: float,
         use_mixed_value: bool,
+        q_confidence_visits: float = 0.0,
     ):
         return NativeMCTSForest(
             self,
@@ -1001,6 +1182,7 @@ class NativeMCTSKernels:
             q_scale_visit_knee=q_scale_visit_knee,
             q_scale_visit_exponent=q_scale_visit_exponent,
             q_range_floor=q_range_floor,
+            q_confidence_visits=q_confidence_visits,
             use_mixed_value=use_mixed_value,
         )
 
@@ -1018,6 +1200,7 @@ class NativeMCTSForest:
         q_scale_visit_exponent: float,
         q_range_floor: float,
         use_mixed_value: bool,
+        q_confidence_visits: float = 0.0,
     ):
         self.kernels = kernels
         self._lib = kernels._library
@@ -1027,6 +1210,7 @@ class NativeMCTSForest:
             float(q_scale_visit_knee),
             float(q_scale_visit_exponent),
             float(q_range_floor),
+            float(q_confidence_visits),
             int(bool(use_mixed_value)),
             4096,
             65536,

@@ -34,6 +34,8 @@ class ReplayBatch:
     search_visits_inherited_credit: torch.Tensor
     reply_action_indices: torch.Tensor
     reply_targets: torch.Tensor
+    policy_target_proven: torch.Tensor
+    game_ply_indices: torch.Tensor
 
     @classmethod
     def from_tuple(cls, batch: Sequence[torch.Tensor]) -> "ReplayBatch":
@@ -41,8 +43,7 @@ class ReplayBatch:
         if isinstance(batch, cls):
             return batch
         if len(batch) >= 18:
-            fields = list(batch[:24])
-            fields.extend([None] * (24 - len(fields)))
+            fields = list(batch[:26])
         elif len(batch) >= 13:
             fields = list(batch[:13]) + [None] * 11
         elif len(batch) >= 11:
@@ -69,8 +70,8 @@ class ReplayBatch:
                 policy_indices, policy_mask,
             ] + [None] * 10
 
-        if len(fields) < 24:
-            fields.extend([None] * (24 - len(fields)))
+        if len(fields) < 26:
+            fields.extend([None] * (26 - len(fields)))
 
         value_targets = fields[4]
         policy_sample_weights = fields[5]
@@ -89,6 +90,8 @@ class ReplayBatch:
             (21, policy_sample_weights, -1, torch.int32),
             (22, policy_sample_weights, -1, torch.int16),
             (23, policy_sample_weights, -1, torch.int16),
+            (24, policy_sample_weights, False, torch.bool),
+            (25, policy_sample_weights, -1, torch.int16),
         )
         for index, template, fill_value, dtype in defaults:
             if fields[index] is None:
@@ -98,3 +101,38 @@ class ReplayBatch:
                     dtype=dtype,
                 )
         return cls(*fields)
+
+
+def replay_fullmove_indices(boards, game_ply_indices, input_encoder_id, *, max_fullmove=None):
+    """Use current-position metadata when available, otherwise physical game ply.
+
+    V10 history frames contain piece/repetition planes only, so plane 15 is a
+    historical piece plane. Its actual current fullmove is not encoded; replay
+    retains the game's physical ply for phase diagnostics instead. V9 stacks
+    history first and the current frame last.
+    """
+    if input_encoder_id == "planes_history_v2":
+        if game_ply_indices is None:
+            return None
+        plies = game_ply_indices.to(device=boards.device, dtype=torch.float32).reshape(-1)
+        valid = torch.isfinite(plies) & (plies >= 0.0)
+        fullmoves = torch.where(
+            valid,
+            torch.floor(plies / 2.0) + 1.0,
+            torch.full_like(plies, float("nan")),
+        )
+    elif input_encoder_id == "planes_history_v1":
+        if boards.dim() < 4 or boards.size(1) < 16:
+            return None
+        current_fullmove_plane = boards.size(1) - 1
+        fullmoves = torch.round(boards[:, current_fullmove_plane, 0, 0].float() * 100.0)
+        fullmoves = torch.where(
+            fullmoves > 0.0,
+            fullmoves,
+            torch.full_like(fullmoves, float("nan")),
+        )
+    else:
+        return None
+    if max_fullmove is not None:
+        fullmoves = fullmoves.clamp(min=1.0, max=float(max_fullmove))
+    return fullmoves

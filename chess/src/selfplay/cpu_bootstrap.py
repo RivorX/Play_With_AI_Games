@@ -438,10 +438,11 @@ def bootstrap_cpu_torch_worker(
         platform_name=sys.platform,
         wheel_tag=expected_wheel_tag,
     )
-    if (target_module, target_name) != (
-        "src.selfplay.workers",
-        "persistent_selfplay_worker",
-    ):
+    supported_targets = {
+        ("src.selfplay.workers", "persistent_selfplay_worker"),
+        ("src.training.rl.trainer", "_eval_central_worker"),
+    }
+    if (target_module, target_name) not in supported_targets:
         raise ValueError(
             f"Unsupported CPU worker target {target_module}.{target_name}."
         )

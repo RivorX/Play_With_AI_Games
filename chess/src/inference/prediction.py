@@ -84,6 +84,18 @@ def predict_raw_policy(
     return policy_logits
 
 
+def _fresh_prediction_provenance(batch_size: int) -> dict[str, Any]:
+    """Build attribution for a batch evaluated entirely by the network."""
+    return {
+        "schema_version": _PREDICTION_PROVENANCE_SCHEMA_VERSION,
+        "row_sources": ["fresh_nn"] * batch_size,
+        "nn_evaluated_positions": batch_size,
+        "cache_hits": 0,
+        "dedup_hits": 0,
+        "provenance_complete": True,
+    }
+
+
 def _prediction_provenance_for_sources(
     row_sources: Any, batch_size: int | None = None
 ) -> dict[str, Any]:
@@ -103,17 +115,15 @@ def _prediction_provenance_for_sources(
         aligned = len(sources) == expected
         if not aligned:
             sources = ["unknown"] * expected
-    complete = aligned and all(source != "unknown" for source in sources)
-    counts = {"fresh_nn": 0, "cache_hit": 0, "deduplicated": 0}
-    for source in sources:
-        if source in counts:
-            counts[source] += 1
+    complete = aligned and "unknown" not in sources
+    cache_hits = sources.count("cache_hit") if complete else None
+    dedup_hits = sources.count("deduplicated") if complete else None
     return {
         "schema_version": _PREDICTION_PROVENANCE_SCHEMA_VERSION,
         "row_sources": sources,
-        "nn_evaluated_positions": counts["fresh_nn"] if complete else None,
-        "cache_hits": counts["cache_hit"] if complete else None,
-        "dedup_hits": counts["deduplicated"] if complete else None,
+        "nn_evaluated_positions": len(sources) - cache_hits - dedup_hits if complete else None,
+        "cache_hits": cache_hits,
+        "dedup_hits": dedup_hits,
         "provenance_complete": complete,
     }
 
@@ -235,13 +245,8 @@ def predict_raw(
     if graph_runner is not None and kwargs == {"apply_log_softmax": False}:
         outputs = _raw_output_pair(graph_runner.run_forward(inputs), inputs)
         if provenance is not None:
-            _copy_prediction_provenance(
-                provenance,
-                _prediction_provenance_for_sources(
-                    ["fresh_nn"] * int(outputs[0].shape[0])
-                ),
-                int(outputs[0].shape[0]),
-            )
+            provenance.clear()
+            provenance.update(_fresh_prediction_provenance(int(outputs[0].shape[0])))
         return outputs
 
     amp_context = nullcontext()
@@ -263,7 +268,7 @@ def predict_raw(
     if provenance is not None:
         batch_size = int(outputs[0].shape[0])
         if isinstance(model, torch.nn.Module):
-            source_info = _prediction_provenance_for_sources(["fresh_nn"] * batch_size)
+            source_info = _fresh_prediction_provenance(batch_size)
         elif bool(getattr(model, "_is_remote_inference_client", False)):
             _copy_prediction_provenance(
                 provenance,
@@ -275,7 +280,8 @@ def predict_raw(
             source_info = _prediction_provenance_for_sources(
                 ["unknown"] * batch_size
             )
-        _copy_prediction_provenance(provenance, source_info, batch_size)
+        provenance.clear()
+        provenance.update(source_info)
     return outputs
 
 

@@ -339,18 +339,21 @@ _RL_DEFAULTS = {
     # 48-game request batches while avoiding the 18-process RAM cliff on 32 GiB.
     'self_play_device': 'cuda', 'self_play_worker_auto_multiplier': 0.75,
     'max_batch_games_per_worker': 48,
-    'self_play_randomize_learner_color': True, 'self_play_store_frozen_best_positions': False,
     'mcts_algorithm': 'gumbel',
     'mcts_dynamic_budget_strategy': 'feedback',
     'mcts_search_efficiency_feedback_enabled': True,
     'mcts_gumbel_root_schedule': 'standard',
     'mcts_gumbel_reuse_q_scale': 'fresh',
     'mcts_gumbel_c_scale': 0.10, 'mcts_gumbel_q_range_floor': 0.25,
+    'mcts_gumbel_q_confidence_visits': 0.0,
+    'mcts_gumbel_target_q_confidence_visits': None,
+    'mcts_gumbel_target_q_evidence': False,
     # Exponent 1 preserves the historical linear Q-growth exactly. Values
     # below 1 soften only the visit-driven growth after the knee.
     'mcts_gumbel_q_scale_visit_knee': 256.0,
     'mcts_gumbel_q_scale_visit_exponent': 1.0,
     'mcts_gumbel_target_temperature': 0.95,
+    'mcts_root_mate_check': True,
     'mcts_single_root_batch_cap': 0,
     'mcts_local_cuda_graph_forward': None,
     'mcts_reuse_tree': True, 'mcts_tree_reuse_visit_credit_enabled': True,
@@ -397,7 +400,7 @@ _RL_DEFAULTS = {
     'actor_guard_confidence_z': 1.28,
     'promotion_score_lower_bound_min': 0.50, 'promotion_require_anchor_non_regression': False,
     # Kept only when reading legacy configs; raw NN can never gate promotion.
-    'promotion_no_mcts_gate_enabled': False, 'promotion_no_mcts_score_rate_min': 0.48,
+    'promotion_no_mcts_score_rate_min': 0.48,
     'promotion_anchor_min_score_rate': 0.50, 'promotion_anchor_min_true_win_rate': 0.0,
     'promotion_anchor_no_mcts_gate_enabled': False,
     'promotion_anchor_no_mcts_score_rate_min': 0.50,
@@ -503,6 +506,7 @@ def normalize_rl_config(config):
         _validate_gumbel_reuse_q_scale(rl_cfg['mcts_gumbel_reuse_q_scale'])
         rl_cfg.setdefault('mcts_gumbel_q_scale_visit_knee', 256.0)
         rl_cfg.setdefault('mcts_gumbel_q_scale_visit_exponent', 1.0)
+        _validate_q_confidence_visits(rl_cfg)
         _validate_gumbel_q_scale_visit_curve(
             rl_cfg['mcts_gumbel_q_scale_visit_knee'],
             rl_cfg['mcts_gumbel_q_scale_visit_exponent'],
@@ -559,6 +563,7 @@ def normalize_rl_config(config):
     _validate_gumbel_root_schedule(normalized['mcts_gumbel_root_schedule'])
     _validate_local_cuda_graph_forward(normalized['mcts_local_cuda_graph_forward'])
     _validate_gumbel_reuse_q_scale(normalized['mcts_gumbel_reuse_q_scale'])
+    _validate_q_confidence_visits(normalized)
     _validate_gumbel_q_scale_visit_curve(
         normalized['mcts_gumbel_q_scale_visit_knee'],
         normalized['mcts_gumbel_q_scale_visit_exponent'],
@@ -695,6 +700,8 @@ def _validate_search_efficiency_feedback_enabled(value):
 
 def _validate_dynamic_budget_config(rl_cfg):
     """Validate the public per-root adaptive simulation-budget bounds."""
+    if type(rl_cfg.get('mcts_root_mate_check', True)) is not bool:
+        raise ValueError('reinforcement_learning.search.root_mate_check must be true or false')
     enabled_key = 'mcts_dynamic_budget_enabled'
     if enabled_key in rl_cfg and type(rl_cfg[enabled_key]) is not bool:
         raise ValueError(
@@ -753,6 +760,19 @@ def _validate_gumbel_reuse_q_scale(value):
             "reinforcement_learning.search.gumbel_reuse_q_scale must be "
             f"'fresh' or 'total'; got {value!r}"
         )
+
+
+def _validate_q_confidence_visits(cfg):
+    if not isinstance(cfg.setdefault('mcts_gumbel_calibrate_q_range', False), bool):
+        raise ValueError('reinforcement_learning.search.gumbel_calibrate_q_range must be boolean')
+    if not isinstance(cfg.setdefault('mcts_gumbel_target_q_evidence', False), bool):
+        raise ValueError('reinforcement_learning.search.gumbel_target_q_evidence must be boolean')
+    for key, default in (('gumbel_q_confidence_visits', 0.0), ('gumbel_target_q_confidence_visits', None)):
+        value = cfg.setdefault('mcts_' + key, default)
+        if value is None and default is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f'reinforcement_learning.search.{key} must be finite and >= 0')
 
 
 def _validate_gumbel_q_scale_visit_curve(knee, exponent):

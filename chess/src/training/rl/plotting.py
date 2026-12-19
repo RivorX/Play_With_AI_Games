@@ -166,6 +166,62 @@ def _series(rows, column):
     return xs, ys
 
 
+def _fixed_il_elo_observations(main_rows, performance_rows):
+    """Convert fixed-IL arena scores to Elo and rates using logged runtime.
+
+    Matchpoints of exactly zero or one imply unbounded Elo and are omitted.
+    Rates compare adjacent observations only when both have a known identical
+    MCTS budget. Runtime is accumulated over the full performance CSV, so rows
+    before and after resume boundaries contribute to elapsed training time.
+    """
+    durations = {}
+    for row in performance_rows:
+        iteration = _number(row.get("iteration"))
+        duration = _number(row.get("iteration_total_time_s"))
+        if iteration is not None and duration is not None and duration >= 0.0:
+            durations[int(iteration)] = duration
+
+    cumulative_seconds = {}
+    elapsed = 0.0
+    for iteration in sorted(durations):
+        elapsed += durations[iteration]
+        cumulative_seconds[iteration] = elapsed
+
+    observations_by_budget = {}
+    for row in main_rows:
+        iteration = _number(row.get("iteration"))
+        score = _number(row.get("anchor_score_rate"))
+        simulations = _number(row.get("anchor_eval_simulations"))
+        if (iteration is None or score is None or not 0.0 < score < 1.0
+                or simulations is None or simulations <= 0.0):
+            continue
+        iteration = int(iteration)
+        simulations = int(simulations)
+        elo = 400.0 * math.log10(score / (1.0 - score))
+        observation = {
+            "iteration": iteration,
+            "elo": elo,
+            "elapsed_seconds": cumulative_seconds.get(iteration),
+        }
+        observations_by_budget.setdefault(simulations, []).append(observation)
+
+    latest_rate = None
+    for simulations, observations in observations_by_budget.items():
+        observations.sort(key=lambda item: item["iteration"])
+        for previous, current in zip(observations, observations[1:]):
+            before = previous["elapsed_seconds"]
+            after = current["elapsed_seconds"]
+            interval_iterations = range(previous["iteration"] + 1, current["iteration"] + 1)
+            if (before is None or after is None or after <= before
+                    or any(iteration not in durations for iteration in interval_iterations)):
+                continue
+            rate = (current["elo"] - previous["elo"]) / ((after - before) / 3600.0)
+            candidate = (current["iteration"], simulations, rate, (after - before) / 3600.0)
+            if latest_rate is None or candidate[0] > latest_rate[0]:
+                latest_rate = candidate
+    return observations_by_budget, latest_rate
+
+
 def _rl_reanalysis_plot_rows(rows):
     """Add plotted ratios only where their logged denominators are observed."""
     plotted = []
@@ -920,7 +976,15 @@ def _value_search_alignment_panel(ax, rows, *, break_after=None):
 
 def _promotion_strength_panel(ax, rows, rl_cfg):
     """Show promotion evidence without combining distinct evaluation protocols."""
-    _style(ax, "Promotion evidence", percent=True)
+    _style(ax, "Arena scores", percent=True)
+    paired_protocol = (
+        str(rl_cfg.get("promotion_protocol") or "").strip().lower() == "paired_sprt"
+        or any(
+            str(row.get("eval_stage") or "").strip().lower().startswith("arena:")
+            or bool(str(row.get("promotion_arena_json") or "").strip())
+            for row in rows
+        )
+    )
     selector_score_min = float(rl_cfg.get("score_rate_threshold", 0.55) or 0.55)
     selector_lb_min = float(
         rl_cfg.get("promotion_score_lower_bound_min", 0.50) or 0.50
@@ -938,21 +1002,23 @@ def _promotion_strength_panel(ax, rows, rl_cfg):
         1, int(_number(rl_cfg.get("eval_funnel_advanced_games")) or 192)
     )
 
-    # Keep thresholds visible as subtle guides; their concise values are
-    # summarized below the legend instead of becoming extra legend entries.
-    gate_color = "#6b7280"
-    for value, linestyle in (
-        (selector_score_min, ":"),
-        (confirmation_score_min, "--"),
-        (raw_score_min, ":"),
-    ):
-        ax.axhline(value, color=gate_color, lw=0.8, ls=linestyle, alpha=0.48,
-                   zorder=0)
-    for value in sorted({selector_lb_min, confirmation_lb_min}):
-        ax.axhline(value, color="#374151", lw=0.9, ls="-.", alpha=0.62,
-                   zorder=0)
+    # These are fixed-look Wald gates from the legacy funnel. Paired SPRT
+    # decisions use anytime-valid e-process boundaries and must not inherit
+    # these visual guides or their lower-bound interpretation.
+    if not paired_protocol:
+        gate_color = "#6b7280"
+        for value, linestyle in (
+            (selector_score_min, ":"),
+            (confirmation_score_min, "--"),
+            (raw_score_min, ":"),
+        ):
+            ax.axhline(value, color=gate_color, lw=0.8, ls=linestyle, alpha=0.48,
+                       zorder=0)
+        for value in sorted({selector_lb_min, confirmation_lb_min}):
+            ax.axhline(value, color="#374151", lw=0.9, ls="-.", alpha=0.62,
+                       zorder=0)
 
-    selector, raw_nn, holdout = [], [], []
+    selector, raw_nn, holdout, paired_arena, anchor, historical = [], [], [], [], [], []
     for row in rows:
         iteration = _number(row.get("iteration"))
         if iteration is None:
@@ -962,21 +1028,47 @@ def _promotion_strength_panel(ax, rows, rl_cfg):
         count = int(_number(row.get("eval_games")) or 0)
         stage = str(row.get("eval_stage") or "").strip().lower()
         is_full = stage == "funnel:advanced" and count >= advanced_games
+        arena_payload = {}
+        try:
+            parsed_arena = json.loads(str(row.get("promotion_arena_json") or "{}"))
+            arena_payload = parsed_arena if isinstance(parsed_arena, dict) else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+        is_paired_row = (
+            paired_protocol
+            or stage.startswith("arena:")
+            or bool(arena_payload)
+            or str(row.get("promotion_status") or "").strip().lower().startswith("paired sprt ")
+        )
         if score is not None:
             candidate_status = str(
                 row.get("mcts_candidate_status") or row.get("promotion_status") or ""
             ).strip().lower()
-            selector.append({
-                "x": int(iteration), "score": score,
-                "lower": _number(row.get("eval_score_lower_bound")),
-                "upper": _number(row.get("eval_score_upper_bound")),
-                "games": count, "full": is_full, "status": candidate_status,
-                "decision_status": str(row.get("promotion_status") or "").strip().lower(),
-            })
+            if is_paired_row:
+                arena_status = str(
+                    arena_payload.get("status")
+                    or (stage.split(":", 1)[1] if stage.startswith("arena:") else "")
+                    or candidate_status.removeprefix("paired sprt ").split(" ", 1)[0]
+                ).strip().lower()
+                paired_arena.append({
+                    "x": int(iteration), "score": score,
+                    # The CSV Wald bound is not a paired-SPRT decision bound.
+                    "lower": None, "upper": None,
+                    "games": int(_number(arena_payload.get("games")) or count),
+                    "full": True, "paired_status": arena_status,
+                })
+            else:
+                selector.append({
+                    "x": int(iteration), "score": score,
+                    "lower": _number(row.get("eval_score_lower_bound")),
+                    "upper": _number(row.get("eval_score_upper_bound")),
+                    "games": count, "full": is_full, "status": candidate_status,
+                    "decision_status": str(row.get("promotion_status") or "").strip().lower(),
+                })
 
         # Missing means unmeasured; never coerce raw NN evidence to zero.
         raw_score = _number(row.get("no_mcts_score_rate"))
-        if raw_score is not None:
+        if raw_score is not None and not is_paired_row:
             raw_nn.append({
                 "x": int(iteration), "score": raw_score,
                 "lower": _number(row.get("no_mcts_score_lower_bound")),
@@ -986,7 +1078,7 @@ def _promotion_strength_panel(ax, rows, rl_cfg):
             })
 
         holdout_score = _number(row.get("promotion_confirmation_score_rate"))
-        if holdout_score is not None:
+        if holdout_score is not None and not is_paired_row:
             holdout.append({
                 "x": int(iteration), "score": holdout_score,
                 "lower": _number(row.get("promotion_confirmation_score_lower_bound")),
@@ -995,16 +1087,28 @@ def _promotion_strength_panel(ax, rows, rl_cfg):
                 "status": str(row.get("promotion_confirmation_status") or "").strip().lower(),
             })
 
-    if not selector and not raw_nn and not holdout:
-        _no_data(ax, "Promotion funnel telemetry is unavailable in this CSV")
+        for series, score_key, lower_key in (
+            (anchor, "anchor_score_rate", "anchor_score_lower_bound"),
+            (historical, "historical_eval_score_rate", "historical_eval_score_lower_bound"),
+        ):
+            reference_score = _number(row.get(score_key))
+            if reference_score is not None:
+                series.append({
+                    "x": int(iteration), "score": reference_score,
+                    "lower": _number(row.get(lower_key)), "upper": None,
+                })
+
+    all_evidence = selector + raw_nn + holdout + paired_arena + anchor + historical
+    if not all_evidence:
+        _no_data(ax, "Arena telemetry is unavailable in this CSV")
         return False
 
-    def draw_evidence(items, *, offset, color, label, marker):
+    def draw_evidence(items, *, offset, color, label, marker, connect=True):
         """Draw one protocol, preserving sparse stages and logged intervals."""
         # Do not draw a continuous trend across iterations where that protocol
         # was not run. In particular, holdout evidence is intentionally sparse.
         segment = []
-        for item in sorted(items, key=lambda value: value["x"]):
+        for item in sorted(items, key=lambda value: value["x"]) if connect else ():
             if segment and item["x"] != segment[-1]["x"] + 1:
                 if len(segment) > 1:
                     ax.plot(
@@ -1034,19 +1138,43 @@ def _promotion_strength_panel(ax, rows, rl_cfg):
                 )
 
             candidate_state = item.get("candidate_status", "")
+            paired_state = item.get("paired_status", "")
+            paired_style = {
+                "accept": ("*", "#15803d", "#15803d", "ACCEPT"),
+                "reject": ("X", "#b91c1c", "#b91c1c", "REJECT"),
+                "inconclusive": ("o", "#d97706", "#d97706", "INCONCLUSIVE"),
+                "continue": ("^", "#6b7280", "#6b7280", "CONTINUE"),
+            }.get(paired_state)
             # Only the persisted candidate state means promotion. A passing
             # holdout is evidence, not itself a promotion decision.
             promoted = candidate_state == "promoted" or candidate_state.startswith("promoted:")
             archived = candidate_state == "archived"
-            point_marker = "*" if promoted else ("h" if archived else item.get("marker", marker))
-            face = color if item.get("full", True) or promoted or archived else "white"
-            edge = "#15803d" if promoted else ("#a16207" if archived else color)
+            point_marker = (
+                paired_style[0] if paired_style else
+                ("*" if promoted else ("h" if archived else item.get("marker", marker)))
+            )
+            face = (
+                paired_style[1] if paired_style and paired_state != "inconclusive" else
+                ("white" if paired_style else
+                 (color if item.get("full", True) or promoted or archived else "white"))
+            )
+            edge = (
+                paired_style[2] if paired_style else
+                ("#15803d" if promoted else ("#a16207" if archived else color))
+            )
             ax.scatter(
                 [x], [score], marker=point_marker,
-                s=68 if promoted else (48 if archived else 33),
+                s=68 if promoted or paired_state == "accept" else (48 if archived else 40 if paired_style else 33),
                 facecolors=face, edgecolors=edge, linewidths=1.0, zorder=6,
                 label=label,
             )
+            if paired_style:
+                ax.annotate(
+                    paired_style[3], (x, score), xytext=(0, 7),
+                    textcoords="offset points", ha="center", va="bottom",
+                    fontsize=5.8, color=paired_style[2], fontweight="bold",
+                    clip_on=False,
+                )
 
     for item in selector:
         item["candidate_status"] = item["status"]
@@ -1054,26 +1182,34 @@ def _promotion_strength_panel(ax, rows, rl_cfg):
     draw_evidence(selector, offset=-0.14, color=_COLORS[0],
                   label="selector MCTS", marker="o")
     draw_evidence(raw_nn, offset=0.0, color=_COLORS[3],
-                  label="raw NN safety", marker="s")
+                  label="raw NN vs champion", marker="s")
     draw_evidence(holdout, offset=0.14, color="#c2410c",
                   label="independent confirmation", marker="D")
+    draw_evidence(paired_arena, offset=0.0, color="#0f766e",
+                  label="paired arena (SPRT)", marker="o", connect=False)
+    draw_evidence(anchor, offset=-0.28, color="#15803d",
+                  label="MCTS vs fixed IL", marker="v", connect=False)
+    draw_evidence(historical, offset=0.28, color="#9333ea",
+                  label="MCTS vs earlier champion", marker="P", connect=False)
 
     ax.axhline(0.5, color="#374151", lw=0.8, ls="--", alpha=0.7)
     # Keep the historical framing when all results fit, but expand it for
     # weak/partial evaluations instead of silently clipping them (for example,
     # a 29% 48-game preliminary result). Include interval endpoints and gates
     # so both evidence and decision thresholds remain visible.
-    evidence = [item["score"] for item in selector + raw_nn + holdout]
+    evidence = [item["score"] for item in all_evidence]
     evidence.extend(
         endpoint
-        for item in selector + raw_nn + holdout
+        for item in all_evidence
         for endpoint in (item["lower"], item["upper"])
         if endpoint is not None
     )
-    evidence.extend([
-        0.5, selector_score_min, confirmation_score_min, raw_score_min,
-        selector_lb_min, confirmation_lb_min,
-    ])
+    evidence.append(0.5)
+    if not paired_protocol:
+        evidence.extend([
+            selector_score_min, confirmation_score_min, raw_score_min,
+            selector_lb_min, confirmation_lb_min,
+        ])
     evidence = [value for value in evidence if value is not None and math.isfinite(value)]
     data_min, data_max = min(evidence), max(evidence)
     span = data_max - data_min
@@ -1085,6 +1221,7 @@ def _promotion_strength_panel(ax, rows, rl_cfg):
     ax.set_xlabel("iteration", fontsize=7)
     handles, labels = ax.get_legend_handles_labels()
     unique = {}
+    from matplotlib.lines import Line2D
     for handle, label in zip(handles, labels):
         unique.setdefault(label, handle)
     marker_handles = []
@@ -1093,7 +1230,18 @@ def _promotion_strength_panel(ax, rows, rl_cfg):
     if any(item["candidate_status"] == "promoted" or
            str(item["candidate_status"]).startswith("promoted:") for item in selector):
         marker_handles.append(("*", "#15803d", "promoted"))
-    from matplotlib.lines import Line2D
+    paired_legend = (
+        ("*", "#15803d", "SPRT accept", "accept"),
+        ("X", "#b91c1c", "SPRT reject", "reject"),
+        ("o", "#d97706", "SPRT inconclusive", "inconclusive"),
+    )
+    for symbol, color, label, status in paired_legend:
+        if any(item.get("paired_status") == status for item in paired_arena):
+            unique[label] = Line2D(
+                [], [], linestyle="none", marker=symbol,
+                markerfacecolor=("white" if status == "inconclusive" else color),
+                markeredgecolor=color, markersize=6,
+            )
     for symbol, color, label in marker_handles:
         unique[label] = Line2D([], [], linestyle="none", marker=symbol,
                                markerfacecolor=color, markeredgecolor=color,
@@ -1104,14 +1252,15 @@ def _promotion_strength_panel(ax, rows, rl_cfg):
         bbox_to_anchor=(0.5, -0.22), borderaxespad=0.0,
         columnspacing=0.9, handlelength=1.4,
     )
-    ax.text(
-        0.5, -0.39,
-        f"Gates: selector {selector_score_min:.0%} / LB {selector_lb_min:.0%}"
-        f"  ·  raw NN {raw_score_min:.0%}"
-        f"  ·  holdout {confirmation_score_min:.0%} / LB {confirmation_lb_min:.0%}",
-        transform=ax.transAxes, ha="center", va="top", fontsize=5.8,
-        color="#4b5563", clip_on=False,
-    )
+    if not paired_protocol:
+        ax.text(
+            0.5, -0.39,
+            f"Gates: selector {selector_score_min:.0%} / LB {selector_lb_min:.0%}"
+            f"  ·  raw NN {raw_score_min:.0%}"
+            f"  ·  holdout {confirmation_score_min:.0%} / LB {confirmation_lb_min:.0%}",
+            transform=ax.transAxes, ha="center", va="top", fontsize=5.8,
+            color="#4b5563", clip_on=False,
+        )
     return True
 
 
@@ -2101,7 +2250,43 @@ def render_rl_main(main_csv_path, data_quality_csv_path, performance_csv_path, o
             alpha=0.95,
         )
         shown = True
-    _legend_below(ax, ncol=min(4, 1 + len(mcts_series)))
+
+    fixed_il, latest_fixed_il_rate = _fixed_il_elo_observations(main, performance)
+    fixed_ax = None
+    if fixed_il:
+        fixed_ax = ax.twinx()
+        fixed_palette = ("#0f766e", "#a21caf", "#b45309", "#4d7c0f")
+        for index, (simulations, observations) in enumerate(sorted(fixed_il.items())):
+            fixed_ax.plot(
+                [item["iteration"] for item in observations],
+                [item["elo"] for item in observations],
+                color=fixed_palette[index % len(fixed_palette)],
+                label=f"vs frozen IL @{simulations}",
+                marker="D",
+                markersize=3.5,
+                linewidth=1.1,
+                linestyle="--",
+                alpha=0.9,
+            )
+            shown = True
+        fixed_ax.set_ylabel("Elo vs frozen IL (fixed arena)", fontsize=7)
+        fixed_ax.tick_params(axis="y", labelsize=7, colors="#0f766e")
+        if latest_fixed_il_rate is not None:
+            _, simulations, rate, elapsed_hours = latest_fixed_il_rate
+            rate_text = f"latest fixed IL @{simulations}: {rate:+.1f} Elo/h over {elapsed_hours:.2f} logged h"
+        else:
+            rate_text = "fixed IL Elo/h unavailable: need two timed observations at one budget"
+        fixed_ax.text(
+            0.02, 0.04, rate_text,
+            transform=fixed_ax.transAxes,
+            ha="left", va="bottom", fontsize=6.5, color="#0f766e",
+            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.78, "pad": 1.5},
+        )
+    _legend_below(
+        ax,
+        *((fixed_ax,) if fixed_ax is not None else ()),
+        ncol=min(5, 1 + len(mcts_series) + len(fixed_il)),
+    )
     if not shown:
         _no_data(ax)
 

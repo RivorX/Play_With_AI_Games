@@ -97,9 +97,11 @@ if not _is_spawned_worker_process():
 
     from src.model import (
         MODEL_REGISTRY,
+        config_for_model_spec,
         create_model,
         load_checkpoint_file,
         normalize_state_dict_keys,
+        resolve_model_spec,
         save_checkpoint,
     )
     from src.models.checkpoints import restore_rng_state
@@ -123,6 +125,7 @@ if not _is_spawned_worker_process():
 
     # Import training modules
     from src.common.logger import TrainingLogger
+    from src.common.msvc import prepare_windows_msvc_environment
     from src.common.torch_cache import configure_torch_compile_cache
     from src.evaluation.elo_runner import (
         build_final_elo_config,
@@ -138,7 +141,6 @@ if not _is_spawned_worker_process():
     from src.models.catalog import load_checkpoint_metadata, persist_checkpoint_elo_metadata
     from src.training.rl.replay import (
         REPLAY_SOURCE_CHAMPION,
-        REPLAY_SOURCE_LEARNER,
         ReplayBuffer,
     )
     from src.training.rl.search_control import RegretOpeningArchive
@@ -157,6 +159,7 @@ if not _is_spawned_worker_process():
         prepare_eval_central_runtime,
         _resolve_eval_opening_lines,
         _policy_correction_fraction_metrics as _policy_correction_fractions,
+        sparse_policy_kl_from_ce,
         train_on_batch_rl,
     )
     from src.training.rl.startup import (
@@ -179,7 +182,6 @@ if not _is_spawned_worker_process():
     from src.common.metrics import MetricsCalculator
     from src.common.runtime import (
         build_rl_experiment_name,
-        build_model_file_tag,
         build_model_architecture_metadata,
         architecture_scoped_directory,
         legacy_architecture_scoped_file,
@@ -194,6 +196,7 @@ if not _is_spawned_worker_process():
         combine_eval_stats as _combine_eval_stats,
         empty_eval_stats as _empty_eval_stats,
         eval_mcts_move_metrics as _eval_mcts_move_metrics,
+        _paired_evidence_error,
         paired_score_standard_error as _paired_score_standard_error,
         promotion_anchor_safety_decision as _promotion_anchor_safety_decision,
         promotion_confirmation_decision as _promotion_confirmation_decision,
@@ -201,7 +204,6 @@ if not _is_spawned_worker_process():
         promotion_raw_nn_decision as _promotion_nn_safety_decision,
         safe_score_rate as _safe_score_rate,
         score_rate_lower_bound as _score_rate_lower_bound,
-        score_rate_standard_error as _score_rate_standard_error,
         score_rate_upper_bound as _score_rate_upper_bound,
         evaluate_mcts_selector_funnel as _run_cumulative_promotion_funnel,
     )
@@ -219,17 +221,21 @@ if not _is_spawned_worker_process():
         from src.evaluation.promotion_holdout import (
             promotion_holdout_suite_capacity,
             promotion_holdout_ledger_status,
+            promotion_holdout_root_status,
             reserve_promotion_holdout_suites,
+            reserve_promotion_holdout_roots,
             finish_promotion_holdout_reservation,
             validate_promotion_holdout_bank,
         )
         _PROMOTION_HOLDOUT_IMPORT_ERROR = None
     except Exception as _promotion_holdout_import_exc:
         # Keep diagnostics importable if the bank package is missing; promotion
-        # remains fail-closed when a candidate reaches independent confirmation.
+        # fails closed before it can record or use holdout evidence.
         promotion_holdout_suite_capacity = None
         promotion_holdout_ledger_status = None
+        promotion_holdout_root_status = None
         reserve_promotion_holdout_suites = None
+        reserve_promotion_holdout_roots = None
         finish_promotion_holdout_reservation = None
         validate_promotion_holdout_bank = None
         _PROMOTION_HOLDOUT_IMPORT_ERROR = (
@@ -286,7 +292,7 @@ _MCTS_BUDGET_QUALITY_COUNT_FIELDS = {
     'samples', 'useful_change_count', 'fresh_sim_samples',
 }
 _ACTOR_GUARD_FAILURES = 2
-_ACTOR_GUARD_CONTRACT_VERSION = 2
+_ACTOR_GUARD_CONTRACT_VERSION = 4
 _RL_HOLDOUT_FRACTION = 0.05
 _RL_HOLDOUT_MAX_POSITIONS = 8192
 # A full compact replay is roughly 1.5 GiB at the current adaptive capacity.
@@ -560,23 +566,43 @@ def _teacher_cap_kld_sufficient_stats(source):
 
 
 def _validate_promotion_confirmation_setup(rl_cfg, full_config=None):
-    """Fail before self-play if independent promotion confirmation cannot run."""
+    """Validate the promotion holdout contract before self-play."""
     _apply_promotion_confirmation_config_defaults(rl_cfg)
+    promotion_protocol = str(rl_cfg.get('promotion_protocol', 'legacy_funnel'))
+    if promotion_protocol not in {'paired_sprt', 'legacy_funnel'}:
+        raise ValueError(f'Unsupported promotion_protocol: {promotion_protocol!r}')
+    if promotion_protocol == 'paired_sprt':
+        arena_max_games = int(rl_cfg.get('arena_max_games', 256))
+        arena_batch_games = int(rl_cfg.get('arena_batch_games', 32))
+        if not (8 <= arena_batch_games <= arena_max_games <= 256 and arena_max_games % 2 == arena_batch_games % 2 == 0):
+            raise ValueError('Paired SPRT requires even arena sizes between 8 and 256 games')
+        if int(rl_cfg.get('arena_simulations', 192)) < 1:
+            raise ValueError('arena_simulations must be positive')
+        null_score = float(rl_cfg.get('arena_null_score', 0.50))
+        alternative = float(rl_cfg.get('arena_alternative_score', 0.55))
+        if not 0.5 <= null_score < alternative < 1.0:
+            raise ValueError('Arena hypotheses require 0.5 <= null score < alternative score < 1')
+        for key in ('arena_alpha', 'arena_beta'):
+            if not 0.0 < float(rl_cfg.get(key, 0.05 if key == 'arena_alpha' else 0.10)) < 1.0:
+                raise ValueError(f'{key} must be between zero and one')
     if _PROMOTION_HOLDOUT_IMPORT_ERROR:
         raise RuntimeError(
-            'RL startup aborted before self-play: promotion confirmation bank '
+            'RL startup aborted before self-play: promotion holdout bank '
             f'is unavailable ({_PROMOTION_HOLDOUT_IMPORT_ERROR}).'
         )
-    if any(
-        item is None
-        for item in (
-            promotion_holdout_suite_capacity,
-            promotion_holdout_ledger_status,
-            validate_promotion_holdout_bank,
-        )
-    ):
+    required_holdout_apis = [
+        promotion_holdout_suite_capacity,
+        promotion_holdout_ledger_status,
+        finish_promotion_holdout_reservation,
+        validate_promotion_holdout_bank,
+    ]
+    if promotion_protocol == 'paired_sprt':
+        required_holdout_apis.extend((promotion_holdout_root_status, reserve_promotion_holdout_roots))
+    else:
+        required_holdout_apis.append(reserve_promotion_holdout_suites)
+    if any(item is None for item in required_holdout_apis):
         raise RuntimeError(
-            'RL startup aborted before self-play: promotion confirmation '
+            'RL startup aborted before self-play: promotion holdout '
             'selector or validator is unavailable.'
         )
     try:
@@ -587,7 +613,6 @@ def _validate_promotion_confirmation_setup(rl_cfg, full_config=None):
         mode = str(rl_cfg.get('promotion_confirmation_mode', 'legacy_192'))
         if mode not in ('legacy_192', 'independent_384'):
             raise ValueError(f'unsupported promotion confirmation mode {mode!r}')
-        suites_per_attempt = 2 if mode == 'independent_384' else 1
         if suite_offset < 0 or suite_offset >= suite_capacity:
             raise ValueError(
                 f'promotion confirmation suite offset {suite_offset} is outside '
@@ -601,16 +626,30 @@ def _validate_promotion_confirmation_setup(rl_cfg, full_config=None):
             raise ValueError('reserved promotion confirmation suites contain duplicates')
         if any(index < 0 or index >= suite_capacity for index in reserved_indices):
             raise ValueError('reserved promotion confirmation suite is outside bank capacity')
-        ledger_status = promotion_holdout_ledger_status(
-            reserved_indices=reserved_indices,
-            preferred_start_index=suite_offset,
-        )
-        if int(ledger_status.get('remaining', 0)) < suites_per_attempt:
+        if promotion_protocol == 'paired_sprt':
+            if promotion_holdout_root_status is None:
+                raise RuntimeError('paired promotion root-capacity selector is unavailable')
+            ledger_status = promotion_holdout_root_status(
+                reserved_indices=reserved_indices,
+                preferred_start_index=suite_offset,
+            )
+            required_capacity = arena_max_games // 2
+            available_capacity = int(ledger_status.get('remaining_roots', 0))
+            capacity_label = 'unique roots'
+        else:
+            ledger_status = promotion_holdout_ledger_status(
+                reserved_indices=reserved_indices,
+                preferred_start_index=suite_offset,
+            )
+            required_capacity = 2 if mode == 'independent_384' else 1
+            available_capacity = int(ledger_status.get('remaining', 0))
+            capacity_label = 'suites'
+        if available_capacity < required_capacity and promotion_protocol != 'paired_sprt':
             raise ValueError(
                 'promotion confirmation holdout exhausted before self-play: '
-                f'mode={mode}, need={suites_per_attempt}, '
-                f'remaining={ledger_status.get("remaining", 0)}, '
-                f'capacity={ledger_status.get("capacity", suite_capacity)}, '
+                f'mode={mode}, need={required_capacity} {capacity_label}, '
+                f'remaining={available_capacity}, '
+                f'capacity={ledger_status.get("root_capacity" if promotion_protocol == "paired_sprt" else "capacity", suite_capacity)}, '
                 f'historically_consumed={ledger_status.get("historical_suite_count", "unknown")}, '
                 f'ledger={ledger_status.get("ledger_path", "unknown")}'
             )
@@ -627,6 +666,8 @@ def _validate_promotion_confirmation_setup(rl_cfg, full_config=None):
                     'raw-NN diagnostic budget exceeds the unique fixed-opening '
                     f'capacity ({raw_opening_count} pairs / {2 * raw_opening_count} games)'
                 )
+        if promotion_protocol == 'paired_sprt':
+            return
         expected_games, expected_openings = (
             (_PROMOTION_CONFIRMATION_INDEPENDENT_384_GAMES,
              _PROMOTION_CONFIRMATION_INDEPENDENT_384_OPENINGS)
@@ -817,9 +858,8 @@ def _rl_run_artifact_metadata(logger, base_dir):
     return result
 
 
-def _saved_rl_run_version(checkpoint_path, base_dir):
+def _saved_rl_run_version(checkpoint, base_dir):
     """Read the RL run label from checkpoint metadata or its saved manifest."""
-    checkpoint = load_checkpoint_file(str(checkpoint_path), torch.device("cpu"))
     if not isinstance(checkpoint, dict):
         return None
     saved_version = checkpoint.get("rl_run_version")
@@ -928,7 +968,7 @@ def _build_eval_config_with_exact_simulations(config, simulations):
 
 
 def _update_actor_guard_state(consecutive_failures, guard_safe_now):
-    """Gate only the self-play actor; never mutate the continuous learner."""
+    """Switch both colors to the champion only after repeated MCTS regressions."""
     if bool(guard_safe_now):
         return True, 0
     failures = min(
@@ -938,32 +978,67 @@ def _update_actor_guard_state(consecutive_failures, guard_safe_now):
     return failures < _ACTOR_GUARD_FAILURES, failures
 
 
-def _actor_guard_evidence_is_safe(mcts_selfplay_safe):
-    """Protect self-play from search regression without suppressing policy recovery.
+def _paired_actor_guard(failures, stage, score, games, paired_se, z):
+    """SPRT rejects superiority, so require separate evidence of regression."""
+    if stage not in {'arena:reject', 'arena:inconclusive', 'arena:accept'}:
+        return None
+    if score is None or paired_se is None or not games:
+        return None
+    if not (0 <= score <= 1 and math.isfinite(paired_se) and paired_se >= 0 and games >= 2):
+        return None
+    upper = _score_rate_upper_bound(score, games, z, standard_error=paired_se)
+    return _update_actor_guard_state(failures, upper >= 0.50)
 
-    Raw-NN strength is a promotion contract, not an actor-selection contract.
-    Search can remain a strong policy-improvement operator while the raw policy
-    is temporarily weak. Replacing that learner with best-vs-best games removes
-    precisely the on-policy search targets needed to close the raw-policy gap.
-    """
-    return bool(mcts_selfplay_safe)
+
+def _resume_paired_guard(history_path, completed_iteration, best_iteration, z):
+    """Replay paired decisions and consume each intervention on the next generation."""
+    failures = 0
+    last_iteration = int(best_iteration)
+    try:
+        with Path(history_path).open(encoding='utf-8-sig', newline='') as source:
+            for row in csv.DictReader(line for line in source if not line.startswith('#')):
+                if not str(row.get('iteration', '')).isdigit():
+                    continue
+                number = int(row['iteration'])
+                if number <= last_iteration or number > completed_iteration:
+                    continue
+                last_iteration = number
+                if failures >= _ACTOR_GUARD_FAILURES:
+                    failures = 0
+                if not str(row.get('eval_stage', '')).startswith('arena:'):
+                    continue
+                if row['eval_stage'] == 'arena:accept':
+                    failures = 0
+                    continue
+                if not row.get('eval_score_se') or not row.get('score_rate'):
+                    continue
+                state = _paired_actor_guard(
+                    failures, row['eval_stage'], float(row['score_rate']),
+                    int(row['eval_games']), float(row['eval_score_se']), z,
+                )
+                if state is not None:
+                    _, failures = state
+    except (OSError, csv.Error, KeyError, TypeError, ValueError):
+        return True, 0
+    return failures < _ACTOR_GUARD_FAILURES, failures
 
 
 def _actor_guard_failure_is_actionable(eval_stage):
-    """Never switch the actor from a 48-game preliminary result alone."""
+    """Whether a negative preliminary evaluation needs confirmation."""
     return str(eval_stage or '') not in {
         'funnel:preliminary_reject',
         'funnel:preliminary_only',
     }
 
 
-def _restore_actor_guard_state(runtime_payload, *, is_resume):
+def _restore_actor_guard_state(runtime_payload, *, is_resume, paired_promotion=True):
     """Restore only states written under the current actor-safety contract."""
     if not bool(is_resume):
         return True, 0, False, False
     payload = dict(runtime_payload or {})
     version = int(payload.get('learner_guard_contract_version', 0) or 0)
-    if version < _ACTOR_GUARD_CONTRACT_VERSION:
+    # Only paired SPRT changed in v4. Keep v3 funnel confirmation state.
+    if version < (_ACTOR_GUARD_CONTRACT_VERSION if paired_promotion else 3):
         return True, 0, False, True
     safe = bool(payload.get('learner_selfplay_safe', True))
     failures = max(
@@ -1048,6 +1123,8 @@ class _ReplayHoldoutRouter:
     def _take_rows(value, indices):
         if value is None:
             return None
+        if isinstance(indices, slice):
+            return value[indices]
         if torch.is_tensor(value):
             return value[torch.as_tensor(indices, dtype=torch.long)]
         return [value[int(index)] for index in indices]
@@ -1055,6 +1132,11 @@ class _ReplayHoldoutRouter:
     def _add_packed_selection(self, buffer, indices, args, kwargs):
         if indices.size <= 0:
             return
+        # A chunk often contains only training games, or a contiguous run of
+        # holdout rows. Keep tensor views in these cases instead of making a
+        # second dense copy of the input batch.
+        if int(indices[-1]) - int(indices[0]) + 1 == int(indices.size):
+            indices = slice(int(indices[0]), int(indices[-1]) + 1)
         selected_args = tuple(self._take_rows(value, indices) for value in args)
         selected_kwargs = {
             key: self._take_rows(value, indices)
@@ -1125,7 +1207,6 @@ def _champion_replay_bootstrap_due(
     first_iteration_number,
     champion_fraction,
     champion_size,
-    selfplay_uses_best,
     initial_learner_matches_best,
 ):
     """Pin the initial champion targets once, without a duplicate best-only run."""
@@ -1133,7 +1214,6 @@ def _champion_replay_bootstrap_due(
         float(champion_fraction or 0.0) > 0.0
         and int(champion_size or 0) <= 0
         and int(iteration_number) == int(first_iteration_number)
-        and not bool(selfplay_uses_best)
         and bool(initial_learner_matches_best)
     )
 
@@ -1334,17 +1414,27 @@ def _print_rl_startup_plan(
         0.0,
         min(1.0, float(rl_cfg.get('self_play_hard_start_fraction', 0.0) or 0.0)),
     )
-    promotion_lb = float(rl_cfg.get('promotion_score_lower_bound_min', 0.50) or 0.50)
-    promotion_contract = (
-        f"MCTS score >= {float(rl_cfg.get('score_rate_threshold', 0.53)):.0%}, "
-        f"LB >= {promotion_lb:.0%}"
-    )
-    promotion_contract += " | NN-only diagnostic"
-    if bool(rl_cfg.get('promotion_require_anchor_non_regression', False)):
-        anchor_lb = float(
-            rl_cfg.get('promotion_anchor_score_lower_bound_min', 0.47) or 0.47
+    if rl_cfg.get('promotion_protocol') == 'paired_sprt':
+        promotion_contract = (
+            f"paired SPRT up to {int(rl_cfg.get('arena_max_games', 256))} games "
+            f"at MCTS{int(rl_cfg.get('arena_simulations', 192))} | "
+            f"H0 <= {float(rl_cfg.get('arena_null_score', .50)):.1%}, "
+            f"H1 >= {float(rl_cfg.get('arena_alternative_score', .55)):.1%}"
         )
-        promotion_contract += f" | anchor LB >= {anchor_lb:.0%}"
+    else:
+        promotion_contract = (
+            f"funnel {funnel_stages} + confirmation | "
+            f"MCTS score >= {float(rl_cfg.get('score_rate_threshold', .53)):.0%}, "
+            f"LB >= {float(rl_cfg.get('promotion_score_lower_bound_min', .50)):.0%}"
+        )
+        if rl_cfg.get('promotion_require_anchor_non_regression', False):
+            promotion_contract += f" | anchor LB >= {float(rl_cfg.get('promotion_anchor_score_lower_bound_min', .47)):.0%}"
+    experimental = rl_cfg.get('replay_sampling_strategy') == 'experimental'
+    rehearsal = '5%' if experimental else (
+        f"{champion_replay_share:.0%} -> {min(champion_replay_share, _CHAMPION_REPLAY_MIN_FRACTION):.0%}"
+    )
+    ratio = rl_cfg.get('train_replay_ratio', 9.6 if experimental else None)
+    draw_schedule = f"{ratio}x fresh" if ratio else f"{rl_cfg.get('train_epochs_per_iteration', 1)} passes"
     source_text = source_label
     if start_mode == 'resume':
         source_text = f"{source_label}; continue at iteration {start_iteration + 1}"
@@ -1364,13 +1454,18 @@ def _print_rl_startup_plan(
         )
     else:
         search_budget_text = f"{int(rl_cfg.get('mcts_simulations', 0))} sims"
+    target_q_k = rl_cfg.get('mcts_gumbel_target_q_confidence_visits')
     search_detail = (
         f"Gumbel · adaptive top <= {int(rl_cfg.get('mcts_gumbel_max_considered_actions', 16))} "
         f"· c=({float(rl_cfg.get('mcts_gumbel_c_visit', 100.0)):.0f},"
         f"{float(rl_cfg.get('mcts_gumbel_c_scale', 0.10)):.2f}) "
         f"· Q-visit={float(rl_cfg.get('mcts_gumbel_q_scale_visit_knee', 256.0)):.0f}"
         f"^{float(rl_cfg.get('mcts_gumbel_q_scale_visit_exponent', 1.0)):.2f} "
-        f"· Q-floor={float(rl_cfg.get('mcts_gumbel_q_range_floor', 0.25)):.2f} "
+        f"· Q-floor={'calibrated, min ' if rl_cfg.get('mcts_gumbel_calibrate_q_range') else ''}"
+        f"{float(rl_cfg.get('mcts_gumbel_q_range_floor', 0.25)):.2f} "
+        f"· Q-confidence-k={float(rl_cfg.get('mcts_gumbel_q_confidence_visits', 0.0)):g} "
+        f"· target-Q-k={target_q_k if target_q_k is not None else 'inherit'} "
+        f"· target-Q-evidence={bool(rl_cfg.get('mcts_gumbel_target_q_evidence', False))} "
         f"· target-T={float(rl_cfg.get('mcts_gumbel_target_temperature', 0.95)):.2f}"
     )
 
@@ -1388,10 +1483,9 @@ def _print_rl_startup_plan(
         (
             "self-play",
             f"{int(rl_cfg.get('games_per_iteration', 0))} games/iter | "
-            "learner MCTS actor; best only after confirmed search failure | "
+            "one frozen actor, MCTS guard | "
             f"regret-guided starts {hard_start_share:.0%} | "
-            f"champion replay {champion_replay_share:.0%} -> "
-            f"{min(champion_replay_share, _CHAMPION_REPLAY_MIN_FRACTION):.0%} | "
+            f"champion replay {rehearsal} | {draw_schedule} | "
             f"fresh holdout {_RL_HOLDOUT_FRACTION:.0%} | "
             f"reanalyse every {int(rl_cfg.get('replay_reanalyse_interval', 1))} iter | "
             f"replay {int(rl_cfg.get('replay_buffer_size', 0)):,} "
@@ -1410,9 +1504,7 @@ def _print_rl_startup_plan(
         ),
         (
             "evaluation",
-            f"every {int(rl_cfg.get('eval_every', 1))} iter | exact "
-            f"{int(rl_cfg.get('mcts_simulations', 192))} sims/side | funnel {funnel_stages} | "
-            f"promotion: {promotion_contract}",
+            f"every {int(rl_cfg.get('eval_every', 1))} iter | {promotion_contract} | NN diagnostic",
         ),
         (
             "run",
@@ -1736,7 +1828,9 @@ def _restore_rl_replay_sidecar(
     replay_buffer.load_checkpoint_state(payload.get("replay"))
     champion_replay_buffer.load_checkpoint_state(payload.get("champion_replay"))
     if search_control_archive is not None and payload.get("search_control_archive"):
-        search_control_archive.load_state_dict(payload.get("search_control_archive"))
+        archive_state = payload["search_control_archive"]
+        replay_buffer.restore_archive_history(archive_state.get("entries") or ())
+        search_control_archive.load_state_dict(archive_state)
     detail = str(sidecar_path)
     if lag > 0:
         detail = f"{detail} (bounded lag: {lag} iteration(s))"
@@ -1783,19 +1877,22 @@ def _refresh_champion_replay_snapshot(
     replay_buffer,
     champion_replay_buffer,
     iteration_number,
+    replace_fraction=0.25,
 ):
     """Pin accepted on-policy search targets without a best-vs-best iteration."""
     capacity = max(0, int(getattr(champion_replay_buffer, 'max_size', 0) or 0))
     if capacity <= 0:
         return 0
+    replacement = capacity if len(champion_replay_buffer) == 0 else max(
+        1, round(capacity * replace_fraction), capacity - len(champion_replay_buffer),
+    )
     indices = replay_buffer.select_iteration_indices(
         int(iteration_number),
-        max_count=capacity,
+        max_count=replacement,
         prefer_useful_search_corrections=True,
     )
     if indices is None or len(indices) <= 0:
         return 0
-    champion_replay_buffer.clear()
     return int(replay_buffer.copy_indices_to(
         champion_replay_buffer,
         indices,
@@ -1817,6 +1914,80 @@ def _resolve_train_batch_size(replay_size, rl_cfg):
     target_batch_size = int(math.ceil(float(replay_size) / float(target_steps)))
     target_batch_size = int(math.ceil(float(target_batch_size) / float(round_to)) * round_to)
     return max(min_batch_size, min(max_batch_size, target_batch_size))
+
+
+def _plan_budgeted_training_batches(
+    replay, champion, *, draws, batch_size, champion_fraction, seed,
+    experimental=False, recent_window=8, category_fractions=(40 / 95, 30 / 95, 25 / 95),
+    fresh_count=None, max_steps=0,
+):
+    """Plan exact draws. Preserve game-balanced epoch ordering for the baseline."""
+    plan = []
+    categories = defaultdict(int)
+    if not len(replay) or draws <= 0:
+        return plan, {}
+    # A full seven-generation pass without replacement cannot deliver 40%
+    # fresh rows. Draw smaller disjoint rounds, then reshuffle between rounds.
+    round_size = len(replay)
+    if experimental:
+        round_size = min(round_size, max(batch_size, 2 * int(fresh_count or 1)))
+        if round_size < len(replay):
+            round_size -= round_size % batch_size
+    pass_number = 0
+    while draws > 0 and (not max_steps or len(plan) < max_steps):
+        pass_size = min(draws, round_size)
+        if max_steps:
+            pass_size = min(pass_size, (max_steps - len(plan)) * batch_size)
+        splits = []
+        for start in range(0, pass_size, batch_size):
+            count = min(batch_size, pass_size - start)
+            rehearsal = min(count - 1, round(count * champion_fraction), len(champion))
+            splits.append((count - rehearsal, rehearsal))
+        main_count = sum(count for count, _ in splits)
+        pass_seed = seed + 97_409 * (pass_number + 1)
+        if experimental:
+            indices = replay.select_experimental_indices(
+                main_count, seed=pass_seed, recent_window_iterations=recent_window,
+                category_fractions=category_fractions,
+            )
+            for name, count in replay.last_sample_selection_stats['category_selected_counts'].items():
+                categories[name] += count
+        else:
+            indices = replay.select_game_balanced_indices(pass_size, seed=pass_seed)
+            categories['game_balanced'] += main_count
+        expected = main_count if experimental else pass_size
+        if len(indices) != expected:
+            raise RuntimeError(f'Replay returned {len(indices)} positions for {expected} planned draws')
+        first = 0
+        for count, rehearsal in splits:
+            plan.append((indices[first:first + count], rehearsal))
+            first += count if experimental else count + rehearsal
+        draws -= pass_size
+        pass_number += 1
+    categories['champion'] = sum(rehearsal for _, rehearsal in plan)
+    return plan, dict(categories)
+
+
+def _plan_champion_indices(champion, plan, *, seed):
+    """Shuffle the reservoir once per pass instead of regrouping it on every step."""
+    first = 0
+    while first < len(plan):
+        count = 0
+        stop = first
+        while stop < len(plan) and count + plan[stop][1] <= len(champion):
+            count += plan[stop][1]
+            stop += 1
+        if stop == first:
+            raise ValueError('Rehearsal batch exceeds the available champion reservoir')
+        order = (
+            champion.select_game_balanced_indices(count, seed=seed + first)
+            if count else np.empty(0, dtype=np.int64)
+        )
+        offset = 0
+        for _, size in plan[first:stop]:
+            yield order[offset:offset + size]
+            offset += size
+        first = stop
 
 
 def _build_elo_checkpoint_metadata(estimated_elo, elo_config, source="rl_elo", elo_result=None):
@@ -2303,7 +2474,7 @@ class RLEloCoordinator:
                 elo_config[runtime_key] = self.rl_elo_config[configured_key]
         return elo_config
 
-    def observe_il_anchor_eval(self, iteration_num, score_rate=None, true_win_rate=None):
+    def observe_il_anchor_eval(self, iteration_num, score_rate=None, true_win_rate=None, score_lower_bound=None):
         if score_rate is None:
             return
         try:
@@ -2318,10 +2489,10 @@ class RLEloCoordinator:
             self.best_il_anchor_score_rate = score
             self.best_il_anchor_true_win_rate = true_win
             self.best_il_anchor_iteration = int(iteration_num)
-        if score > 0.50 and true_win >= 0.0:
+        if score_lower_bound is not None and float(score_lower_bound) > 0.50:
             if not self.il_anchor_surpassed:
                 print(
-                    "RL beat IL anchor "
+                    "RL exceeded the IL anchor with paired confidence "
                     f"at iteration {int(iteration_num)} "
                     f"(score={score:.2%}, true_win={true_win:.2%})."
                 )
@@ -3401,16 +3572,21 @@ def _evaluate_anchor_candidate_sequential(
     game_index_offset=0,
     use_fixed_openings=True,
     central_runtime=None,
+    progress_desc='Eval vs anchor',
 ):
     """Evaluate one frozen candidate until the anchor verdict is decisive.
 
     Batches use disjoint fixed-opening indices. Unlike the old cross-iteration
     streak, every observation therefore belongs to the same model weights.
     """
-    batch_games = max(2, int(initial_games or 2))
+    batch_games = max(4, int(initial_games or 4))
     if batch_games % 2:
         batch_games += 1
     max_games = max(batch_games, int(max_games or batch_games))
+    # Each look needs at least two opening pairs to estimate paired variance.
+    max_games -= max_games % 2
+    if max_games % batch_games == 2:
+        max_games -= 2
     combined = None
     completed_games = 0
     batch_index = 0
@@ -3426,14 +3602,20 @@ def _evaluate_anchor_candidate_sequential(
             game_index_offset=game_index_offset + completed_games,
             use_fixed_openings=use_fixed_openings,
             progress_desc=(
-                "Eval vs anchor"
+                progress_desc
                 if batch_index == 0
                 else f"Anchor tiebreak {completed_games + 1}-{completed_games + games_this_batch}"
             ),
             central_runtime=central_runtime,
         )
-        if (stats or {}).get('infrastructure_error'):
-            return stats
+        if (
+            (stats or {}).get('infrastructure_error')
+            or (stats or {}).get('cancelled')
+            or _paired_evidence_error(
+                stats, games_this_batch, start_index=game_index_offset + completed_games,
+            ) is not None
+        ):
+            return {**(stats or {}), 'incomplete_paired_evidence': True}
         combined = _combine_eval_stats(combined, stats)
         completed_games = int((combined or {}).get('num_games', 0) or 0)
         score_rate = float((combined or {}).get('score_rate', 0.0) or 0.0)
@@ -3545,6 +3727,66 @@ def _evaluate_models_funnel(
     )
 
 
+def _run_paired_promotion_arena(
+    model, champion, config, device, *, reservation, simulations, batch_games,
+    max_games, seed, central_runtime,
+):
+    """Evaluate one uniformly sampled, randomized list of protected roots."""
+    from src.evaluation.rl_promotion import evaluate_paired_arena
+
+    reserved_roots = list(reservation.get('roots') or ())
+    max_openings = int(max_games) // 2
+    if max_openings < 2:
+        raise ValueError('Promotion arena requires at least two unique opening roots')
+    root_signatures = [str(item.get('root_signature', '')) for item in reserved_roots]
+    if (
+        len(reserved_roots) != max_openings
+        or int(reservation.get('root_count', -1)) != max_openings
+        or any(not signature for signature in root_signatures)
+        or len(set(root_signatures)) != len(root_signatures)
+    ):
+        raise ValueError('Promotion arena requires exactly its reserved distinct opening roots')
+    population_size = int(reservation.get('population_size', 0))
+    if population_size < max_openings:
+        raise ValueError('Promotion arena reservation has an invalid eligible-root population')
+    order = np.random.default_rng(seed).permutation(max_openings)
+    roots = [reserved_roots[int(index)]['opening'] for index in order]
+    arena_config = _build_eval_config_with_exact_simulations(config, simulations)
+    arena_settings = arena_config['reinforcement_learning']
+    arena_settings.update(
+        eval_opening_lines=[list(line) for line in roots],
+        eval_fixed_openings_enabled=True,
+        eval_fixed_openings_pair_games=True,
+        eval_fixed_openings_max_plies=8,
+    )
+
+    def evaluate_batch(offset, count):
+        return _evaluate_models_with_paired_scores(
+            model, champion, arena_config, device, count,
+            game_index_offset=offset, use_fixed_openings=True,
+            central_runtime=central_runtime, progress_desc='Paired promotion arena',
+        )
+
+    eval_stats, decision = evaluate_paired_arena(
+        evaluate_batch=evaluate_batch,
+        population_size=population_size,
+        batch_games=batch_games, max_games=max_games, min_games=min(batch_games, max_games),
+        opening_count=len(roots),
+        null_score=float(arena_settings.get('arena_null_score', 0.50)),
+        alternative_score=float(arena_settings.get('arena_alternative_score', 0.55)),
+        alpha=float(arena_settings.get('arena_alpha', 0.05)),
+        beta=float(arena_settings.get('arena_beta', 0.10)),
+    )
+    decision.update(
+        simulations=int(simulations), reservation_token=reservation['token'],
+        bank_identity=reservation['bank_identity'],
+        reserved_root_count=max_openings,
+        suite_ids=list(reservation.get('suite_ids') or []),
+        opening_order_sha256=_json_sha256(arena_settings['eval_opening_lines']),
+    )
+    return eval_stats, decision
+
+
 def _models_have_identical_state(model_a, model_b):
     if model_a is None or model_b is None:
         return False
@@ -3562,7 +3804,38 @@ def _models_have_identical_state(model_a, model_b):
     return True
 
 
-def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
+def _measure_replay_policy_gaps(replay, indices, model, config, device, deadline=None):
+    """Measure forward KL from frozen legal search targets to current Policy."""
+    from src.training.rl.trainer import _legal_only_sparse_policy_loss
+
+    gaps = []
+    dtype = torch.bfloat16 if config['hardware'].get('use_bfloat16', False) else torch.float16
+    amp = device.type == 'cuda' and config['hardware'].get('use_amp', True)
+    for start in range(0, len(indices), 128):
+        if deadline is not None and time.perf_counter() >= deadline:
+            gaps.extend([float('nan')] * (len(indices) - start))
+            break
+        batch = replay.sample_from_indices(indices[start:start + 128])
+        boards, policy_indices, targets, mask = batch[:4]
+        legal, legal_mask = batch[8:10]
+        targets, mask = targets.to(device).float(), mask.to(device)
+        with torch.amp.autocast(device.type, enabled=amp, dtype=dtype):
+            logits = model(
+                boards.to(device, dtype=torch.float32, memory_format=torch.channels_last),
+                apply_log_softmax=False, policy_only=True,
+            )
+        if isinstance(logits, (tuple, list)):
+            logits = logits[0]
+        loss = _legal_only_sparse_policy_loss(
+            logits.float(), policy_indices.to(device), targets, mask,
+            legal.to(device), legal_mask.to(device),
+        )
+        gap = sparse_policy_kl_from_ce(loss, targets, mask)
+        gaps.extend(gap.cpu().tolist())
+    return np.asarray(gaps, dtype=np.float32)
+
+
+def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *, selfplay_seconds=None):
     """Refresh a small stale replay cohort with deterministic current-model MCTS."""
     rl_cfg = config.get('reinforcement_learning', {})
     if not bool(rl_cfg.get('replay_reanalyse_enabled', True)):
@@ -3573,27 +3846,56 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
     if replay_buffer is None or len(replay_buffer) <= 0:
         return {'selected': 0, 'updated': 0, 'reason': 'empty', 'seconds': 0.0}
 
+    started = time.perf_counter()
+    limit_fraction = float(rl_cfg.get('replay_reanalyse_max_selfplay_time_fraction', 0.0))
+    time_cap = (
+        max(0.0, selfplay_seconds) * limit_fraction
+        if selfplay_seconds is not None and limit_fraction > 0 else None
+    )
+    if time_cap == 0:
+        return {'selected': 0, 'updated': 0, 'reason': 'time_budget', 'seconds': 0.0}
+    deadline = started + time_cap if time_cap is not None else None
+    measured = rl_cfg.get('replay_reanalyse_strategy', 'legacy') == 'measured'
+    strata = (0.30, 0.40, 0.20, 0.10) if measured else None
+    stale_age = int(rl_cfg.get(
+        'replay_reanalyse_stale_age', max(2, min(6, int(rl_cfg.get('replay_buffer_multiplier', 7)))),
+    ))
+
     fraction = max(0.0, min(1.0, float(rl_cfg.get('replay_reanalyse_fraction', 0.005))))
     max_positions = max(1, int(rl_cfg.get('replay_reanalyse_max_positions', 512)))
     count = min(max_positions, int(round(len(replay_buffer) * fraction)))
     if count <= 0:
         return {'selected': 0, 'updated': 0, 'reason': 'below_fraction', 'seconds': 0.0}
+    def measure_gaps(rows):
+        modes = [(module, module.training) for module in model.modules()]
+        model.eval()
+        try:
+            with torch.inference_mode():
+                return _measure_replay_policy_gaps(replay_buffer, rows, model, config, device, deadline)
+        finally:
+            model.train(modes[0][1])
+            for module, training in modes[1:]:
+                module.training = training
+
     indices = replay_buffer.select_reanalysis_indices(
-        count,
+        count, measure_gaps=measure_gaps if measured else None,
         min_age=int(rl_cfg.get('replay_reanalyse_min_age', 2)),
         min_staleness=int(rl_cfg.get('replay_reanalyse_min_staleness', 2)),
         max_refreshes=int(rl_cfg.get('replay_reanalyse_max_refreshes', 2)),
         seed=int(config.get('seed', 490050)) + int(iteration) * 1_000_033,
+        category_fractions=strata, stale_age=stale_age,
     )
     selection_stats = dict(
         getattr(replay_buffer, 'last_reanalysis_selection_stats', {}) or {}
     )
-    if indices.size <= 0:
+    budget_spent = deadline is not None and time.perf_counter() >= deadline
+    if indices.size <= 0 or budget_spent:
         return {
-            'selected': 0,
+            'selected': int(indices.size),
             'updated': 0,
-            'reason': 'no_stale_exact_fen',
-            'seconds': 0.0,
+            'reason': 'time_budget' if budget_spent else 'no_eligible_target',
+            'budget_seconds': time_cap,
+            'seconds': float(time.perf_counter() - started),
             **selection_stats,
         }
 
@@ -3601,6 +3903,9 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
         1,
         int(rl_cfg.get('replay_reanalyse_simulations', 192)),
     )
+    max_simulations = int(rl_cfg.get('replay_reanalyse_max_simulations', 384))
+    if max_simulations < minimum_simulations:
+        raise ValueError('reanalyse_max_simulations must cover reanalyse_simulations')
     batch_size = max(1, int(rl_cfg.get('replay_reanalyse_batch_positions', 16)))
     mcts_rl_cfg = dict(rl_cfg)
     mcts_rl_cfg.update({
@@ -3611,18 +3916,25 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
     })
     mcts_config = dict(config)
     mcts_config['reinforcement_learning'] = mcts_rl_cfg
+    modes = [(module, module.training) for module in model.modules()]
     mcts = MultiGameBatchMCTS(model, mcts_config, device)
-    positions = replay_buffer.hard_positions_for_indices(indices)
-    was_training = bool(model.training)
     model.eval()
-    started = time.perf_counter()
     updated = skipped = corrections = 0
+    changed_targets = q_comparisons = skipped_weaker = 0
+    q_change_sum = 0.0
+    attempted = 0
     reanalysis_effective_simulations = []
-    reanalysis_effective_simulations_complete = True
     policy_target_sample_count = 0
     policy_target_challenge_delta_intervention_count = 0
+    last_chunk_seconds = 0.0
+    stopped_for_budget = False
     try:
+        positions = replay_buffer.hard_positions_for_indices(indices)
         for start in range(0, len(positions), batch_size):
+            chunk_started = time.perf_counter()
+            if deadline is not None and chunk_started + last_chunk_seconds >= deadline:
+                stopped_for_budget = True
+                break
             chunk_indices = indices[start:start + batch_size]
             states = []
             boards = []
@@ -3630,10 +3942,11 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
             for replay_idx, payload in zip(chunk_indices.tolist(), positions[start:start + batch_size]):
                 try:
                     board = chess.new_board(payload['fen'])
-                    row_simulations = _reanalysis_simulation_budget(
-                        payload,
-                        minimum_simulations,
-                    )
+                    previous_effort = _reanalysis_simulation_budget(payload, 1)
+                    row_simulations = max(minimum_simulations, previous_effort + int(measured))
+                    if measured and row_simulations > max_simulations:
+                        skipped += 1
+                        continue
                     history_fens = list(payload.get('history_fens', ()) or ())
                     if mcts._path_dependent_repetition:
                         history_repetition_counts = list(
@@ -3677,7 +3990,7 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
                             for fen in history_fens
                         ]
                         root_position_counts = None
-                except Exception:
+                except (ValueError, TypeError, KeyError):
                     skipped += 1
                     continue
                 boards.append(board)
@@ -3694,37 +4007,45 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
                 })
             if not states:
                 continue
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
+            attempted += len(states)
             visits_list, metadata_list = mcts.search_many(
                 states,
                 num_simulations=minimum_simulations,
                 add_root_noise=False,
                 return_search_metadata=True,
+                simulation_deadline=deadline,
             )
             policy_targets = []
             metadata_rows = []
-            batch_target_count = 0
-            batch_intervention_count = 0
-            batch_effective_simulations = []
-            batch_effective_simulations_complete = True
-            for board, visits, metadata in zip(boards, visits_list, metadata_list):
+            accepted_metrics = {}
+            completed_indices = []
+            for row, board, visits, metadata in zip(valid_indices, boards, visits_list, metadata_list):
                 metadata = dict(metadata or {})
                 effective_simulations = metadata.get('simulations_used')
-                if _is_nonnegative_int(effective_simulations):
-                    batch_effective_simulations.append(int(effective_simulations))
-                else:
-                    batch_effective_simulations_complete = False
+                if (
+                    not _is_nonnegative_int(effective_simulations)
+                    or (
+                        not metadata.get('policy_target_proven', False)
+                        and effective_simulations < int(metadata.get('simulation_budget', minimum_simulations))
+                    )
+                ):
+                    skipped += 1
+                    continue
+                completed_indices.append(row)
                 probability_target = metadata.get('policy_target_probs_override')
                 target = probability_target if isinstance(probability_target, dict) and probability_target else visits
                 policy_targets.append(_build_sparse_policy_target_from_visits(target, board))
-                batch_target_count += 1
-                if bool(metadata.get('policy_target_intervention_applied', False)):
-                    batch_intervention_count += 1
                 changed_top, q_delta = _search_correction_metadata(metadata)
-                corrections += int(
-                    changed_top and math.isfinite(q_delta) and q_delta > USEFUL_SEARCH_Q_DELTA_MIN
+                accepted_metrics[row] = (
+                    int(effective_simulations),
+                    int(bool(metadata.get('policy_target_intervention_applied', False))),
+                    int(changed_top and math.isfinite(q_delta) and q_delta > USEFUL_SEARCH_Q_DELTA_MIN),
                 )
                 metadata_rows.append({
-                    'root_q': metadata.get('root_value', float('nan')),
+                    'policy_target_proven': bool(metadata.get('policy_target_proven', False)),
+                    'root_q': metadata.get('policy_value', float('nan')),
                     'best_q': metadata.get('best_q', float('nan')),
                     'orig_q': metadata.get('orig_q', float('nan')),
                     'policy_kld': metadata.get('policy_kld', float('nan')),
@@ -3736,7 +4057,7 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
                     **_reanalysis_search_accounting(metadata),
                 })
             batch_updated = replay_buffer.apply_reanalysis(
-                valid_indices,
+                completed_indices,
                 policy_targets,
                 metadata_rows,
                 target_iteration=int(iteration),
@@ -3750,36 +4071,26 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
                 min_budget_ratio=float(
                     rl_cfg.get('self_play_teacher_policy_min_budget_ratio', 0.60)
                 ),
+                require_higher_effort=measured,
             )
             updated += batch_updated
-            if batch_updated == len(policy_targets):
-                reanalysis_effective_simulations.extend(batch_effective_simulations)
-                if not batch_effective_simulations_complete:
-                    reanalysis_effective_simulations_complete = False
-                policy_target_sample_count += batch_target_count
-                policy_target_challenge_delta_intervention_count += batch_intervention_count
-            elif batch_updated > 0:
-                reanalysis_effective_simulations_complete = False
-    except Exception as exc:
-        return {
-            'selected': int(indices.size), 'updated': int(updated), 'skipped': int(skipped),
-            'corrections': int(corrections), 'simulations': minimum_simulations,
-            'policy_target_sample_count': int(policy_target_sample_count),
-            'policy_target_challenge_delta_intervention_count': int(
-                policy_target_challenge_delta_intervention_count
-            ),
-            'seconds': float(time.perf_counter() - started),
-            'reason': f'{type(exc).__name__}: {str(exc)[:160]}',
-            **_summarize_reanalysis_effective_simulations(
-                reanalysis_effective_simulations,
-                updated,
-                complete=reanalysis_effective_simulations_complete,
-            ),
-            **selection_stats,
-        }
+            skipped += len(completed_indices) - batch_updated
+            applied = replay_buffer.last_reanalysis_apply_stats
+            skipped_weaker += applied['skipped_weaker_target']
+            changed_targets += applied['changed_targets']
+            q_change_sum += applied['root_q_abs_change_sum']
+            q_comparisons += applied['root_q_comparisons']
+            for row in applied['accepted_indices']:
+                effort, intervention, correction = accepted_metrics[row]
+                reanalysis_effective_simulations.append(effort)
+                policy_target_sample_count += 1
+                policy_target_challenge_delta_intervention_count += intervention
+                corrections += correction
+            last_chunk_seconds = time.perf_counter() - chunk_started
     finally:
-        if was_training:
-            model.train()
+        model.train(modes[0][1])
+        for module, training in modes[1:]:
+            module.training = training
     return {
         'selected': int(indices.size), 'updated': int(updated), 'skipped': int(skipped),
         'corrections': int(corrections), 'simulations': minimum_simulations,
@@ -3787,11 +4098,16 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration):
         'policy_target_challenge_delta_intervention_count': int(
             policy_target_challenge_delta_intervention_count
         ),
-        'seconds': float(time.perf_counter() - started), 'reason': 'ok',
+        'seconds': float(time.perf_counter() - started),
+        'reason': 'time_budget' if stopped_for_budget or (deadline is not None and time.perf_counter() >= deadline) else 'ok',
+        'attempted': attempted, 'budget_seconds': time_cap,
+        'target_top1_change_fraction': changed_targets / updated if updated else None,
+        'root_q_abs_change_mean': q_change_sum / q_comparisons if q_comparisons else None,
+        'root_q_comparisons': q_comparisons, 'skipped_weaker_target': skipped_weaker,
         **_summarize_reanalysis_effective_simulations(
             reanalysis_effective_simulations,
             updated,
-            complete=reanalysis_effective_simulations_complete,
+            complete=True,
         ),
         **selection_stats,
     }
@@ -3914,6 +4230,7 @@ def play_games_parallel_mcts(
     num_games,
     replay_buffer=None,
     hard_start_positions=None,
+    *, actor_is_best=False,
 ):
     """
     Parallel self-play using MCTS
@@ -3946,6 +4263,15 @@ def play_games_parallel_mcts(
     # game slots from a shared FIFO. The old fixed-size outer chunk scheduler
     # created repeated drain waves and is intentionally gone.
     global_game_stream_enabled = bool(dynamic_dispatch_enabled)
+    receiving_buffers = (
+        (replay_buffer.training_buffer, replay_buffer.holdout_buffer)
+        if isinstance(replay_buffer, _ReplayHoldoutRouter)
+        else (replay_buffer,)
+    )
+    compact_board_transport = use_queue_transport and all(
+        isinstance(buffer, ReplayBuffer) and buffer.compact_boards
+        for buffer in receiving_buffers
+    )
 
     worker_plan = _resolve_selfplay_worker_plan(config, num_games)
     device_type = worker_plan['device_type']
@@ -3956,9 +4282,6 @@ def play_games_parallel_mcts(
         max_batch_games = max(1, int(max_batch_games_raw))
     except Exception:
         max_batch_games = 1
-
-    opponent_assignments = {int(rank): {} for rank, _games in worker_specs}
-    opponent_debug = {"mode": "same-model"}
 
     # Shared temp dir used by worker result files.
     temp_dir = Path(tempfile.gettempdir()) / "chess_selfplay_mcts"
@@ -3972,6 +4295,7 @@ def play_games_parallel_mcts(
     queue_game_lengths = []
     queue_total_dropped_positions = 0
     queue_total_truncated_games = 0
+    queue_total_truncated_policy_positions = 0
     queue_total_claimable_draw_ended_games = 0
     queue_total_adjudicated_games = 0
     queue_total_syzygy_ended_games = 0
@@ -4027,8 +4351,6 @@ def play_games_parallel_mcts(
     queue_wait_events = 0
     queue_profile_stats = {}
     queue_mcts_quality_stats = defaultdict(float)
-    queue_opponent_source_games = defaultdict(int)
-    queue_opponent_source_results = defaultdict(lambda: {"wins": 0, "draws": 0, "losses": 0, "games": 0})
     selfplay_pool = None
     interrupted = False
     startup_done_time = None
@@ -4164,6 +4486,7 @@ def play_games_parallel_mcts(
                 return {
                     'mcts_temperature': rl_cfg.get('mcts_temperature'),
                     'mcts_temperature_threshold': rl_cfg.get('mcts_temperature_threshold'),
+                    'self_play_compact_board_transport': compact_board_transport,
                     'self_play_task_seed': (
                         int(config.get('seed', 490050))
                         + int(rl_cfg.get('current_iteration', 1) or 1) * 1_000_003
@@ -4218,7 +4541,6 @@ def play_games_parallel_mcts(
                         temperature=rl_cfg.get('mcts_temperature'),
                         runtime_overrides=_selfplay_runtime_overrides(),
                         num_games=0,
-                        opponent_payload={},
                         stream_results_to_queue=True,
                         hard_start_positions=[],
                         stream_game_queue=True,
@@ -4248,7 +4570,6 @@ def play_games_parallel_mcts(
                     temperature=rl_cfg.get('mcts_temperature'),
                     runtime_overrides=_selfplay_runtime_overrides(),
                     worker_model_state_paths={},
-                    worker_opponent_payloads=opponent_assignments,
                     stream_results_to_queue=use_queue_transport,
                     worker_hard_start_positions=worker_hard_starts,
                 )
@@ -4259,12 +4580,9 @@ def play_games_parallel_mcts(
                     for (rank, _), pf in zip(worker_specs, progress_files)
                 }
                 for (rank, games_for_worker), progress_file in zip(worker_specs, progress_files):
-                    payload = opponent_assignments.get(rank) or {}
                     active_workers[int(rank)] = {
                         "chunk_games": int(games_for_worker),
                         "progress_file": progress_file,
-                        "plan_labels": list(payload.get("plan_labels", []) or []),
-                        "payload": payload,
                         "hard_start_positions": list(worker_hard_starts.get(int(rank), []) or []),
                     }
             processes = [selfplay_pool.processes[rank] for rank, _ in worker_specs]
@@ -4296,7 +4614,6 @@ def play_games_parallel_mcts(
                         device_id,
                         games_for_worker,
                         str(result_file),
-                        opponent_assignments.get(rank),
                     )
                 )
                 p.daemon = True
@@ -4400,6 +4717,10 @@ def play_games_parallel_mcts(
                                     legal_indices = packed.get('legal_indices')
                                     legal_lengths = packed.get('legal_lengths')
                                     source_codes = packed.get('source_codes')
+                                    if actor_is_best and boards is not None:
+                                        source_codes = torch.full(
+                                            (len(boards),), REPLAY_SOURCE_CHAMPION, dtype=torch.int8,
+                                        )
                                     fens = packed.get('fens')
                                     root_q_targets = packed.get('root_q_targets')
                                     history_fens = packed.get('history_fens')
@@ -4463,17 +4784,22 @@ def play_games_parallel_mcts(
                                             search_visits_inherited_credit=search_visits_inherited_credit,
                                             reply_action_indices=reply_action_indices,
                                             reply_targets=reply_targets,
+                                            policy_target_proven=packed.get('policy_target_proven'),
                                         )
                                     queue_total_positions += chunk_positions
                                     if values is not None:
                                         flat_values = values.reshape(-1).float()
-                                        queue_total_value_sum += float(flat_values.sum().item())
-                                        queue_total_value_sq_sum += float((flat_values * flat_values).sum().item())
-                                        queue_total_value_count += int(flat_values.numel())
+                                        finite_values = flat_values[torch.isfinite(flat_values)]
+                                        queue_total_value_sum += float(finite_values.sum().item())
+                                        queue_total_value_sq_sum += float((finite_values * finite_values).sum().item())
+                                        queue_total_value_count += int(finite_values.numel())
                                 queue_game_lengths.extend(chunk_lengths)
                                 completed_stream_job_ids.update(chunk_job_ids)
                                 queue_total_dropped_positions += int(chunk_stats.get('dropped_positions', 0))
                                 queue_total_truncated_games += int(chunk_stats.get('truncated_games', 0))
+                                queue_total_truncated_policy_positions += int(
+                                    chunk_stats.get('truncated_policy_positions', 0)
+                                )
                                 queue_total_claimable_draw_ended_games += int(chunk_stats.get('claimable_draw_ended_games', 0))
                                 queue_total_adjudicated_games += int(chunk_stats.get('adjudicated_games', 0))
                                 queue_total_syzygy_ended_games += int(chunk_stats.get('syzygy_ended_games', 0))
@@ -4558,35 +4884,6 @@ def play_games_parallel_mcts(
                                 queue_search_simulations_budget_samples.extend(list(chunk_stats.get('search_simulations_budget_samples', []) or []))
                                 _accumulate_mcts_quality_stats(queue_mcts_quality_stats, chunk_stats)
                                 _accumulate_profile_stats(queue_profile_stats, chunk_stats.get('profile', {}) or {})
-                                source_counts = dict(chunk_stats.get('opponent_source_counts', {}) or {})
-                                if source_counts:
-                                    for label, count in source_counts.items():
-                                        queue_opponent_source_games[str(label)] += int(count)
-                                else:
-                                    opponent_source = str(chunk_stats.get('opponent_source', 'current'))
-                                    chunk_total_games = int(chunk_stats.get('total_games', len(chunk_lengths) or 0))
-                                    if chunk_total_games > 0:
-                                        queue_opponent_source_games[opponent_source] += chunk_total_games
-                                source_results = dict(chunk_stats.get('opponent_source_results', {}) or {})
-                                if source_results:
-                                    for label, stats in source_results.items():
-                                        result_stats = queue_opponent_source_results[str(label)]
-                                        result_stats["wins"] += int((stats or {}).get("wins", 0))
-                                        result_stats["draws"] += int((stats or {}).get("draws", 0))
-                                        result_stats["losses"] += int((stats or {}).get("losses", 0))
-                                        result_stats["games"] += int((stats or {}).get("games", 0))
-                                else:
-                                    learner_wins = int(chunk_stats.get('learner_wins', 0))
-                                    learner_draws = int(chunk_stats.get('learner_draws', 0))
-                                    learner_losses = int(chunk_stats.get('learner_losses', 0))
-                                    learner_total = learner_wins + learner_draws + learner_losses
-                                    if learner_total > 0:
-                                        opponent_source = str(chunk_stats.get('opponent_source', 'current'))
-                                        result_stats = queue_opponent_source_results[opponent_source]
-                                        result_stats["wins"] += learner_wins
-                                        result_stats["draws"] += learner_draws
-                                        result_stats["losses"] += learner_losses
-                                        result_stats["games"] += learner_total
                                 continue
                             rank = message.get('rank')
                             completed_games_by_rank[int(rank)] = int(
@@ -4670,7 +4967,6 @@ def play_games_parallel_mcts(
                                         temperature=rl_cfg.get('mcts_temperature'),
                                         runtime_overrides=_selfplay_runtime_overrides(),
                                         num_games=0,
-                                        opponent_payload={},
                                         stream_results_to_queue=True,
                                         hard_start_positions=[],
                                         stream_game_queue=True,
@@ -4762,6 +5058,9 @@ def play_games_parallel_mcts(
     game_lengths = list(queue_game_lengths) if use_queue_transport else []
     total_dropped_positions = queue_total_dropped_positions if use_queue_transport else 0
     total_truncated_games = queue_total_truncated_games if use_queue_transport else 0
+    total_truncated_policy_positions = (
+        queue_total_truncated_policy_positions if use_queue_transport else 0
+    )
     total_claimable_draw_ended_games = queue_total_claimable_draw_ended_games if use_queue_transport else 0
     total_adjudicated_games = queue_total_adjudicated_games if use_queue_transport else 0
     total_syzygy_ended_games = queue_total_syzygy_ended_games if use_queue_transport else 0
@@ -4856,13 +5155,6 @@ def play_games_parallel_mcts(
         total_profile_stats['queue_wait_time_ms'] = 0.0
         total_profile_stats['queue_wait_total_s'] = 0.0
         total_profile_stats['queue_wait_events'] = 0
-    opponent_source_games = dict(queue_opponent_source_games) if use_queue_transport else {}
-    opponent_source_results = (
-        {label: dict(stats) for label, stats in queue_opponent_source_results.items()}
-        if use_queue_transport
-        else {}
-    )
-
     if not use_queue_transport:
         for idx, result_file in enumerate(result_files):
             if result_file.exists():
@@ -4878,15 +5170,21 @@ def play_games_parallel_mcts(
                             else:
                                 raise ValueError(f"Unexpected self-play result payload format: {type(payload).__name__}")
 
+                            if actor_is_best:
+                                positions = [
+                                    (*pos[:7], REPLAY_SOURCE_CHAMPION, *pos[8:])
+                                    for pos in positions
+                                ]
                             total_positions += len(positions)
                             for pos in positions:
                                 try:
                                     v = float(pos[3].reshape(-1)[0].item())
                                 except Exception:
                                     continue
-                                total_value_sum += v
-                                total_value_sq_sum += v * v
-                                total_value_count += 1
+                                if math.isfinite(v):
+                                    total_value_sum += v
+                                    total_value_sq_sum += v * v
+                                    total_value_count += 1
                             if stream_to_replay:
                                 for position in positions:
                                     replay_buffer.add(position)
@@ -4895,6 +5193,9 @@ def play_games_parallel_mcts(
                             game_lengths.extend(lengths)
                             total_dropped_positions += int((stats or {}).get('dropped_positions', 0))
                             total_truncated_games += int((stats or {}).get('truncated_games', 0))
+                            total_truncated_policy_positions += int(
+                                (stats or {}).get('truncated_policy_positions', 0)
+                            )
                             total_claimable_draw_ended_games += int((stats or {}).get('claimable_draw_ended_games', 0))
                             total_adjudicated_games += int((stats or {}).get('adjudicated_games', 0))
                             total_syzygy_ended_games += int((stats or {}).get('syzygy_ended_games', 0))
@@ -4983,42 +5284,6 @@ def play_games_parallel_mcts(
                             total_search_simulations_budget_samples.extend(list((stats or {}).get('search_simulations_budget_samples', []) or []))
                             _accumulate_mcts_quality_stats(total_mcts_quality_stats, stats or {})
                             _accumulate_profile_stats(total_profile_stats, (stats or {}).get('profile', {}) or {})
-                            source_counts = dict((stats or {}).get('opponent_source_counts', {}) or {})
-                            if source_counts:
-                                for label, count in source_counts.items():
-                                    label = str(label)
-                                    opponent_source_games[label] = int(opponent_source_games.get(label, 0)) + int(count)
-                            else:
-                                opponent_source = str((stats or {}).get('opponent_source', 'current'))
-                                chunk_total_games = int((stats or {}).get('total_games', len(lengths) or 0))
-                                if chunk_total_games > 0:
-                                    opponent_source_games[opponent_source] = int(opponent_source_games.get(opponent_source, 0)) + chunk_total_games
-                            source_results = dict((stats or {}).get('opponent_source_results', {}) or {})
-                            if source_results:
-                                for label, source_stat in source_results.items():
-                                    result_stats = opponent_source_results.setdefault(
-                                        str(label),
-                                        {"wins": 0, "draws": 0, "losses": 0, "games": 0},
-                                    )
-                                    result_stats["wins"] += int((source_stat or {}).get('wins', 0))
-                                    result_stats["draws"] += int((source_stat or {}).get('draws', 0))
-                                    result_stats["losses"] += int((source_stat or {}).get('losses', 0))
-                                    result_stats["games"] += int((source_stat or {}).get('games', 0))
-                            else:
-                                learner_wins = int((stats or {}).get('learner_wins', 0))
-                                learner_draws = int((stats or {}).get('learner_draws', 0))
-                                learner_losses = int((stats or {}).get('learner_losses', 0))
-                                learner_total = learner_wins + learner_draws + learner_losses
-                                if learner_total > 0:
-                                    opponent_source = str((stats or {}).get('opponent_source', 'current'))
-                                    result_stats = opponent_source_results.setdefault(
-                                        opponent_source,
-                                        {"wins": 0, "draws": 0, "losses": 0, "games": 0},
-                                    )
-                                    result_stats["wins"] += learner_wins
-                                    result_stats["draws"] += learner_draws
-                                    result_stats["losses"] += learner_losses
-                                    result_stats["games"] += learner_total
                     result_file.unlink()
                 except Exception as e:
                     print(f"Warning: Failed to load results from worker {idx}: {e}")
@@ -5208,6 +5473,12 @@ def play_games_parallel_mcts(
         'value_std': float(value_std),
         **budget_quality_stats,
         'truncated_games': int(total_truncated_games),
+        'truncated_policy_positions': int(total_truncated_policy_positions),
+        'unknown_value_positions': int(max(0, total_positions - total_value_count)),
+        'value_target_coverage': (
+            float(total_value_count) / float(total_positions)
+            if total_positions > 0 else 0.0
+        ),
         'claimable_draw_ended_games': int(total_claimable_draw_ended_games),
         'adjudicated_games': int(total_adjudicated_games),
         'syzygy_ended_games': int(total_syzygy_ended_games),
@@ -5318,6 +5589,13 @@ def play_games_parallel_mcts(
             float(total_tree_reuse_scout_reduced_count) / float(total_tree_reuse_credit_samples)
             if total_tree_reuse_credit_samples > 0 else 0.0
         ),
+        'opponent_source_counts': {
+            ('best' if actor_is_best else 'current'): int(completed_games + total_truncated_games),
+        },
+        'opponent_debug': {
+            'mode': 'best_both_sides' if actor_is_best else 'learner_both_sides',
+            'source_weights': {('best' if actor_is_best else 'current'): 1.0},
+        },
         'shared_tree_search_fraction': (
             float(total_shared_tree_searches) / float(total_search_samples)
             if total_search_samples > 0 else 0.0
@@ -5508,25 +5786,6 @@ def play_games_parallel_mcts(
             if mcts_changed_q_delta_samples > 0
             else 0.0
         ),
-        'opponent_source_counts': {
-            str(label): int(count)
-            for label, count in sorted(opponent_source_games.items(), key=lambda item: item[0])
-        },
-        'opponent_results': {
-            str(label): {
-                'wins': int((stats or {}).get('wins', 0)),
-                'draws': int((stats or {}).get('draws', 0)),
-                'losses': int((stats or {}).get('losses', 0)),
-                'games': int((stats or {}).get('games', 0)),
-                'score_rate': float(_safe_score_rate(
-                    (stats or {}).get('wins', 0),
-                    (stats or {}).get('draws', 0),
-                    (stats or {}).get('losses', 0),
-                ) or 0.0),
-            }
-            for label, stats in sorted(opponent_source_results.items(), key=lambda item: item[0])
-        },
-        'opponent_debug': dict(opponent_debug or {}),
         'profile': dict(total_profile_stats),
     }
 
@@ -5598,7 +5857,10 @@ def _parse_cli_args(argv=None):
         "--architecture",
         choices=tuple(sorted(MODEL_REGISTRY)),
         default=None,
-        help="Select a versioned model profile for a new RL run.",
+        help=(
+            "Constrain RL to a model profile; without it, the selected startup "
+            "checkpoint determines the profile."
+        ),
     )
     initialization = parser.add_mutually_exclusive_group()
     initialization.add_argument(
@@ -5615,7 +5877,7 @@ def _parse_cli_args(argv=None):
         default=None,
         metavar="PATH",
         help=(
-            "Resume the exact checkpoint inside this config's RL checkpoint "
+            "Resume the exact checkpoint inside its architecture's RL checkpoint "
             "directory, including optimizer and replay state when available."
         ),
     )
@@ -5692,7 +5954,9 @@ def main(argv=None):
 
     print(f"Chess RL trainer | config: {compact_path(config_path, 3)}")
     config = load_project_config(
-        architecture_id=args.architecture,
+        # RL's active profile comes from an explicit CLI constraint or the
+        # selected startup checkpoint, never from project.active_architecture.
+        architecture_id=args.architecture or "se_cnn_v9",
         config_path=config_path,
     )
     if args.architecture and config.get('model', {}).get('architecture_id') != args.architecture:
@@ -5701,16 +5965,10 @@ def main(argv=None):
             f"but --architecture requested {args.architecture!r}. Remove the conflicting "
             "model.architecture_id override or select its matching profile."
         )
-    initial_rl_cfg = config.get('reinforcement_learning', {}) or {}
-    rl_optimizer_name = normalize_optimizer_name(
-        initial_rl_cfg.get('optimizer', 'adamw')
-    )
-    initial_rl_cfg['optimizer'] = rl_optimizer_name
-    pause_after_iteration = _validate_pause_after_iteration(
-        args.pause_after_iteration,
-        initial_rl_cfg.get('iterations', 0),
-    )
-
+    if not args.architecture:
+        # A custom YAML may carry a model.architecture_id for IL. RL ignores it
+        # until its startup source is selected and resolved from checkpoint data.
+        config.setdefault('model', {})['architecture_id'] = 'se_cnn_v9'
     debug_cfg = config.get('debug', {}) or {}
     rl_debug_cfg = debug_cfg.get('rl', {}) or {}
     if not isinstance(rl_debug_cfg, dict):
@@ -5723,7 +5981,173 @@ def main(argv=None):
         debug_enabled and rl_debug_cfg.get('log_gpu_memory', debug_cfg.get('log_gpu_memory', False))
     )
 
-    rl_cfg = config.get('reinforcement_learning', {})
+    torch.manual_seed(config['seed'])
+    np.random.seed(config['seed'])
+    random.seed(config['seed'])
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(config['seed'])
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+
+    device = torch.device(config['hardware']['device'])
+    if profile_training_enabled or log_gpu_memory_enabled:
+        print(
+            "RL debug timing: "
+            f"profile_training={profile_training_enabled}, "
+            f"log_gpu_memory={log_gpu_memory_enabled}"
+        )
+
+    base_dir = script_dir.parent
+    models_dir = base_dir / config['paths']['models_dir']
+    logs_dir = base_dir / config['paths']['logs_dir']
+    rl_root = base_dir / config['paths']['rl_checkpoints_dir']
+    configured_best_model_rl_path = base_dir / config['paths']['best_model_rl']
+    configured_best_model_il_path = base_dir / config['paths']['best_model_il']
+    rl_version = config.get('reinforcement_learning', {}).get('version', 'rl')
+    fresh_il_start_recommended = bool(
+        config['reinforcement_learning'].get('fresh_il_start', True)
+    )
+
+    def _il_candidates_for(architecture):
+        alias = model_alias_file(
+            configured_best_model_il_path, architecture, "il"
+        )
+        legacy = legacy_architecture_scoped_file(
+            configured_best_model_il_path, architecture
+        )
+        if architecture == "nested_cnn_v10":
+            return (
+                alias,
+                legacy,
+                models_dir / "IL" / "nested_cnn_v10" / "v10" / "best.pt",
+            )
+        return (
+            alias,
+            models_dir / "best_model_v9_il.pt",
+            models_dir / "IL" / "v9.9b_best.pt",
+        )
+
+    if args.architecture:
+        default_architecture_id = args.architecture
+    else:
+        default_architecture_id = next(
+            (
+                architecture
+                for architecture in ("nested_cnn_v10", "se_cnn_v9")
+                if any(path.is_file() for path in _il_candidates_for(architecture))
+            ),
+            "se_cnn_v9",
+        )
+
+    def _initial_il_checkpoint(architecture):
+        candidates = _il_candidates_for(architecture)
+        best = next((path for path in candidates if path.is_file()), candidates[0])
+        if fresh_il_start_recommended:
+            return best, f"fresh start from {architecture} best IL checkpoint"
+        swa = configured_best_model_il_path.with_name("best_model_il_swa.pt")
+        alias = model_alias_file(swa, architecture, "il_swa")
+        legacy = legacy_architecture_scoped_file(swa, architecture)
+        return select_best_il_checkpoint(best, alias if alias.is_file() else legacy)
+
+    rl_init_checkpoint_path, reason = _initial_il_checkpoint(default_architecture_id)
+    if rl_init_checkpoint_path.is_file():
+        print(f"Default RL initialization: {rl_init_checkpoint_path.name} ({reason}).")
+
+    resume_checkpoint_path = None
+    if args.resume_checkpoint is not None:
+        resume_checkpoint_path = Path(args.resume_checkpoint).resolve()
+        if not resume_checkpoint_path.is_file():
+            raise FileNotFoundError(
+                f"Explicit RL resume checkpoint does not exist: {resume_checkpoint_path}"
+            )
+        resolved_rl_root = rl_root.resolve()
+        try:
+            resume_checkpoint_path.relative_to(resolved_rl_root)
+        except ValueError as exc:
+            raise ValueError(
+                "--resume-checkpoint must point inside the configured RL checkpoint "
+                f"directory ({resolved_rl_root}); got {resume_checkpoint_path}"
+            ) from exc
+
+    fallback_rl_paths = tuple(
+        path for path in models_dir.glob("best_model*rl*.pt")
+        if path.is_file() and path != configured_best_model_rl_path
+    )
+    if args.fresh_canonical_il:
+        forced_startup_plan = {
+            "start_mode": "new",
+            "new_init_mode": "default",
+        }
+    elif resume_checkpoint_path is not None:
+        forced_startup_plan = {
+            "start_mode": "resume",
+            "available_checkpoints": [resume_checkpoint_path],
+            "forced_checkpoint": resume_checkpoint_path,
+        }
+        print(f"Explicit RL resume checkpoint: {resume_checkpoint_path}")
+    else:
+        forced_startup_plan = None
+    startup_choice = plan_rl_startup(
+        model=None,
+        device=device,
+        models_dir=models_dir,
+        best_model_rl_path=configured_best_model_rl_path,
+        rl_dir=rl_root,
+        default_new_checkpoint=rl_init_checkpoint_path,
+        prefer_fresh_il=fresh_il_start_recommended,
+        initial_plan=forced_startup_plan,
+        fallback_best_paths=fallback_rl_paths,
+        preferred_rl_version=rl_version,
+        preferred_architecture_id=args.architecture,
+    )
+
+    selected_checkpoint_path = startup_choice.get("selected_checkpoint")
+    selected_checkpoint_data = None
+    selected_model_spec = None
+    if selected_checkpoint_path is not None:
+        selected_checkpoint_path = Path(selected_checkpoint_path).resolve()
+        selected_checkpoint_data = load_checkpoint_file(
+            str(selected_checkpoint_path), "cpu"
+        )
+        selected_model_spec = resolve_model_spec(config, selected_checkpoint_data)
+        selected_architecture_id = str(selected_model_spec["architecture_id"])
+    else:
+        selected_architecture_id = default_architecture_id
+
+    if args.architecture and selected_architecture_id != args.architecture:
+        raise ValueError(
+            f"Selected checkpoint architecture {selected_architecture_id!r} does not "
+            f"match explicit --architecture {args.architecture!r}. Choose a matching "
+            "checkpoint or remove --architecture."
+        )
+    if args.fresh_canonical_il and selected_checkpoint_path is None:
+        raise FileNotFoundError(
+            "--fresh-canonical-il requires the selected architecture's canonical IL "
+            f"checkpoint, but none was found for {selected_architecture_id}."
+        )
+
+    # The menu may start with V9 and select a V10 checkpoint. Resolve RL only
+    # now: normalized bootstrap defaults would overwrite profile-specific search.
+    config = load_project_config(
+        architecture_id=selected_architecture_id,
+        config_path=config_path,
+    )
+    config.setdefault('model', {})['architecture_id'] = selected_architecture_id
+    if selected_model_spec is not None:
+        config = config_for_model_spec(config, selected_model_spec)
+    rl_cfg = config.get('reinforcement_learning', {}) or {}
+    rl_optimizer_name = normalize_optimizer_name(
+        rl_cfg.get('optimizer', 'adamw')
+    )
+    rl_cfg['optimizer'] = rl_optimizer_name
+    pause_after_iteration = _validate_pause_after_iteration(
+        args.pause_after_iteration,
+        rl_cfg.get('iterations', 0),
+    )
+
     _validate_promotion_confirmation_setup(rl_cfg, config)
 
     try:
@@ -5754,8 +6178,25 @@ def main(argv=None):
     except Exception as exc:
         print(f"Syzygy auto-download skipped: {exc}")
 
-    rl_cfg = config.get('reinforcement_learning', {})
+    if rl_cfg.get('replay_reanalyse_strategy', 'legacy') not in {'legacy', 'measured'}:
+        raise ValueError('reanalyse_strategy must be legacy or measured')
+    time_share = float(rl_cfg.get('replay_reanalyse_max_selfplay_time_fraction', 0.0))
+    if not 0.0 <= time_share <= 1.0:
+        raise ValueError('reanalyse_max_selfplay_time_fraction must be between 0 and 1')
     replay_multiplier = rl_cfg.get('replay_buffer_multiplier', 0)
+    replay_sampling_strategy = str(rl_cfg.get('replay_sampling_strategy', 'game_balanced'))
+    if replay_sampling_strategy not in {'game_balanced', 'experimental'}:
+        raise ValueError(f'Unsupported replay sampling strategy: {replay_sampling_strategy!r}')
+    experimental_replay = replay_sampling_strategy == 'experimental'
+    configured_draw_ratio = rl_cfg.get('train_replay_ratio')
+    if experimental_replay:
+        if float(rl_cfg.get('policy_surprise_weight', 0.0)) > 0.0:
+            raise ValueError('Experimental correction replay requires policy_surprise_weight=0')
+        if configured_draw_ratio is None:
+            configured_draw_ratio = 9.6
+    train_draw_ratio = None if configured_draw_ratio is None else float(configured_draw_ratio)
+    if train_draw_ratio is not None and (not math.isfinite(train_draw_ratio) or train_draw_ratio <= 0):
+        raise ValueError('train_replay_ratio must be finite and positive')
     try:
         replay_multiplier = float(replay_multiplier)
     except Exception:
@@ -5816,39 +6257,11 @@ def main(argv=None):
     else:
         rl_cfg['self_play_save_every_games_resolved'] = 0
 
+    architecture_id = selected_architecture_id
     model_version = config.get('model', {}).get('version', 'v?.?')
-    model_file_tag = build_model_file_tag(config)
     model_architecture = build_model_architecture_metadata(config)
 
-    torch.manual_seed(config['seed'])
-    np.random.seed(config['seed'])
-    random.seed(config['seed'])
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(config['seed'])
-
-    if torch.cuda.is_available():
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-
-    device = torch.device(config['hardware']['device'])
-    if profile_training_enabled or log_gpu_memory_enabled:
-        print(
-            "RL debug timing: "
-            f"profile_training={profile_training_enabled}, "
-            f"log_gpu_memory={log_gpu_memory_enabled}"
-        )
-
-    base_dir = script_dir.parent
-    architecture_id = str(config.get('model', {}).get('architecture_id', 'se_cnn_v9'))
-    models_dir = base_dir / config['paths']['models_dir']
-    logs_dir = base_dir / config['paths']['logs_dir']
-    rl_dir = architecture_scoped_directory(
-        base_dir / config['paths']['rl_checkpoints_dir'], architecture_id
-    )
-    configured_best_model_rl_path = base_dir / config['paths']['best_model_rl']
-    configured_best_model_il_path = base_dir / config['paths']['best_model_il']
-    rl_version = config.get('reinforcement_learning', {}).get('version', 'rl')
+    rl_dir = architecture_scoped_directory(rl_root, architecture_id)
     best_model_rl_path = model_alias_file(
         configured_best_model_rl_path,
         architecture_id,
@@ -5858,29 +6271,14 @@ def main(argv=None):
     legacy_best_model_rl_path = legacy_architecture_scoped_file(
         configured_best_model_rl_path, architecture_id
     )
-    best_model_il_path = model_alias_file(
-        configured_best_model_il_path, architecture_id, "il"
-    )
-    legacy_best_model_il_path = legacy_architecture_scoped_file(
-        configured_best_model_il_path, architecture_id
-    )
-    best_model_il_swa_path = model_alias_file(
-        configured_best_model_il_path.parent / "best_model_il_swa.pt",
-        architecture_id,
-        "il_swa",
-    )
-    legacy_best_model_il_swa_path = legacy_architecture_scoped_file(
-        configured_best_model_il_path.parent / "best_model_il_swa.pt",
-        architecture_id,
-    )
-    if architecture_id == "nested_cnn_v10" and args.resume_checkpoint is None:
-        if not best_model_il_path.is_file() and not legacy_best_model_il_path.is_file():
-            raise FileNotFoundError(
-                "A fresh nested_cnn_v10 RL run requires its own IL checkpoint at "
-                f"{best_model_il_path} (or legacy alias {legacy_best_model_il_path}). "
-                "Train V10 IL first; V9 or random weights "
-                "are not used as an implicit substitute."
-            )
+    if resume_checkpoint_path is not None:
+        try:
+            resume_checkpoint_path.relative_to(rl_dir.resolve())
+        except ValueError as exc:
+            raise ValueError(
+                "--resume-checkpoint must point inside the selected architecture's "
+                f"RL checkpoint directory ({rl_dir.resolve()}); got {resume_checkpoint_path}"
+            ) from exc
 
     if args.fresh_canonical_il:
         collisions = [
@@ -5894,21 +6292,16 @@ def main(argv=None):
                 f"target: {rendered}. Choose a new experiment identity/path."
             )
 
-    resume_checkpoint_path = None
-    if args.resume_checkpoint is not None:
-        resume_checkpoint_path = Path(args.resume_checkpoint).resolve()
-        if not resume_checkpoint_path.is_file():
+    if (
+        startup_choice.get("start_mode") == "new"
+        and startup_choice.get("new_init_mode", "default") == "default"
+        and selected_checkpoint_path is None
+    ):
+        if architecture_id == "nested_cnn_v10":
             raise FileNotFoundError(
-                f"Explicit RL resume checkpoint does not exist: {resume_checkpoint_path}"
+                "A fresh nested_cnn_v10 RL run requires its own IL checkpoint. "
+                "Train V10 IL first or choose SCRATCH explicitly."
             )
-        resolved_rl_dir = rl_dir.resolve()
-        try:
-            resume_checkpoint_path.relative_to(resolved_rl_dir)
-        except ValueError as exc:
-            raise ValueError(
-                "--resume-checkpoint must point inside the configured RL checkpoint "
-                f"directory ({resolved_rl_dir}); got {resume_checkpoint_path}"
-            ) from exc
 
     models_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -5916,38 +6309,14 @@ def main(argv=None):
 
     use_bfloat16 = config['hardware'].get('use_bfloat16', False)
     use_amp = config['hardware'].get('use_amp', True)
-
     if use_bfloat16 and torch.cuda.is_available():
         if not torch.cuda.is_bf16_supported():
             print("Warning: bfloat16 not supported")
             use_bfloat16 = False
 
-    fresh_il_start_recommended = bool(
-        config['reinforcement_learning'].get('fresh_il_start', True)
-    )
-    best_model_il_source_path = next(
-        (
-            path for path in (best_model_il_path, legacy_best_model_il_path)
-            if path.is_file()
-        ),
-        best_model_il_path,
-    )
-    best_model_il_swa_source_path = next(
-        (
-            path for path in (best_model_il_swa_path, legacy_best_model_il_swa_path)
-            if path.is_file()
-        ),
-        best_model_il_swa_path,
-    )
-    if fresh_il_start_recommended:
-        rl_init_checkpoint_path = best_model_il_source_path
-        rl_init_checkpoint_reason = f"fresh start from {architecture_id} best IL checkpoint"
-    else:
-        rl_init_checkpoint_path, rl_init_checkpoint_reason = select_best_il_checkpoint(
-            best_model_il_source_path,
-            best_model_il_swa_source_path,
-        )
-    print(f"RL IL initialization: {rl_init_checkpoint_path.name} ({rl_init_checkpoint_reason}).")
+    if architecture_id != default_architecture_id:
+        rl_init_checkpoint_path, _ = _initial_il_checkpoint(architecture_id)
+    print(f"RL model: {architecture_id} ({model_version})")
     versioned_rl_tag = str(rl_version or "rl")
     if not versioned_rl_tag.lower().startswith("rl"):
         versioned_rl_tag = f"RL{versioned_rl_tag}"
@@ -5956,34 +6325,15 @@ def main(argv=None):
     )
     versioned_rl_dir.mkdir(parents=True, exist_ok=True)
     total_iterations = int(config['reinforcement_learning']['iterations'])
-
-    if args.fresh_canonical_il:
-        forced_startup_plan = {
-            "start_mode": "new",
-            "new_init_mode": "default",
-        }
-    elif resume_checkpoint_path is not None:
-        forced_startup_plan = {
-            "start_mode": "resume",
-            "available_checkpoints": [resume_checkpoint_path],
-            "forced_checkpoint": resume_checkpoint_path,
-        }
-        print(f"Explicit RL resume checkpoint: {resume_checkpoint_path}")
-    else:
-        forced_startup_plan = None
-    startup_choice = plan_rl_startup(
-        model=None,
-        device=device,
-        models_dir=models_dir,
-        best_model_rl_path=best_model_rl_path,
-        rl_dir=rl_dir,
-        default_new_checkpoint=rl_init_checkpoint_path,
-        prefer_fresh_il=fresh_il_start_recommended,
-        initial_plan=forced_startup_plan,
-        fallback_best_paths=(legacy_best_model_rl_path,),
-        preferred_rl_version=rl_version,
-        preferred_architecture_id=architecture_id,
+    startup_choice["selected_checkpoint"] = selected_checkpoint_path
+    startup_choice["selected_checkpoint_data"] = selected_checkpoint_data
+    startup_choice["selected_entry"] = startup_choice.get("selected_entry") or {}
+    startup_source = (
+        str(selected_checkpoint_path)
+        if selected_checkpoint_path is not None
+        else f"scratch profile ({architecture_id})"
     )
+    print(f"RL model profile: {architecture_id} (startup source: {startup_source}).")
 
     # Build/load once in the parent before Windows spawn starts the persistent
     # workers. Children then only map the source-hashed cached DLL.
@@ -6011,7 +6361,7 @@ def main(argv=None):
             print(f"Initializing model and {len(early_plan['worker_specs'])} self-play workers...")
 
     config['model'] = {**config.get('model', {}), 'print_summary': False}
-    model = create_model(config).to(device)
+    model = create_model(config, model_spec=selected_model_spec).to(device)
     model = model.to(memory_format=torch.channels_last)
     if (
         is_muon_optimizer(rl_optimizer_name)
@@ -6040,13 +6390,13 @@ def main(argv=None):
         preferred_rl_version=rl_version,
         preferred_architecture_id=architecture_id,
     )
+    startup_choice.pop("selected_checkpoint_data", None)
+    selected_checkpoint_data = None
 
     if startup_plan.get("start_mode") == "resume":
-        selected_resume_path = startup_plan.get("selected_checkpoint")
-        saved_rl_version = (
-            _saved_rl_run_version(selected_resume_path, base_dir)
-            if selected_resume_path is not None
-            else None
+        selected_resume_entry = startup_plan.get("selected_entry") or {}
+        saved_rl_version = _saved_rl_run_version(
+            selected_resume_entry.get("_checkpoint"), base_dir
         )
         if architecture_id == "nested_cnn_v10" and not saved_rl_version:
             raise ValueError(
@@ -6127,6 +6477,13 @@ def main(argv=None):
             or fresh_il_start_recommended
         )
     )
+    # Reuse the validated CPU checkpoint for runtime metadata after restoring
+    # model and optimizer state, avoiding a second disk load.
+    resume_runtime_payload = (
+        (startup_plan.get("selected_entry") or {}).get("_checkpoint")
+        if startup_plan.get("start_mode") == "resume"
+        else None
+    )
     startup_state = apply_rl_startup_plan(
         startup_plan=startup_plan,
         model=model,
@@ -6158,13 +6515,14 @@ def main(argv=None):
             "RL53 note: the recommended fresh canonical-IL start was explicitly "
             f"overridden by menu choice ({start_mode}/{new_init_mode})."
         )
-    resume_runtime_payload = {}
     if start_mode == "resume" and selected_checkpoint_path is not None:
-        with contextlib.suppress(Exception):
+        if not isinstance(resume_runtime_payload, dict):
             resume_runtime_payload = load_checkpoint_file(
                 selected_checkpoint_path,
                 torch.device("cpu"),
             ) or {}
+        for field in ("model_state_dict", "optimizer_state_dict", "scaler_state_dict"):
+            resume_runtime_payload.pop(field, None)
         elo_coordinator.load_state_dict(
             resume_runtime_payload.get("elo_coordinator_state")
         )
@@ -6196,6 +6554,8 @@ def main(argv=None):
                 "Resume plots: prior CSV was not found; continuing with a "
                 f"boundary before iteration {start_iteration + 1}."
             )
+    else:
+        resume_runtime_payload = {}
     if start_mode == "new":
         if new_init_mode == "scratch":
             source_label = "random weights"
@@ -6386,26 +6746,27 @@ def main(argv=None):
     best_model = best_model.to(memory_format=torch.channels_last)
     best_model.load_state_dict(model.state_dict())
     restored_best = False
-    if resume_runtime_payload:
-        with contextlib.suppress(Exception):
-            restored_best = _load_model_snapshot(
-                best_model,
-                resume_runtime_payload.get('best_model_state_dict'),
-            )
+    saved_champion_state = resume_runtime_payload.pop('best_model_state_dict', None)
+    if saved_champion_state is not None:
+        restored_best = _load_model_snapshot(best_model, saved_champion_state)
+        if not restored_best:
+            raise RuntimeError('Invalid champion state in the RL resume checkpoint')
+    del saved_champion_state
     selected_is_version_latest = bool(
         selected_checkpoint_path is not None
         and Path(selected_checkpoint_path).resolve() == latest_checkpoint_path.resolve()
     )
     if start_mode == 'resume' and selected_is_version_latest and not restored_best:
         with contextlib.suppress(Exception):
-            payload = load_checkpoint_file(str(version_best_model_path), device)
+            payload = load_checkpoint_file(str(version_best_model_path), torch.device('cpu'))
             restored_best = _load_model_snapshot(
                 best_model,
                 payload.get('model_state_dict') if isinstance(payload, dict) else None,
             )
-    # The promoted best is an immutable evaluation floor. Self-play normally
-    # follows a per-iteration learner snapshot, with the best used only to seed
-    # champion replay and to recover from a clearly unsafe learner snapshot.
+            del payload
+    if start_mode == 'resume' and not restored_best:
+        print('Legacy RL checkpoint has no recoverable champion. The resumed learner seeds the initial comparison.')
+    # The frozen champion also generates replay during confirmed MCTS regressions.
     # Redundant legacy model snapshots in old runtime checkpoints are ignored.
     best_model.eval()
     best_model.requires_grad_(False)
@@ -6416,32 +6777,46 @@ def main(argv=None):
             start_iteration,
         ) or 0
     )
+    champion_state = _snapshot_model_state_cpu(best_model, config=config)
+    recent_evaluation_champions = list(
+        resume_runtime_payload.get('recent_evaluation_champions')
+        or resume_runtime_payload.get('recent_selfplay_champions')
+        or []
+    )[-2:]
     anchor_model = None
     anchor_model_available = False
-    if bool(config['reinforcement_learning'].get('anchor_eval_enabled', False)) and rl_init_checkpoint_path.exists():
+    anchor_state = resume_runtime_payload.pop('il_anchor_state_dict', None)
+    anchor_required_for_promotion = bool(rl_cfg.get('promotion_require_anchor_non_regression', False))
+    if bool(rl_cfg.get('anchor_eval_enabled', False)) or anchor_required_for_promotion:
         try:
             anchor_model = create_model(config).to(device)
             anchor_model = anchor_model.to(memory_format=torch.channels_last)
-            checkpoint = load_checkpoint_file(str(rl_init_checkpoint_path), device)
-            model_state = checkpoint.get('model_state_dict') if isinstance(checkpoint, dict) else None
-            if not isinstance(model_state, dict):
-                raise KeyError("missing model_state_dict")
-            normalized_state = normalize_state_dict_keys(model_state, target_keys=set(anchor_model.state_dict().keys()))
-            incompatible = anchor_model.load_state_dict(normalized_state, strict=False)
-            invalid_missing = [
-                key for key in incompatible.missing_keys
-                if not str(key).startswith('search_q_fc.')
-            ]
-            if invalid_missing or incompatible.unexpected_keys:
-                raise RuntimeError(
-                    "IL anchor checkpoint is not architecture-compatible: "
-                    f"missing={invalid_missing}, unexpected={list(incompatible.unexpected_keys)}"
+            if not _load_model_snapshot(anchor_model, anchor_state):
+                checkpoint = load_checkpoint_file(str(rl_init_checkpoint_path), 'cpu')
+                model_state = checkpoint.get('model_state_dict') if isinstance(checkpoint, dict) else None
+                if not isinstance(model_state, dict):
+                    raise KeyError('missing IL anchor model_state_dict')
+                normalized_state = normalize_state_dict_keys(
+                    model_state, target_keys=set(anchor_model.state_dict().keys())
                 )
+                incompatible = anchor_model.load_state_dict(normalized_state, strict=False)
+                invalid_missing = [
+                    key for key in incompatible.missing_keys if not key.startswith('search_q_fc.')
+                ]
+                if invalid_missing or incompatible.unexpected_keys:
+                    raise RuntimeError(
+                        'IL anchor checkpoint is not architecture-compatible: '
+                        f'missing={invalid_missing}, unexpected={list(incompatible.unexpected_keys)}'
+                    )
+                del checkpoint, model_state, normalized_state
             anchor_model.eval()
             anchor_model.requires_grad_(False)
+            anchor_state = _snapshot_model_state_cpu(anchor_model, config=config)
             anchor_model_available = True
         except Exception as exc:
             anchor_model = None
+            if anchor_required_for_promotion or anchor_state is not None:
+                raise RuntimeError('Could not restore the frozen IL anchor') from exc
             print(f"Anchor eval disabled: failed to load IL best ({exc})")
     best_differs_from_anchor = bool(
         anchor_model_available
@@ -6456,6 +6831,7 @@ def main(argv=None):
     )
     if training_compile_enabled:
         try:
+            prepare_windows_msvc_environment()
             configure_torch_compile_cache(torch, device, "rl_learner")
             # Only the learner forward/backward is compiled. Self-play,
             # evaluation and checkpoints keep using the original module, which
@@ -6491,42 +6867,70 @@ def main(argv=None):
         rl_cfg.get('promotion_confirmation_suite_offset', 0) or 0
     )
     confirmation_mode = str(rl_cfg.get('promotion_confirmation_mode', 'legacy_192'))
+    paired_promotion = rl_cfg.get('promotion_protocol', 'legacy_funnel') == 'paired_sprt'
+    arena_max_games = int(rl_cfg.get('arena_max_games', 256))
+    arena_batch_games = int(rl_cfg.get('arena_batch_games', 32))
+    arena_simulations = int(rl_cfg.get('arena_simulations', 192))
     confirmation_suites_per_attempt = (
         2 if confirmation_mode == 'independent_384' else 1
     )
-    _validate_promotion_confirmation_resume_record(
-        promotion_confirmation_attempt_count,
-        prior_confirmation_state,
-        mode=confirmation_mode,
-        suite_offset=confirmation_suite_offset,
-        is_resume=(start_mode == 'resume'),
-    )
-    confirmation_suite_capacity = int(promotion_holdout_suite_capacity())
+    if not paired_promotion:
+        _validate_promotion_confirmation_resume_record(
+            promotion_confirmation_attempt_count,
+            prior_confirmation_state,
+            mode=confirmation_mode,
+            suite_offset=confirmation_suite_offset,
+            is_resume=(start_mode == 'resume'),
+        )
     confirmation_reserved_indices = tuple(
         int(index)
         for index in (rl_cfg.get('promotion_confirmation_reserved_suite_indices') or ())
     )
-    confirmation_ledger_status = promotion_holdout_ledger_status(
-        reserved_indices=confirmation_reserved_indices,
-        preferred_start_index=confirmation_suite_offset,
-    )
-    confirmation_remaining_suites = int(confirmation_ledger_status['remaining'])
-    if confirmation_remaining_suites < confirmation_suites_per_attempt:
+    if paired_promotion:
+        confirmation_ledger_status = promotion_holdout_root_status(
+            reserved_indices=confirmation_reserved_indices,
+            preferred_start_index=confirmation_suite_offset,
+        )
+        confirmation_remaining = int(confirmation_ledger_status['remaining_roots'])
+        required_capacity = arena_max_games // 2
+        holdout_capacity = int(confirmation_ledger_status['root_capacity'])
+        holdout_unit = 'unique roots'
+    else:
+        confirmation_ledger_status = promotion_holdout_ledger_status(
+            reserved_indices=confirmation_reserved_indices,
+            preferred_start_index=confirmation_suite_offset,
+        )
+        confirmation_remaining = int(confirmation_ledger_status['remaining'])
+        required_capacity = confirmation_suites_per_attempt
+        holdout_capacity = int(confirmation_ledger_status['capacity'])
+        holdout_unit = 'suites'
+    if confirmation_remaining < required_capacity and not paired_promotion:
         raise RuntimeError(
             'RL startup aborted before self-play: promotion confirmation holdout '
-            f'has {confirmation_remaining_suites} unused suites, but '
-            f'{confirmation_mode} needs {confirmation_suites_per_attempt}; '
-            f'capacity={confirmation_suite_capacity}, '
+            f'has {confirmation_remaining} unused {holdout_unit}, but '
+            f'promotion needs {required_capacity}; '
+            f'capacity={holdout_capacity}, '
             f'historically_consumed={confirmation_ledger_status.get("historical_suite_count", "unknown")}, '
             f'ledger={confirmation_ledger_status.get("ledger_path", "unknown")}.'
         )
     print(
         'Promotion confirmation holdout ledger: '
-        f'{confirmation_remaining_suites}/{confirmation_suite_capacity} suites remain '
+        f'{confirmation_remaining}/{holdout_capacity} {holdout_unit} remain '
         f'(selection starts at suite {confirmation_suite_offset}; '
-        f'{confirmation_mode} needs {confirmation_suites_per_attempt} per attempt; '
+        f'configured promotion cap is {required_capacity} per attempt; '
         f'legacy checkpoint counter={promotion_confirmation_attempt_count} is telemetry only).'
     )
+    if paired_promotion and confirmation_remaining < required_capacity:
+        if confirmation_remaining >= 2:
+            print(
+                'Paired promotion arena will use the remaining '
+                f'{confirmation_remaining} unique roots for its final shorter attempt.'
+            )
+        else:
+            print(
+                'Paired promotion holdout has fewer than two independent roots; '
+                'training continues and promotion attempts will be marked unavailable.'
+            )
     if confirmation_ledger_status.get('unverified_lineage'):
         print(
             'Promotion confirmation holdout lineage warning: '
@@ -6538,7 +6942,10 @@ def main(argv=None):
     last_promotion_confirmation_state = prior_confirmation_state
     # Best files are updated only when evaluation confirms model improvement.
     replay_fp16 = config['reinforcement_learning'].get('replay_fp16', False)
-    store_hard_positions = float(rl_cfg.get('self_play_hard_start_fraction', 0.0) or 0.0) > 0.0
+    store_hard_positions = (
+        float(rl_cfg.get('self_play_hard_start_fraction', 0.0) or 0.0) > 0.0
+        or bool(rl_cfg.get('replay_reanalyse_enabled', True))
+    )
     replay_max_policy_targets = _resolve_replay_max_policy_targets(config)
     compact_board_codec = str(
         getattr(model, 'input_encoder_id', None)
@@ -6747,6 +7154,12 @@ def main(argv=None):
         1.0,
     )
     eval_every = max(1, int(rl_cfg.get('eval_every', 1) or 1))
+    anchor_eval_every = max(0, int(rl_cfg.get('anchor_eval_every', 0)))
+    historical_eval_every = max(0, int(rl_cfg.get('historical_eval_every', 0)))
+    anchor_eval_games = max(4, int(rl_cfg.get('anchor_eval_games', 40)))
+    anchor_eval_games += anchor_eval_games % 2
+    historical_eval_games = max(4, int(rl_cfg.get('historical_eval_games', 32)))
+    historical_eval_games += historical_eval_games % 2
     no_mcts_eval_enabled = bool(rl_cfg.get('eval_no_mcts_enabled', True))
     no_mcts_eval_every = max(1, int(rl_cfg.get('eval_no_mcts_every', 4)))
     no_mcts_eval_games = max(1, int(rl_cfg.get('eval_no_mcts_games', 30)))
@@ -6779,12 +7192,18 @@ def main(argv=None):
     ) = _restore_actor_guard_state(
         resume_runtime_payload,
         is_resume=start_mode == 'resume',
+        paired_promotion=paired_promotion,
     )
+    selfplay_guard_z = max(0.0, float(rl_cfg.get('actor_guard_confidence_z', 1.28)))
     if learner_guard_state_migrated:
-        print(
-            "Resume actor guard: reset legacy safety state because IL-anchor "
-            "promotion failures no longer select the self-play actor."
-        )
+        if (
+            paired_promotion and history_imported
+            and (resume_runtime_payload.get('rl_run_artifacts') or {}).get('main_csv')
+        ):
+            learner_selfplay_safe, learner_guard_consecutive_failures = _resume_paired_guard(
+                resume_history_csv, start_iteration, best_iteration, selfplay_guard_z,
+            )
+        print(f"Resume actor guard: prior MCTS failures = {learner_guard_consecutive_failures}")
     training_interrupted = False
     interrupted_stage = None
     paused_iteration = None
@@ -6821,6 +7240,9 @@ def main(argv=None):
             print(f"Resume RNG restored: {', '.join(restored_rng_domains)}.")
         else:
             print("Resume RNG unavailable; stochastic streams continue from startup state.")
+    # Runtime metadata has been restored; release the old checkpoint snapshots
+    # before the first full self-play iteration.
+    resume_runtime_payload.clear()
 
     persistent_eval_runtime = None
     previous_correction_audit_batch = None
@@ -6874,6 +7296,7 @@ def main(argv=None):
                         device,
                         use_amp=use_amp,
                         use_bfloat16=use_bfloat16,
+                        use_batch_stats_for_bn=not rl_cfg.get('freeze_batchnorm_stats', False),
                         value_phase_opening_max=int(
                             rl_cfg.get('value_phase_opening_max_fullmove', 12)
                         ),
@@ -7035,37 +7458,24 @@ def main(argv=None):
                     f"({len(search_control_sampled)} regret-guided)"
                 )
             performance_profile = {}
-            # Best-vs-best is an emergency recovery path only. A routine replay
-            # refresh used to consume a complete iteration and could evict the
-            # learner's own on-policy positions after closely spaced promotions.
-            use_best_for_selfplay = not bool(learner_selfplay_safe)
+            # One actor for both colors. Keep optimizer and arena on the learner.
+            actor_is_best = not learner_selfplay_safe
+            actor_model = best_model if actor_is_best else model
+            actor_name = 'frozen_best' if actor_is_best else 'learner'
             champion_bootstrap_due = _champion_replay_bootstrap_due(
                 iteration_number=iteration + 1,
                 first_iteration_number=start_iteration + 1,
                 champion_fraction=champion_replay_fraction,
                 champion_size=len(champion_replay_buffer),
-                selfplay_uses_best=use_best_for_selfplay,
                 initial_learner_matches_best=initial_learner_matches_best,
-            )
-            champion_refresh_due = bool(
-                use_best_for_selfplay
-                and champion_replay_fraction > 0.0
-                and len(champion_replay_buffer) <= 0
-            )
-            selfplay_model = best_model if use_best_for_selfplay else model
-            selfplay_source_code = (
-                REPLAY_SOURCE_CHAMPION if use_best_for_selfplay else REPLAY_SOURCE_LEARNER
             )
             champion_capture_scheduled_now = bool(
                 champion_replay_capture_iteration is not None
                 and int(champion_replay_capture_iteration) == int(iteration + 1)
             )
             selfplay_actor_matches_best = bool(
-                use_best_for_selfplay
-                or (
-                    champion_capture_scheduled_now
-                    and _models_have_identical_state(model, best_model)
-                )
+                champion_capture_scheduled_now
+                and (actor_is_best or _models_have_identical_state(model, best_model))
             )
             champion_capture_due = _champion_replay_capture_due(
                 iteration_number=iteration + 1,
@@ -7077,22 +7487,7 @@ def main(argv=None):
                     "champion replay capture cancelled: self-play actor no longer matches best"
                 )
                 champion_replay_capture_iteration = None
-            if use_best_for_selfplay:
-                selfplay_best_reasons = []
-                if not learner_selfplay_safe:
-                    selfplay_best_reasons.append("safety_fallback")
-                if champion_refresh_due:
-                    selfplay_best_reasons.append("champion_refresh")
-                selfplay_best_reason = "+".join(selfplay_best_reasons) or "other"
-                selfplay_source_label = {
-                    "safety_fallback": "best safety fallback",
-                    "champion_refresh": "best champion refresh",
-                    "safety_fallback+champion_refresh": "best safety fallback + champion refresh",
-                }.get(selfplay_best_reason, "best snapshot")
-            else:
-                selfplay_source_label = "learner snapshot"
-                selfplay_best_reason = ""
-            iteration_notes.append(f"self-play source: {selfplay_source_label}")
+            iteration_notes.append(f"self-play source: {actor_name} snapshot (both sides)")
             holdout_seed = int(config.get('seed', 490050)) + (iteration + 1) * 1_000_003
             replay_router = _ReplayHoldoutRouter(
                 replay_buffer,
@@ -7101,12 +7496,13 @@ def main(argv=None):
             )
             positions, positions_added, avg_game_length, positions_per_sec, selfplay_time, collection_time, selfplay_stats = \
                 play_games_parallel_mcts(
-                    selfplay_model,
+                    actor_model,
                     config,
                     device,
                     games_this_iteration,
                     replay_buffer=replay_router,
                     hard_start_positions=hard_start_plan,
+                    actor_is_best=actor_is_best,
                 )
             selfplay_stats = dict(selfplay_stats or {})
             if not bool(selfplay_stats.get('telemetry_complete', 1)):
@@ -7137,14 +7533,6 @@ def main(argv=None):
                 replay_buffer.add(position)
             for position in holdout_positions:
                 holdout_replay_buffer.add(position)
-            replay_buffer.relabel_iteration_source(
-                iteration + 1,
-                selfplay_source_code,
-            )
-            holdout_replay_buffer.relabel_iteration_source(
-                iteration + 1,
-                selfplay_source_code,
-            )
             if bool(
                 rl_cfg.get(
                     'self_play_teacher_policy_budget_weighting_enabled',
@@ -7179,12 +7567,9 @@ def main(argv=None):
                 iteration + 1,
             )
             replay_quality_stats = {
-                # Persist the actor selected before self-play. Replay composition
-                # and the post-evaluation guard state describe different moments
-                # and cannot identify exact best-vs-best iterations reliably.
-                'selfplay_actor': 'best' if use_best_for_selfplay else 'learner',
-                'selfplay_best_reason': selfplay_best_reason,
-                'selfplay_best_vs_best': int(use_best_for_selfplay),
+                'selfplay_actor': actor_name,
+                'selfplay_best_reason': 'confirmed_mcts_regression' if actor_is_best else '',
+                'selfplay_best_vs_best': int(actor_is_best),
                 'holdout_positions': holdout_position_count,
                 'holdout_games': int(len(replay_router.holdout_game_ids)),
                 'holdout_fraction': (
@@ -7248,18 +7633,6 @@ def main(argv=None):
                 champion_replay_size=int(len(champion_replay_buffer)),
             )
             champion_rows_added = 0
-            if champion_refresh_due:
-                champion_rows_added = _refresh_champion_replay_snapshot(
-                    replay_buffer,
-                    champion_replay_buffer,
-                    iteration + 1,
-                )
-                if champion_rows_added > 0:
-                    champion_replay_refresh_iteration = int(iteration + 1)
-                    iteration_notes.append(
-                        f"champion replay: {len(champion_replay_buffer):,}/"
-                        f"{champion_replay_buffer.max_size:,} pinned positions"
-                    )
 
             replay_quality_stats.update(replay_buffer.quality_stats(
                 recent_window_fraction=config['reinforcement_learning'].get('replay_recent_window_fraction', None)
@@ -7331,6 +7704,8 @@ def main(argv=None):
                 if len(champion_replay_buffer) > 0
                 else 0.0
             )
+            if experimental_replay and len(champion_replay_buffer):
+                current_champion_replay_fraction = 0.05
             replay_quality_stats['champion_replay_target_fraction'] = float(
                 current_champion_replay_fraction
             )
@@ -7352,12 +7727,16 @@ def main(argv=None):
             # Training with metrics
             replay_size = len(replay_buffer)
             base_batch_size = _resolve_train_batch_size(
-                replay_size,
-                config['reinforcement_learning'],
+                # Keep the effective batch schedule independent of retention
+                # in ratio trials. Use the same 3.2-generation reference.
+                min(replay_size, round(3.2 * replay_positions_ema))
+                if train_draw_ratio is not None and replay_positions_ema else replay_size,
+                rl_cfg,
             )
             total_train_steps = 0
             selected_samples = 0
-            if replay_size > 0 and base_batch_size > 0:
+            applied_draws = 0
+            if replay_size > 0 and base_batch_size > 0 and (train_draw_ratio is None or positions_added > 0):
                 model.train()
                 training_model.train()
                 total_loss = 0
@@ -7420,6 +7799,9 @@ def main(argv=None):
                     for phase in ('opening', 'middlegame', 'endgame')
                 }
                 grad_total_norm_sum = 0.0
+                grad_norm_valid_steps = 0
+                grad_total_norm_max = 0.0
+                loss_metric_steps = 0
                 grad_clip_scale_sum = 0.0
                 grad_clipped_steps = 0
                 gradient_probe_metrics = {}
@@ -7429,59 +7811,36 @@ def main(argv=None):
                 # Initialize metrics calculator
                 metrics_calc = MetricsCalculator()
 
-                train_epochs = max(
-                    1,
-                    int(config['reinforcement_learning']['train_epochs_per_iteration']),
+                train_draws = (
+                    max(1, round(positions_added * train_draw_ratio))
+                    if train_draw_ratio is not None
+                    else replay_size * max(1, int(rl_cfg['train_epochs_per_iteration']))
                 )
-                replay_steps_per_epoch = max(1, math.ceil(replay_size / base_batch_size))
-                uncapped_train_steps = train_epochs * replay_steps_per_epoch
-                total_train_steps = uncapped_train_steps
-                max_train_steps = max(
-                    0,
-                    int(config['reinforcement_learning'].get('train_max_steps_per_iteration', 0) or 0),
+                training_batch_specs, selection_counts = _plan_budgeted_training_batches(
+                    replay_buffer, champion_replay_buffer,
+                    draws=train_draws, batch_size=base_batch_size,
+                    champion_fraction=current_champion_replay_fraction,
+                    seed=holdout_seed, experimental=experimental_replay,
+                    fresh_count=positions_added,
+                    max_steps=max(0, int(rl_cfg.get('train_max_steps_per_iteration', 0) or 0)),
+                    recent_window=int(rl_cfg.get('replay_recent_window_iterations', 8)),
+                    category_fractions=tuple(rl_cfg.get('replay_category_fractions', (40 / 95, 30 / 95, 25 / 95))),
                 )
-                if max_train_steps > 0 and total_train_steps > max_train_steps:
-                    iteration_notes.append(f"training capped: {total_train_steps} -> {max_train_steps} steps")
-                    total_train_steps = max_train_steps
-
-                # Select once per bounded replay pass. Sampling each optimizer batch
-                # independently caused silent repeats and omissions inside an epoch.
-                training_index_batches = []
-                remaining_train_steps = total_train_steps
-                for _ in range(train_epochs):
-                    if remaining_train_steps <= 0:
-                        break
-                    epoch_steps = min(replay_steps_per_epoch, remaining_train_steps)
-                    epoch_sample_count = min(replay_size, epoch_steps * base_batch_size)
-                    epoch_indices = replay_buffer.select_game_balanced_indices(
-                        epoch_sample_count,
-                        seed=holdout_seed + 97_409 * (_ + 1),
-                    )
-                    training_index_batches.extend(
-                        epoch_indices[start:start + base_batch_size]
-                        for start in range(0, int(epoch_indices.size), base_batch_size)
-                    )
-                    remaining_train_steps -= epoch_steps
-                total_train_steps = len(training_index_batches)
-                training_batch_specs = []
-                selected_recent_samples = 0
-                selected_champion_samples = 0
+                total_train_steps = len(training_batch_specs)
+                unstable_gradient_skips = 0
+                consecutive_unstable_gradient_skips = 0
+                selected_recent_samples = sum(len(indices) for indices, _ in training_batch_specs)
+                selected_champion_samples = selection_counts['champion']
                 selected_recent_unique = np.zeros(replay_size, dtype=np.bool_)
-                for indices in training_index_batches:
-                    batch_count = int(indices.size)
-                    champion_count = 0
-                    if batch_count > 1 and len(champion_replay_buffer) > 0:
-                        champion_count = min(
-                            batch_count - 1,
-                            int(round(batch_count * current_champion_replay_fraction)),
-                            int(len(champion_replay_buffer)),
-                        )
-                    recent_indices = indices[:batch_count - champion_count]
-                    training_batch_specs.append((recent_indices, champion_count))
-                    selected_recent_samples += int(recent_indices.size)
-                    selected_champion_samples += int(champion_count)
-                    selected_recent_unique[recent_indices] = True
+                for indices, _ in training_batch_specs:
+                    selected_recent_unique[indices] = True
                 selected_samples = selected_recent_samples + selected_champion_samples
+                if selected_samples < train_draws:
+                    iteration_notes.append(f'training capped: {train_draws} -> {selected_samples} draws')
+                replay_quality_stats['train_draw_ratio'] = (
+                    selected_samples / positions_added if positions_added else None
+                )
+                replay_quality_stats['train_draw_mix_json'] = json.dumps(selection_counts, sort_keys=True)
                 replay_quality_stats['train_batch_size'] = int(base_batch_size)
                 replay_quality_stats['train_steps'] = int(total_train_steps)
                 replay_quality_stats['train_selected_samples'] = int(selected_samples)
@@ -7552,6 +7911,9 @@ def main(argv=None):
                         holdout_replay_buffer.sample_from_indices(general_holdout_indices)
                     )
                     general_holdout_before = _evaluate_correction_audit(general_holdout_batch)
+                rehearsal_plan = _plan_champion_indices(
+                    champion_replay_buffer, training_batch_specs, seed=holdout_seed + 1_299_709,
+                )
                 for batch_index, (recent_indices, champion_count) in enumerate(
                     tqdm(training_batch_specs, desc="Training")
                 ):
@@ -7561,12 +7923,9 @@ def main(argv=None):
                     if recent_ages is not None and getattr(recent_ages, "size", 0) > 0:
                         age_parts.append(recent_ages.copy())
                         recent_sample_age_batches.append(recent_ages.copy())
+                    champion_indices = next(rehearsal_plan)
                     champion_batch = None
                     if champion_count > 0:
-                        champion_indices = champion_replay_buffer.select_game_balanced_indices(
-                            champion_count,
-                            seed=holdout_seed + 1_299_709 + batch_index,
-                        )
                         champion_batch = champion_replay_buffer.sample_from_indices(champion_indices)
                         champion_ages = getattr(champion_replay_buffer, 'last_sample_ages', None)
                         if champion_ages is not None and getattr(champion_ages, "size", 0) > 0:
@@ -7605,12 +7964,54 @@ def main(argv=None):
                         collect_gradient_diagnostics=(batch_index == 0),
                     )
 
-                    total_loss += loss
-                    total_policy += policy_loss
-                    total_value += value_loss
-                    total_policy_entropy += policy_entropy
-                    total_value_pred_std += value_pred_std
-                    total_target_value_std += target_value_std
+                    if policy_diagnostics.get('grad_step_skipped', 0):
+                        unstable_gradient_skips += 1
+                        consecutive_unstable_gradient_skips += 1
+                        if (
+                            unstable_gradient_skips > 4
+                            or consecutive_unstable_gradient_skips > 1
+                        ):
+                            raise FloatingPointError(
+                                "RL gradient stability guard stopped this iteration "
+                                f"after {unstable_gradient_skips} skipped optimizer "
+                                "steps; unstable gradient batches may be skipped at "
+                                "most four times per iteration, with no consecutive skips."
+                            )
+                    else:
+                        consecutive_unstable_gradient_skips = 0
+
+                    if (
+                        not policy_diagnostics.get('grad_step_skipped', 0)
+                        and math.isfinite(float(policy_diagnostics.get('total_grad_norm', 0.0)))
+                    ):
+                        if experimental_replay:
+                            replay_buffer.record_policy_gaps(
+                                recent_indices, policy_diagnostics.pop('replay_policy_gaps')[:len(recent_indices)]
+                            )
+                        replay_buffer.record_training_exposures(recent_indices)
+                        if champion_count > 0:
+                            champion_replay_buffer.record_training_exposures(champion_indices)
+                        applied_draws += len(recent_indices) + champion_count
+
+                    batch_loss_metrics = (
+                        float(loss),
+                        float(policy_loss),
+                        float(value_loss),
+                        float(policy_entropy),
+                        float(value_pred_std),
+                        float(target_value_std),
+                    )
+                    if (
+                        not policy_diagnostics.get('grad_step_skipped', 0)
+                        and all(math.isfinite(value) for value in batch_loss_metrics)
+                    ):
+                        total_loss += batch_loss_metrics[0]
+                        total_policy += batch_loss_metrics[1]
+                        total_value += batch_loss_metrics[2]
+                        total_policy_entropy += batch_loss_metrics[3]
+                        total_value_pred_std += batch_loss_metrics[4]
+                        total_target_value_std += batch_loss_metrics[5]
+                        loss_metric_steps += 1
                     policy_correction_rows += int(policy_diagnostics.get('correction_rows', 0) or 0)
                     policy_rows += int(policy_diagnostics.get('policy_rows', 0) or 0)
                     positive_weight_policy_rows += int(
@@ -7785,9 +8186,13 @@ def main(argv=None):
                         value_phase_wdl_totals[phase_name]['draw_target_sum'] += float(
                             phase_stats.get('draw_target_sum', 0.0) or 0.0
                         )
-                    grad_total_norm_sum += float(
+                    step_grad_norm = float(
                         policy_diagnostics.get('total_grad_norm', 0.0) or 0.0
                     )
+                    if math.isfinite(step_grad_norm):
+                        grad_total_norm_sum += step_grad_norm
+                        grad_norm_valid_steps += 1
+                        grad_total_norm_max = max(grad_total_norm_max, step_grad_norm)
                     grad_clip_scale_sum += float(
                         policy_diagnostics.get('grad_clip_scale', 1.0) or 0.0
                     )
@@ -7803,6 +8208,10 @@ def main(argv=None):
                 iteration_holdout_metrics = holdout_metrics(
                     general_holdout_before,
                     general_holdout_after,
+                    noncorrection_mask=(
+                        ~np.isin(general_holdout_indices, eligible_audit_indices)
+                        if general_holdout_batch is not None else None
+                    ),
                 )
                 if previous_correction_audit_batch is not None:
                     correction_audit_previous_now = _evaluate_correction_audit(
@@ -7822,12 +8231,29 @@ def main(argv=None):
                 })
                 previous_correction_audit_batch = correction_audit_batch
                 previous_correction_audit_after = correction_audit_after
-                avg_policy = total_policy / total_train_steps
-                avg_value = total_value / total_train_steps
-                avg_loss = total_loss / total_train_steps
-                avg_policy_entropy = total_policy_entropy / total_train_steps
-                avg_value_pred_std = total_value_pred_std / total_train_steps
-                avg_target_value_std = total_target_value_std / total_train_steps
+                replay_quality_stats['train_applied_draw_ratio'] = (
+                    applied_draws / positions_added if positions_added else None
+                )
+                replay_quality_stats['train_exposures_json'] = json.dumps(
+                    {
+                        **replay_buffer.training_exposure_stats(np.flatnonzero(selected_recent_unique)),
+                        'tensor_storage_bytes': replay_rotation_after['tensor_storage_bytes'],
+                        'champion': champion_replay_buffer.training_exposure_stats(),
+                        'champion_tensor_storage_bytes': champion_replay_buffer.storage_rotation_stats()['tensor_storage_bytes'],
+                    },
+                    sort_keys=True,
+                )
+                if total_train_steps and not loss_metric_steps:
+                    raise FloatingPointError(
+                        "RL iteration has no successful optimizer step with finite loss metrics"
+                    )
+                loss_metric_denominator = max(loss_metric_steps, 1)
+                avg_policy = total_policy / loss_metric_denominator
+                avg_value = total_value / loss_metric_denominator
+                avg_loss = total_loss / loss_metric_denominator
+                avg_policy_entropy = total_policy_entropy / loss_metric_denominator
+                avg_value_pred_std = total_value_pred_std / loss_metric_denominator
+                avg_target_value_std = total_target_value_std / loss_metric_denominator
                 if sample_age_batches:
                     sample_ages = np.concatenate(sample_age_batches).astype(np.float32, copy=False)
                     sample_age_avg = float(np.mean(sample_ages))
@@ -7992,6 +8418,10 @@ def main(argv=None):
                     'bn_head_loss_weight': (
                         bn_head_loss_weight_total / float(total_train_steps)
                     ),
+                    'bn_policy_head_loss_weight': policy_diagnostics.get('bn_policy_head_loss_weight', 0.0),
+                    'main_policy_head_loss_weight': policy_diagnostics.get('main_policy_head_loss_weight', 1.0),
+                    'bn_value_head_loss_weight': policy_diagnostics.get('bn_value_head_loss_weight', 0.0),
+                    'main_value_head_loss_weight': policy_diagnostics.get('main_value_head_loss_weight', 1.0),
                     'bn_policy_loss': (
                         bn_policy_loss_total / float(total_train_steps)
                     ),
@@ -8069,15 +8499,23 @@ def main(argv=None):
                         wdl_target_sums_total[2] / float(wdl_rows_total)
                         if wdl_rows_total > 0 else 0.0
                     ),
-                    'grad_total_norm': grad_total_norm_sum / float(total_train_steps),
+                    'grad_total_norm': grad_total_norm_sum / float(max(grad_norm_valid_steps, 1)),
+                    'grad_total_norm_max': (
+                        grad_total_norm_max if grad_norm_valid_steps else None
+                    ),
+                    'grad_skipped_steps': unstable_gradient_skips,
                     'grad_clip_fraction': float(grad_clipped_steps) / float(total_train_steps),
                     'grad_clip_scale_mean': grad_clip_scale_sum / float(total_train_steps),
                     'grad_backbone_norm': float(gradient_probe_metrics.get('grad_backbone_norm', 0.0) or 0.0),
                     'grad_policy_head_norm': float(gradient_probe_metrics.get('grad_policy_head_norm', 0.0) or 0.0),
                     'grad_value_head_norm': float(gradient_probe_metrics.get('grad_value_head_norm', 0.0) or 0.0),
+                    'grad_backbone_rms': float(gradient_probe_metrics.get('grad_backbone_rms', 0.0) or 0.0),
+                    'grad_policy_head_rms': float(gradient_probe_metrics.get('grad_policy_head_rms', 0.0) or 0.0),
+                    'grad_value_head_rms': float(gradient_probe_metrics.get('grad_value_head_rms', 0.0) or 0.0),
                     'grad_policy_probe_norm': float(gradient_probe_metrics.get('policy_probe_norm', 0.0) or 0.0),
                     'grad_value_probe_norm': float(gradient_probe_metrics.get('value_probe_norm', 0.0) or 0.0),
                     'grad_policy_value_cosine': float(gradient_probe_metrics.get('policy_value_cosine', 0.0) or 0.0),
+                    **{k: v for k, v in gradient_probe_metrics.items() if k.startswith('grad_component_')},
                     **iteration_correction_audit_metrics,
                     **iteration_holdout_metrics,
                     **phase_wdl_metrics,
@@ -8114,6 +8552,8 @@ def main(argv=None):
                 replay_quality_stats['champion_sample_age_p50'] = champion_sample_age_p50
                 replay_quality_stats['champion_sample_age_p90'] = champion_sample_age_p90
             _finish_stage('train')
+            if iteration_stage_times['train'] > 0:
+                train_metrics['train_samples_per_sec'] = applied_draws / iteration_stage_times['train']
 
             capture_initial_champion = bool(
                 champion_bootstrap_due and len(champion_replay_buffer) <= 0
@@ -8151,14 +8591,21 @@ def main(argv=None):
                         "champion replay capture failed: no positions from scheduled iteration"
                     )
 
+            _finish_stage('replay')  # charge champion capture to replay, outside the search cap
+            search_seconds = iteration_stage_times['selfplay']
             reanalyse_stats = _run_selective_reanalyse(
                 replay_buffer,
-                model,
+                actor_model,
                 config,
                 device,
                 iteration + 1,
+                selfplay_seconds=search_seconds,
             )
             _finish_stage('reanalyse')
+            reanalyse_stats['selfplay_time_fraction'] = (
+                iteration_stage_times['reanalyse'] / search_seconds if search_seconds > 0 else None
+            )
+            replay_quality_stats['reanalyse_log_json'] = json.dumps(reanalyse_stats, sort_keys=True)
             replay_quality_stats['reanalyse_selected'] = int(
                 reanalyse_stats.get('selected', 0) or 0
             )
@@ -8211,7 +8658,7 @@ def main(argv=None):
                 iteration_notes.append(
                     "reanalyse: "
                     f"{int(reanalyse_stats['updated'])}/{int(reanalyse_stats['selected'])} stale targets "
-                    f"@{int(reanalyse_stats['simulations'])} sims in "
+                    f"@{float(reanalyse_stats['reanalyse_simulations_mean']):.1f} mean sims in "
                     f"{float(reanalyse_stats.get('seconds', 0.0)):.1f}s"
                 )
             elif reanalyse_stats.get('reason') not in {'cadence', 'disabled', 'below_fraction'}:
@@ -8248,11 +8695,11 @@ def main(argv=None):
             eval_infrastructure_failed = False
             eval_infrastructure_error = None
             promotion_confirmation_result = None
+            paired_arena_result = None
             promoted_best_this_iter = False
             iteration_number = iteration + 1
-            # Raw-NN matches are a periodic diagnostic. Promotion candidates
-            # that fall between diagnostic iterations still get a fresh raw
-            # match below, in the same iteration as their MCTS evaluation.
+            # Raw-NN matches are periodic diagnostics; they do not select or
+            # promote models in the paired arena protocol.
             should_run_no_mcts_eval = _raw_nn_evaluation_is_scheduled(
                 iteration_number=iteration_number,
                 cadence=no_mcts_eval_every,
@@ -8293,7 +8740,7 @@ def main(argv=None):
                 if device.type == 'cuda' and torch.cuda.is_available():
                     with contextlib.suppress(Exception):
                         torch.cuda.empty_cache()
-                funnel_runtime_games = min(
+                funnel_runtime_games = arena_batch_games if paired_promotion else min(
                     games
                     for games in (
                         funnel_preliminary_games,
@@ -8310,26 +8757,90 @@ def main(argv=None):
                         funnel_runtime_games,
                         promotion_eval_t0,
                     )
-                    eval_stats, eval_stage = _evaluate_models_funnel(
-                        model=eval_subject_model,
-                        best_model=best_model,
-                        config=config,
-                        device=device,
-                        preliminary_games=funnel_preliminary_games,
-                        preliminary_simulations=funnel_preliminary_simulations,
-                        medium_games=funnel_medium_games,
-                        medium_simulations=funnel_medium_simulations,
-                        advanced_games=funnel_advanced_games,
-                        advanced_simulations=funnel_advanced_simulations,
-                        preliminary_score_rate=funnel_preliminary_score_rate,
-                        preliminary_true_win_rate=funnel_preliminary_true_win_rate,
-                        medium_score_rate=funnel_medium_score_rate,
-                        medium_true_win_rate=funnel_medium_true_win_rate,
-                        force_medium=learner_guard_confirmation_due,
-                        game_index_offset=eval_game_index_offset,
-                        use_fixed_openings=bool(rl_cfg.get('eval_fixed_openings_enabled', True)),
-                        central_runtime=eval_runtime,
-                    )
+                    if paired_promotion:
+                        try:
+                            arena_capacity = promotion_holdout_root_status(
+                                reserved_indices=confirmation_reserved_indices,
+                                preferred_start_index=confirmation_suite_offset,
+                            )
+                            available_arena_roots = int(
+                                arena_capacity.get('remaining_roots', 0)
+                            )
+                            if available_arena_roots < 2:
+                                raise RuntimeError(
+                                    'promotion holdout roots exhausted: fewer than '
+                                    'two eligible roots remain for paired evidence'
+                                )
+                            arena_root_count = min(
+                                arena_max_games // 2,
+                                available_arena_roots,
+                            )
+                            arena_game_limit = arena_root_count * 2
+                            arena_batch_limit = min(arena_batch_games, arena_game_limit)
+                            arena_reservation = reserve_promotion_holdout_roots(
+                                run_identity=candidate_archive.run_identity,
+                                attempt_index=iteration_number, mode='paired_sprt',
+                                count=arena_root_count,
+                                reserved_indices=confirmation_reserved_indices,
+                                preferred_start_index=confirmation_suite_offset,
+                            )
+                        except RuntimeError as exc:
+                            error_text = str(exc).lower()
+                            if not (
+                                'holdout exhausted' in error_text
+                                or 'holdout roots exhausted' in error_text
+                            ):
+                                raise
+                            eval_stats = _empty_eval_stats()
+                            paired_arena_result = {'status': 'unavailable', 'reason': str(exc)}
+                        else:
+                            try:
+                                eval_stats, paired_arena_result = _run_paired_promotion_arena(
+                                    eval_subject_model, best_model, config, device,
+                                    reservation=arena_reservation, simulations=arena_simulations,
+                                    batch_games=arena_batch_limit, max_games=arena_game_limit,
+                                    seed=int(config.get('seed', 490050)) + iteration_number,
+                                    central_runtime=eval_runtime,
+                                )
+                            finally:
+                                try:
+                                    arena_status = (paired_arena_result or {}).get('status')
+                                    finish_promotion_holdout_reservation(
+                                        arena_reservation['token'],
+                                        state=(
+                                            'completed'
+                                            if arena_status in {'accept', 'reject', 'inconclusive'}
+                                            else 'failed_or_aborted'
+                                        ),
+                                        detail=paired_arena_result,
+                                    )
+                                except Exception as exc:
+                                    iteration_notes.append(f'Paired arena ledger outcome could not be recorded ({exc})')
+                        eval_stage = f"arena:{paired_arena_result['status']}"
+                        train_metrics['promotion_arena_json'] = json.dumps(paired_arena_result, sort_keys=True)
+                    else:
+                        eval_stats, eval_stage = _evaluate_models_funnel(
+                            model=eval_subject_model,
+                            best_model=best_model,
+                            config=config,
+                            device=device,
+                            preliminary_games=funnel_preliminary_games,
+                            preliminary_simulations=funnel_preliminary_simulations,
+                            medium_games=funnel_medium_games,
+                            medium_simulations=funnel_medium_simulations,
+                            advanced_games=funnel_advanced_games,
+                            advanced_simulations=funnel_advanced_simulations,
+                            preliminary_score_rate=funnel_preliminary_score_rate,
+                            preliminary_true_win_rate=funnel_preliminary_true_win_rate,
+                            medium_score_rate=funnel_medium_score_rate,
+                            medium_true_win_rate=funnel_medium_true_win_rate,
+                            force_medium=learner_guard_confirmation_due,
+                            game_index_offset=eval_game_index_offset,
+                            use_fixed_openings=bool(
+                                rl_cfg.get('eval_fixed_openings_enabled', True)
+                            ),
+                            central_runtime=eval_runtime,
+                        )
                 except Exception as exc:
                     error_text = str(exc)
                     if not (
@@ -8361,13 +8872,26 @@ def main(argv=None):
                         )
                     )
                     promotion_status = "not evaluated: transient inference failure"
-                score_rate = float((eval_stats or {}).get('score_rate', 0.0))
-                true_win_rate = float((eval_stats or {}).get('win_rate', 0.0))
+                paired_result_status = (paired_arena_result or {}).get('status')
+                paired_decision_statuses = {'accept', 'reject', 'inconclusive'}
+                paired_decision_available = bool(
+                    paired_promotion and paired_result_status in paired_decision_statuses
+                )
+                score_rate = (
+                    float((eval_stats or {}).get('score_rate', 0.0))
+                    if not paired_promotion or paired_decision_available else None
+                )
+                true_win_rate = (
+                    float((eval_stats or {}).get('win_rate', 0.0))
+                    if not paired_promotion or paired_decision_available else None
+                )
                 eval_games_total = int((eval_stats or {}).get('num_games', 0) or 0)
                 eval_wins = int((eval_stats or {}).get('wins', 0))
                 eval_draws = int((eval_stats or {}).get('draws', 0))
                 eval_losses = int((eval_stats or {}).get('losses', 0))
                 eval_unresolved = int((eval_stats or {}).get('unresolved', 0))
+                if paired_promotion and not paired_decision_available and eval_games_total == 0:
+                    eval_wins = eval_draws = eval_losses = eval_unresolved = None
                 eval_mcts_candidate_metrics = _eval_mcts_move_metrics(eval_stats, 'model1')
                 eval_mcts_reference_metrics = _eval_mcts_move_metrics(eval_stats, 'model2')
                 if eval_mcts_candidate_metrics['changed_rate'] is not None:
@@ -8383,17 +8907,23 @@ def main(argv=None):
                     reduced_text = "n/a" if reduced_rate is None else f"{reduced_rate:.0%}"
                     iteration_notes.append(
                         f"eval MCTS avg {eval_mcts_candidate_metrics['avg_simulations']:.1f}/"
-                        f"{funnel_advanced_simulations} sims; reduced {reduced_text} of roots"
+                        f"{arena_simulations if paired_promotion else funnel_advanced_simulations} "
+                        f"sims; reduced {reduced_text} of roots"
                     )
                 current_mcts_no_mcts_gap = (
                     float(score_rate) - float(no_mcts_score_rate)
-                    if no_mcts_score_rate is not None
+                    if score_rate is not None and no_mcts_score_rate is not None
                     else None
                 )
                 full_eval_evidence = _promotion_eval_has_full_evidence(
                     eval_stage, eval_stats or {},
                     funnel_preliminary_games + funnel_medium_games + funnel_advanced_games,
                 )
+                if paired_promotion:
+                    full_eval_evidence = bool(
+                        not eval_infrastructure_failed and paired_arena_result
+                        and paired_result_status in paired_decision_statuses
+                    )
                 # Short funnel stages are rejection tests, not equally precise
                 # observations. Letting preliminary/intermediate scores update
                 # the promotion EMA made a later full decision depend on noise.
@@ -8414,30 +8944,41 @@ def main(argv=None):
                             + diagnostic_ema_alpha * float(true_win_rate)
                         )
                     )
-                is_new_best_candidate = bool(
-                    full_eval_evidence
-                    and score_rate >= score_rate_threshold
-                )
+                is_new_best_candidate = bool(full_eval_evidence and (
+                    paired_arena_result['status'] == 'accept' if paired_promotion
+                    else score_rate >= score_rate_threshold
+                ))
                 promotion_status = (
                     "candidate passed MCTS score gate"
                     if is_new_best_candidate
                     else (
                         f"hold: incomplete eval ({eval_stage}, {eval_games_total} games)"
                         if not full_eval_evidence
-                        else f"hold: MCTS score gate ({score_rate:.1%}/{score_rate_threshold:.1%})"
+                        else (
+                            f"hold: MCTS score gate ({score_rate:.1%}/{score_rate_threshold:.1%})"
+                            if not paired_promotion else f"paired arena {paired_result_status}"
+                        )
                     )
                 )
+                if paired_promotion:
+                    arena_status = paired_result_status or 'unavailable'
+                    promotion_status = f'paired SPRT {arena_status} ({eval_games_total} games)'
                 promotion_stat_gate_enabled = bool(rl_cfg.get('promotion_stat_gate_enabled', True))
                 stat_gate_z = max(0.0, float(rl_cfg.get('promotion_stat_gate_z', 1.28) or 1.28))
                 stat_gate_games = max(1.0, float(eval_games_total or 1))
-                score_rate_clamped = max(0.0, min(1.0, float(score_rate)))
-                score_lower_bound = _score_rate_lower_bound(
-                    score_rate_clamped,
-                    stat_gate_games,
-                    stat_gate_z,
-                    standard_error=(eval_stats or {}).get('paired_score_se'),
+                score_rate_clamped = (
+                    max(0.0, min(1.0, float(score_rate)))
+                    if score_rate is not None else None
                 )
-                if is_new_best_candidate and promotion_stat_gate_enabled:
+                score_lower_bound = None
+                if not paired_promotion and score_rate_clamped is not None and eval_games_total > 0:
+                    score_lower_bound = _score_rate_lower_bound(
+                        score_rate_clamped,
+                        stat_gate_games,
+                        stat_gate_z,
+                        standard_error=(eval_stats or {}).get('paired_score_se'),
+                    )
+                if is_new_best_candidate and promotion_stat_gate_enabled and not paired_promotion:
                     stat_gate_min_score_lb = float(
                         rl_cfg.get('promotion_score_lower_bound_min', 0.50) or 0.50
                     )
@@ -8449,7 +8990,12 @@ def main(argv=None):
                 # Preserve a fully qualified MCTS selector candidate immediately,
                 # before raw-NN and later promotion gates can reject it. This is
                 # diagnostic storage only; the archive is never a startup source.
-                mcts_selector_gate_passed = bool(is_new_best_candidate)
+                # The archive schema ranks selector candidates with a fixed-look
+                # score bound. Paired e-process acceptances use a different
+                # anytime-valid contract, so they bypass that legacy archive.
+                mcts_selector_gate_passed = bool(
+                    is_new_best_candidate and not paired_promotion
+                )
                 if mcts_selector_gate_passed:
                     candidate_model_sha = _model_state_sha256(model)
                     opponent_identity = {
@@ -8560,7 +9106,7 @@ def main(argv=None):
                         )
                     current_mcts_no_mcts_gap = (
                         float(score_rate) - float(no_mcts_score_rate)
-                        if no_mcts_score_rate is not None else None
+                        if score_rate is not None and no_mcts_score_rate is not None else None
                     )
                 if (
                     no_mcts_eval_enabled
@@ -8568,20 +9114,32 @@ def main(argv=None):
                     and no_mcts_stats is None
                 ):
                     skip_reason = (
-                        "MCTS evaluation incomplete"
+                        (
+                            "paired arena unavailable or incomplete"
+                            if paired_promotion else "MCTS evaluation incomplete"
+                        )
                         if not full_eval_evidence
                         else (
                             "no raw-NN diagnostic scheduled"
                             if is_new_best_candidate
-                            else "MCTS promotion gates did not nominate a candidate"
+                            else (
+                                "paired arena did not accept a candidate"
+                                if paired_promotion
+                                else "MCTS promotion gates did not nominate a candidate"
+                            )
                         )
+                    )
+                    promotion_method = (
+                        "paired arena decision"
+                        if paired_promotion
+                        else "MCTS selection and independent confirmation"
                     )
                     iteration_notes.append(
                         f"raw NN diagnostic skipped (periodic cadence every "
                         f"{no_mcts_eval_every} iterations; {skip_reason}; "
-                        "promotion uses MCTS selection and independent confirmation)"
+                        f"promotion uses {promotion_method})"
                     )
-                anchor_gate_enabled = bool(rl_cfg.get('promotion_require_anchor_non_regression', True))
+                anchor_gate_enabled = anchor_required_for_promotion and not paired_promotion
                 min_anchor_score_for_progress = float(rl_cfg.get('promotion_anchor_min_score_rate', 0.50))
                 min_anchor_true_win_for_progress = float(
                     rl_cfg.get('promotion_anchor_min_true_win_rate', 0.0)
@@ -8592,19 +9150,31 @@ def main(argv=None):
                 candidate_passed_best_gate = bool(is_new_best_candidate)
                 anchor_candidate_due = bool(candidate_passed_best_gate and anchor_gate_enabled)
                 anchor_decision_due = bool(anchor_candidate_due)
+                anchor_report_due = bool(
+                    anchor_eval_every
+                    and iteration_number // anchor_eval_every > (iteration_number - eval_every) // anchor_eval_every
+                )
+                anchor_raw_required = bool(
+                    anchor_decision_due and rl_cfg.get('promotion_anchor_no_mcts_gate_enabled', False)
+                )
+                anchor_runtime_used = False
                 reuse_best_result_for_anchor = bool(
                     not eval_infrastructure_failed
-                    and
-                    anchor_model_available
+                    and full_eval_evidence
+                    and not paired_promotion
+                    and anchor_model_available
                     and anchor_model is not None
                     and not best_differs_from_anchor
+                    and anchor_eval_simulations == funnel_advanced_simulations
                 )
                 if (
                     anchor_model_available
                     and anchor_model is not None
+                    and not eval_infrastructure_failed
                     and (
                         reuse_best_result_for_anchor
                         or anchor_candidate_due
+                        or anchor_report_due
                     )
                 ):
                     if reuse_best_result_for_anchor:
@@ -8622,16 +9192,20 @@ def main(argv=None):
                             anchor_no_mcts_score_rate = no_mcts_score_rate
                         iteration_notes.append("anchor result reused: current best is the IL anchor")
                     else:
+                        anchor_runtime_used = True
                         anchor_eval_t0 = _start_eval_substage()
                         anchor_eval_config = _build_eval_config_with_exact_simulations(
                             config,
                             anchor_eval_simulations,
                         )
-                        anchor_games = max(2, int(rl_cfg.get('anchor_eval_games', 40)))
+                        anchor_games = anchor_eval_games
                         anchor_use_fixed_openings = bool(
                             rl_cfg.get('anchor_eval_use_fixed_openings', True)
                         )
-                        max_anchor_games = max(anchor_games, _ANCHOR_CANDIDATE_MAX_GAMES)
+                        max_anchor_games = (
+                            max(anchor_games, _ANCHOR_CANDIDATE_MAX_GAMES)
+                            if anchor_decision_due else anchor_games
+                        )
                         try:
                             anchor_runtime, anchor_eval_t0 = _prepare_eval_runtime(
                                 eval_subject_model,
@@ -8671,38 +9245,41 @@ def main(argv=None):
                             'infrastructure_error'
                         )
                         if anchor_infrastructure_error:
-                            eval_infrastructure_failed = True
-                            eval_infrastructure_error = anchor_infrastructure_error
                             _discard_failed_eval_runtime(anchor_infrastructure_error)
-                            iteration_notes.append(
-                                "anchor MCTS eval skipped after inference-server failure"
-                            )
-                            promotion_status = "not evaluated: transient inference failure"
-                        anchor_score_rate = float((anchor_stats or {}).get('score_rate', 0.0))
-                        anchor_true_win_rate = float((anchor_stats or {}).get('win_rate', 0.0))
-                        anchor_wins = int((anchor_stats or {}).get('wins', 0))
-                        anchor_draws = int((anchor_stats or {}).get('draws', 0))
-                        anchor_losses = int((anchor_stats or {}).get('losses', 0))
-                        anchor_eval_games_total = int((anchor_stats or {}).get('num_games', 0) or 0)
+                            iteration_notes.append('anchor MCTS skipped after inference-server failure')
+                        elif not anchor_stats.get('incomplete_paired_evidence') and not anchor_stats.get('cancelled'):
+                            anchor_score_rate = float(anchor_stats['score_rate'])
+                            anchor_true_win_rate = float(anchor_stats['win_rate'])
+                            anchor_wins = int(anchor_stats['wins'])
+                            anchor_draws = int(anchor_stats['draws'])
+                            anchor_losses = int(anchor_stats['losses'])
+                            anchor_eval_games_total = int(anchor_stats['num_games'])
                         _finish_eval_substage('promotion_eval', anchor_eval_t0)
-                    if no_mcts_score_rate is not None:
-                        anchor_no_mcts_stats = no_mcts_stats
-                        anchor_no_mcts_games_total = no_mcts_games_total
-                        anchor_no_mcts_score_rate = no_mcts_score_rate
+                    if anchor_raw_required and anchor_no_mcts_score_rate is None:
+                        anchor_raw_t0 = _start_eval_substage()
+                        anchor_no_mcts_stats = _evaluate_models_no_mcts_with_paired_scores(
+                            eval_subject_model, anchor_model, config, device, no_mcts_eval_games,
+                            use_fixed_openings=bool(rl_cfg.get('anchor_eval_use_fixed_openings', True)),
+                        )
+                        anchor_raw_metrics = _raw_eval_metric_values(anchor_no_mcts_stats)
+                        if (
+                            not anchor_no_mcts_stats.get('cancelled')
+                            and not anchor_no_mcts_stats.get('infrastructure_error')
+                            and _paired_evidence_error(anchor_no_mcts_stats, no_mcts_eval_games) is None
+                        ):
+                            anchor_no_mcts_score_rate = anchor_raw_metrics[0]
+                            anchor_no_mcts_games_total = anchor_raw_metrics[-1]
+                        _finish_eval_substage('regular_eval', anchor_raw_t0)
                     if anchor_score_rate is not None and anchor_no_mcts_score_rate is not None:
                         anchor_mcts_no_mcts_gap = (
                             float(anchor_score_rate) - float(anchor_no_mcts_score_rate)
                         )
-                    anchor_score_lower_bound = _score_rate_lower_bound(
-                        anchor_score_rate,
-                        anchor_eval_games_total,
-                        stat_gate_z,
-                        standard_error=(
-                            (eval_stats or {}).get('paired_score_se')
-                            if reuse_best_result_for_anchor
-                            else (anchor_stats or {}).get('paired_score_se')
-                        ),
-                    )
+                    if anchor_score_rate is not None:
+                        anchor_evidence = eval_stats if reuse_best_result_for_anchor else anchor_stats
+                        anchor_score_lower_bound = _score_rate_lower_bound(
+                            anchor_score_rate, anchor_eval_games_total, stat_gate_z,
+                            standard_error=(anchor_evidence or {}).get('paired_score_se'),
+                        )
                     if anchor_no_mcts_score_rate is not None:
                         anchor_no_mcts_score_lower_bound = _score_rate_lower_bound(
                             anchor_no_mcts_score_rate,
@@ -8710,8 +9287,7 @@ def main(argv=None):
                             stat_gate_z,
                             standard_error=(anchor_no_mcts_stats or {}).get('paired_score_se'),
                         )
-                    configured_anchor_games = max(2, int(rl_cfg.get('anchor_eval_games', 40)))
-                    if anchor_decision_due and int(anchor_eval_games_total or 0) > configured_anchor_games:
+                    if anchor_decision_due and int(anchor_eval_games_total or 0) > anchor_eval_games:
                         iteration_notes.append(
                             f"anchor tiebreak: {anchor_eval_games_total} games -> "
                             f"{anchor_score_rate:.1%} (LB {anchor_score_lower_bound:.1%})"
@@ -8721,6 +9297,7 @@ def main(argv=None):
                         iteration + 1,
                         score_rate=anchor_score_rate,
                         true_win_rate=anchor_true_win_rate,
+                        score_lower_bound=anchor_score_lower_bound,
                     )
                 if (
                     is_new_best_candidate
@@ -8747,7 +9324,22 @@ def main(argv=None):
                         if anchor_gate_failed:
                             is_new_best_candidate = False
                             promotion_status = f"blocked: {anchor_reason}"
-                if is_new_best_candidate:
+                if is_new_best_candidate and anchor_runtime_used and not paired_promotion:
+                    # Central evaluation reuses model slots. Restore the selector's
+                    # champion before confirmation plays its independent suite.
+                    restore_eval_started = _start_eval_substage()
+                    try:
+                        eval_runtime, _ = _prepare_eval_runtime(
+                            eval_subject_model, best_model, config,
+                            funnel_runtime_games, restore_eval_started,
+                        )
+                    except Exception as exc:
+                        if not (is_transient_cuda_error(exc) or 'central inference' in str(exc).lower()):
+                            raise
+                        _discard_failed_eval_runtime(str(exc))
+                        is_new_best_candidate = False
+                        promotion_status = 'not evaluated: could not restore confirmation runtime'
+                if is_new_best_candidate and not paired_promotion:
                     primary_mcts_simulations = int(
                         (eval_stats or {}).get('promotion_mcts_simulations', 0) or 0
                     )
@@ -8939,6 +9531,7 @@ def main(argv=None):
                             'anchor_score_lower_bound': anchor_score_lower_bound,
                             'anchor_no_mcts_score_rate': anchor_no_mcts_score_rate,
                             'confirmation': dict(promotion_confirmation_result or {}),
+                            'paired_arena': paired_arena_result,
                             'promoted': bool(is_new_best_candidate),
                             'promotion_status': final_promotion_status,
                         },
@@ -8954,6 +9547,51 @@ def main(argv=None):
                     elo_eval_t0 = _start_eval_substage()
                     estimated_elo = elo_coordinator.evaluate_promoted_best(iteration + 1)
                     _finish_eval_substage('elo_eval', elo_eval_t0)
+
+                historical_eval_due = bool(
+                    historical_eval_every
+                    and iteration_number // historical_eval_every > (iteration_number - eval_every) // historical_eval_every
+                )
+                if historical_eval_due and not eval_infrastructure_failed:
+                    reference = next((entry for entry in recent_evaluation_champions if entry.get('iteration', 0) > 0), None)
+                    if reference is not None:
+                        historical_started = _start_eval_substage()
+                        historical_model = create_model(config).to(device, memory_format=torch.channels_last)
+                        _load_model_snapshot(historical_model, reference['state'])
+                        historical_model.eval().requires_grad_(False)
+                        historical_config = _build_eval_config_with_exact_simulations(config, anchor_eval_simulations)
+                        historical_games = historical_eval_games
+                        try:
+                            historical_runtime, historical_started = _prepare_eval_runtime(
+                                eval_subject_model, historical_model, historical_config,
+                                historical_games, historical_started,
+                            )
+                            historical_stats = _evaluate_models_with_paired_scores(
+                                eval_subject_model, historical_model, historical_config, device,
+                                historical_games, use_fixed_openings=True,
+                                progress_desc=f"Eval vs champion {reference['iteration']}",
+                                central_runtime=historical_runtime,
+                            )
+                        except Exception as exc:
+                            if not (is_transient_cuda_error(exc) or 'central inference' in str(exc).lower()):
+                                raise
+                            historical_stats = {'infrastructure_error': str(exc)}
+                        if historical_stats.get('infrastructure_error'):
+                            _discard_failed_eval_runtime(historical_stats['infrastructure_error'])
+                        elif not historical_stats.get('cancelled') and _paired_evidence_error(historical_stats, historical_games) is None:
+                            historical_score = historical_stats['score_rate']
+                            train_metrics.update(
+                                historical_eval_iteration=reference['iteration'],
+                                historical_eval_games=historical_games,
+                                historical_eval_score_rate=historical_score,
+                                historical_eval_score_lower_bound=_score_rate_lower_bound(
+                                    historical_score, historical_games, stat_gate_z,
+                                    standard_error=historical_stats.get('paired_score_se'),
+                                ),
+                                historical_eval_simulations=anchor_eval_simulations,
+                            )
+                        _finish_eval_substage('promotion_eval', historical_started)
+                        del historical_model
 
                 if eval_infrastructure_failed:
                     # An incomplete infrastructure-failed match is not evidence
@@ -9031,11 +9669,11 @@ def main(argv=None):
                             stat_gate_z,
                             standard_error=(eval_stats or {}).get('paired_score_se'),
                         )
-                        if score_rate is not None else ''
+                        if score_rate is not None and not paired_promotion else ''
                     ),
                     eval_score_se=(eval_stats or {}).get('paired_score_se'),
                     eval_unique_openings=(eval_stats or {}).get('paired_score_unique_openings'),
-                    eval_stat_gate_z=stat_gate_z,
+                    eval_stat_gate_z='' if paired_promotion else stat_gate_z,
                     no_mcts_score_rate=no_mcts_score_rate,
                     no_mcts_win_rate=no_mcts_true_win_rate,
                     no_mcts_games=no_mcts_games_total,
@@ -9061,7 +9699,12 @@ def main(argv=None):
                     promotion_raw_nn_status=nn_safety_status,
                     mcts_candidate_status=mcts_candidate_status,
                     promotion_confirmation_status=(
-                        (promotion_confirmation_result or {}).get(
+                        (
+                            'paired arena: '
+                            + str((paired_arena_result or {}).get('status', 'unavailable'))
+                        )
+                        if paired_promotion
+                        else (promotion_confirmation_result or {}).get(
                             'status',
                             'not run: prior gates did not pass' if eval_stage else '',
                         )
@@ -9084,7 +9727,9 @@ def main(argv=None):
                     promotion_confirmation_unique_openings=(
                         (promotion_confirmation_result or {}).get('unique_openings', '')
                     ),
-                    promotion_confirmation_mode=confirmation_mode,
+                    promotion_confirmation_mode=(
+                        'paired_sprt' if paired_promotion else confirmation_mode
+                    ),
                     promotion_confirmation_suite_id=(
                         (promotion_confirmation_result or {}).get('suite_id', '')
                     ),
@@ -9103,6 +9748,7 @@ def main(argv=None):
                         (promotion_confirmation_result or {}).get('simulations', '')
                     ),
                     anchor_score_rate=anchor_score_rate,
+                    anchor_eval_simulations=anchor_eval_simulations if anchor_score_rate is not None else None,
                     anchor_true_win_rate=anchor_true_win_rate,
                     anchor_games=anchor_eval_games_total,
                     anchor_score_lower_bound=anchor_score_lower_bound,
@@ -9122,9 +9768,16 @@ def main(argv=None):
                     promoted_best_this_iter = True
                     promotion_status = "PROMOTED: new best model"
                     last_promotion_iteration = int(iteration + 1)
+                    recent_evaluation_champions.append({
+                        'label': f'champion_{best_iteration}',
+                        'iteration': best_iteration,
+                        'state': champion_state,
+                    })
+                    del recent_evaluation_champions[:-2]
                     best_iteration = int(iteration + 1)
                     best_model.load_state_dict(model.state_dict())
                     best_model.eval()
+                    champion_state = _snapshot_model_state_cpu(best_model, config=config)
                     # Before the next optimizer step, learner and the promoted
                     # best are identical. Capture that next self-play iteration
                     # instead of pinning targets generated by the pre-update model.
@@ -9151,6 +9804,7 @@ def main(argv=None):
                         'anchor_true_win_rate': anchor_true_win_rate,
                         'anchor_no_mcts_score_rate': anchor_no_mcts_score_rate,
                         'anchor_no_mcts_score_lower_bound': anchor_no_mcts_score_lower_bound,
+                        'promotion_arena': paired_arena_result,
                         'promotion_confirmation': dict(
                             last_promotion_confirmation_state
                         ),
@@ -9169,7 +9823,6 @@ def main(argv=None):
                         str(best_model_rl_path),
                         best_metadata,
                         save_optimizer=False,
-                        save_dtype=torch.bfloat16 if use_bfloat16 else None
                     )
 
                     size_mb = best_model_rl_path.stat().st_size / (1024**2)
@@ -9202,18 +9855,31 @@ def main(argv=None):
                     temperature=current_temp,
                 )
                 last_logged_iteration = iteration + 1
+            # One champion generation per confirmed pair of regressions. Consume
+            # it only after completion, before counting any new arena evidence.
+            if paired_promotion and actor_is_best:
+                learner_selfplay_safe = True
+                learner_guard_consecutive_failures = 0
+                learner_guard_confirmation_due = False
+                iteration_notes.append("MCTS guard: champion generation complete, learner resumes")
             if promoted_best_this_iter:
                 learner_selfplay_safe = True
                 learner_guard_consecutive_failures = 0
                 learner_guard_confirmation_due = False
-            elif (
-                not eval_infrastructure_failed
-                and (no_mcts_score_rate is not None or score_rate is not None)
-            ):
-                selfplay_guard_z = max(
-                    0.0,
-                    float(rl_cfg.get('actor_guard_confidence_z', 1.28) or 1.28),
-                )
+            elif paired_promotion:
+                if not eval_infrastructure_failed and score_rate is not None:
+                    guard_state = _paired_actor_guard(
+                        learner_guard_consecutive_failures, eval_stage, score_rate,
+                        eval_games_total, (eval_stats or {}).get('paired_score_se'),
+                        selfplay_guard_z,
+                    )
+                    if guard_state is not None:
+                        learner_selfplay_safe, learner_guard_consecutive_failures = guard_state
+                        iteration_notes.append(
+                            f"MCTS guard: {learner_guard_consecutive_failures}/{_ACTOR_GUARD_FAILURES}"
+                            f" regressions, next actor: {'learner' if learner_selfplay_safe else 'best'}"
+                        )
+            elif not eval_infrastructure_failed and score_rate is not None:
                 guard_failures = []
                 raw_selfplay_safe = True
                 if no_mcts_score_rate is not None:
@@ -9231,39 +9897,16 @@ def main(argv=None):
                         iteration_notes.append(
                             "raw NN warning: "
                             f"UCB {raw_selfplay_upper:.1%} < {raw_selfplay_floor:.1%}; "
-                            "diagnostic only; learner MCTS keeps generating replay"
+                            "diagnostic only; actor selection uses MCTS"
                         )
 
-                # Raw policy can look strong while its value-guided search is
-                # clearly worse than the accepted best (rl42 iteration 2:
-                # 60.9% raw, 46.4% MCTS). Such a learner must not generate the
-                # complete next replay iteration. Use an optimistic bound so a
-                # noisy near-50% result still keeps learner exploration alive.
-                mcts_selfplay_safe = True
-                if score_rate is not None:
-                    eval_score_se = _score_rate_standard_error(
-                        score_rate,
-                        eval_games_total,
-                        (eval_stats or {}).get('paired_score_se'),
-                    )
-                    mcts_selfplay_upper = _score_rate_upper_bound(
-                        score_rate,
-                        eval_games_total,
-                        selfplay_guard_z,
-                        standard_error=eval_score_se,
-                    )
-                    mcts_selfplay_safe = bool(mcts_selfplay_upper >= 0.50)
-                    if not mcts_selfplay_safe:
-                        guard_failures.append(
-                            f"MCTS UCB {mcts_selfplay_upper:.1%} < 50.0%"
-                        )
-                    # Raw and MCTS matches are separate paired-opening
-                    # tournaments, not paired observations of the same games.
-                    # Raw strength gates promotion; only MCTS evidence controls
-                    # whether the learner remains the self-play actor.
-
-                guard_safe_now = _actor_guard_evidence_is_safe(mcts_selfplay_safe)
-                actor_was_safe = bool(learner_selfplay_safe)
+                mcts_selfplay_upper = _score_rate_upper_bound(
+                    score_rate, eval_games_total, selfplay_guard_z,
+                    standard_error=(eval_stats or {}).get('paired_score_se'),
+                )
+                guard_safe_now = mcts_selfplay_upper >= 0.50
+                if not guard_safe_now:
+                    guard_failures.append(f"MCTS UCB {mcts_selfplay_upper:.1%} < 50.0%")
                 guard_failure_actionable = _actor_guard_failure_is_actionable(eval_stage)
                 guard_observation_recorded = bool(
                     guard_safe_now or guard_failure_actionable
@@ -9279,11 +9922,6 @@ def main(argv=None):
                             guard_safe_now,
                         )
                     )
-                if actor_was_safe and not learner_selfplay_safe:
-                    # The next champion-generated iteration should refresh both
-                    # the rolling replay and its pinned rehearsal reservoir.
-                    champion_replay_buffer.clear()
-                    champion_replay_refresh_iteration = None
                 if not guard_safe_now:
                     confirmed_failures = int(learner_guard_consecutive_failures)
                     if guard_observation_recorded:
@@ -9292,7 +9930,7 @@ def main(argv=None):
                             f"{', '.join(guard_failures)}; "
                             f"confirmation {confirmed_failures}/{_ACTOR_GUARD_FAILURES}; "
                             + (
-                                "champion will generate the next replay; learner, optimizer and replay retained"
+                                "champion plays both colors until MCTS recovers"
                                 if not learner_selfplay_safe
                                 else "learner retained pending confirmation"
                             )
@@ -9338,6 +9976,7 @@ def main(argv=None):
                 'model_architecture': model_architecture,
                 'rl_run_artifacts': _rl_run_artifact_metadata(logger, base_dir),
                 'promotion_confirmation': dict(last_promotion_confirmation_state),
+                'promotion_arena': paired_arena_result,
                 'rl_surpassed_il_anchor': bool(elo_coordinator.il_anchor_surpassed),
                 'rl_best_il_anchor_score_rate': elo_coordinator.best_il_anchor_score_rate,
                 'rl_best_il_anchor_true_win_rate': elo_coordinator.best_il_anchor_true_win_rate,
@@ -9345,14 +9984,6 @@ def main(argv=None):
                 'learner_actor_safe': bool(learner_selfplay_safe),
             }
             latest_metadata.update(elo_coordinator.metadata_for_iteration(iteration + 1))
-            runtime_snapshot_dtype = (
-                torch.bfloat16 if use_bfloat16 else (torch.float16 if use_amp else None)
-            )
-            best_runtime_state = _snapshot_model_state_cpu(
-                best_model,
-                dtype=runtime_snapshot_dtype,
-                config=config,
-            )
             should_save_replay_sidecar = _should_save_replay_sidecar_for_iteration(
                 iteration + 1,
                 total_iterations,
@@ -9388,12 +10019,13 @@ def main(argv=None):
                 str(latest_checkpoint_path),
                 latest_metadata,
                 save_optimizer=True,
-                save_dtype=torch.bfloat16 if use_bfloat16 else None,
                 extra_state={
                     'scaler_state_dict': scaler.state_dict(),
                     'best_win_rate': best_win_rate_so_far,
-                    'best_model_state_dict': best_runtime_state,
+                    'best_model_state_dict': champion_state,
                     'best_iteration': best_iteration,
+                    'recent_evaluation_champions': recent_evaluation_champions,
+                    'il_anchor_state_dict': anchor_state,
                     'replay_state_file': checkpoint_replay_sidecar_filename,
                     'replay_state_iteration': (
                         iteration + 1
@@ -9600,6 +10232,7 @@ def main(argv=None):
                 f"(audit {_audit_metric('correction_audit_coverage'):.1%}) | "
                 f"holdout {int(train_metrics.get('holdout_rows', 0) or 0):,}: "
                 f"P-KL {_audit_metric('holdout_policy_kl_reduction'):+.3f}, "
+                f"other KL {_audit_metric('holdout_noncorrection_kl_reduction'):+.3f}, "
                 f"V-CE {_audit_metric('holdout_value_wdl_ce_reduction'):+.3f} | "
                 f"LR {current_lr:.2e}"
             )
@@ -9626,6 +10259,18 @@ def main(argv=None):
                     "MCTS skipped after transient inference failure; "
                     "training continued with a fresh server scheduled next iteration"
                 )
+            elif paired_promotion and should_run_mcts_eval:
+                arena_status = (paired_arena_result or {}).get('status', 'unavailable')
+                eval_parts = [
+                    f"paired arena {arena_status}: {score_rate:.1%} "
+                    f"(W/D/L {eval_wins}/{eval_draws}/{eval_losses}, {int(eval_games_total or 0)} games)"
+                    if score_rate is not None else f"paired arena {arena_status}, no paired score recorded"
+                ]
+                if no_mcts_score_rate is not None:
+                    eval_parts.append(f"periodic raw-NN {no_mcts_score_rate:.1%}")
+                if anchor_score_rate is not None:
+                    eval_parts.append(f"fixed IL {anchor_score_rate:.1%}")
+                eval_summary = " | ".join(eval_parts)
             elif score_rate is not None:
                 eval_parts = [
                     f"MCTS {score_rate:.1%} (LB {float(score_lower_bound or 0.0):.1%}, "
@@ -9640,7 +10285,13 @@ def main(argv=None):
                     )
                 if anchor_score_rate is not None:
                     eval_parts.append(
-                        f"anchor {anchor_score_rate:.1%} (LB {float(anchor_score_lower_bound or 0.0):.1%})"
+                        f"fixed IL {anchor_score_rate:.1%} (LB {float(anchor_score_lower_bound or 0.0):.1%})"
+                    )
+                historical_score = train_metrics.get('historical_eval_score_rate')
+                if historical_score is not None:
+                    eval_parts.append(
+                        f"champion {train_metrics['historical_eval_iteration']} "
+                        f"{historical_score:.1%} (LB {train_metrics['historical_eval_score_lower_bound']:.1%})"
                     )
                 eval_summary = " | ".join(eval_parts)
             elif no_mcts_score_rate is not None:
