@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 import time
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 from src.game import backend as chess
@@ -41,6 +42,10 @@ class _CanonicalOverlapError(ValueError):
         super().__init__(
             f"Promotion holdout suite {first['suite_index']} overlaps canonical eval positions"
         )
+
+
+class _InsufficientOpenings(ValueError):
+    """Source PGN does not contain enough distinct, eligible opening families."""
 
 
 def _position_key(line: tuple[str, ...]) -> int:
@@ -75,8 +80,9 @@ def _suite_digest(opening_lines: tuple[tuple[str, ...], ...]) -> str:
 
 
 def _family_half_difference(opening_lines: tuple[tuple[str, ...], ...]) -> int:
-    first_half = Counter(tuple(line[:2]) for line in opening_lines[:48])
-    second_half = Counter(tuple(line[:2]) for line in opening_lines[48:])
+    midpoint = len(opening_lines) // 2
+    first_half = Counter(tuple(line[:2]) for line in opening_lines[:midpoint])
+    second_half = Counter(tuple(line[:2]) for line in opening_lines[midpoint:])
     families = first_half.keys() | second_half.keys()
     return max(
         (abs(first_half[family] - second_half[family]) for family in families),
@@ -111,11 +117,14 @@ def _opening_visitor(pgn):
     return Visitor
 
 
-def _build_bank() -> dict:
-    """Read only until 24 opening families each have 256 unique positions."""
-    if not _PGN_PATH.is_file():
+def _build_bank(*, source=None, excluded_positions=(), excluded_prefixes=()) -> dict:
+    """Keep 24 families. Root-only supplements need one line per family per suite."""
+    supplemental = bool(excluded_positions)
+    per_family = _BANK_SUITE_COUNT if supplemental else _OPENINGS_PER_FAMILY
+    source = _PGN_PATH if source is None else Path(source)
+    if not source.is_file():
         raise FileNotFoundError(
-            f"Promotion confirmation needs a cached bank or source PGN: {_PGN_PATH}"
+            f"Promotion confirmation needs a cached bank or source PGN: {source}"
         )
 
     import chess as python_chess
@@ -138,17 +147,20 @@ def _build_bank() -> dict:
     seen_fens = set(canonical_fens)
     # Match the runtime validator's equivalence relation as well as the FEN
     # filter, including en-passant encodings that FEN treats differently.
-    seen_positions = set(canonical_keys)
+    seen_positions = canonical_keys.union(excluded_positions)
     ready_count = 0
     opening_visitor = _opening_visitor(pgn)
 
-    with _PGN_PATH.open("r", encoding="utf-8", errors="replace") as pgn_file:
+    with source.open("r", encoding="utf-8", errors="replace") as pgn_file:
         while opening_data := pgn.read_game(pgn_file, Visitor=opening_visitor):
             moves, board = opening_data
             if len(moves) != _PLIES_PER_OPENING or board is None:
                 continue
 
             opening = tuple(move.uci() for move in moves)
+            family = opening[:2]
+            if supplemental and len(families.get(family, ())) >= per_family:
+                continue
             fen = position_fen(board)
             if fen in seen_fens:
                 continue
@@ -161,29 +173,35 @@ def _build_bank() -> dict:
                 continue
             seen_positions.add(position)
 
-            family = (opening[0], opening[1])
+            if excluded_prefixes and any(
+                _position_key(opening[:depth]) in excluded_prefixes for depth in (6, 7, 8)
+            ):
+                continue
             family_openings = families.setdefault(family, [])
-            if len(family_openings) < _OPENINGS_PER_FAMILY:
+            if len(family_openings) < per_family:
                 family_openings.append(opening)
-                if len(family_openings) == _OPENINGS_PER_FAMILY:
+                if len(family_openings) == per_family:
                     ready_count += 1
                     if ready_count == _BANK_FAMILY_COUNT:
                         break
 
     ready_families = sorted(
         family for family, openings in families.items()
-        if len(openings) == _OPENINGS_PER_FAMILY
+        if len(openings) == per_family
     )
     if len(ready_families) != _BANK_FAMILY_COUNT:
-        raise ValueError(
+        raise _InsufficientOpenings(
             f"PGN supplied only {len(ready_families)} of {_BANK_FAMILY_COUNT} "
-            f"opening families with {_OPENINGS_PER_FAMILY} unique positions each"
+            f"opening families with {per_family} unique positions each"
         )
 
     suites = []
     for suite_index in range(_BANK_SUITE_COUNT):
         first_half, second_half = [], []
         for family in ready_families:
+            if supplemental:
+                first_half.append(families[family][suite_index])
+                continue
             start = suite_index * 4
             first_half.extend(families[family][start : start + 2])
             second_half.extend(families[family][start + 2 : start + 4])
@@ -204,27 +222,28 @@ def _build_bank() -> dict:
     }
 
 
-def _write_cache(data: dict) -> None:
-    _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+def _write_cache(data: dict, *, path=None) -> None:
+    path = _CACHE_PATH if path is None else Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=_CACHE_PATH.parent,
-            prefix=f"{_CACHE_PATH.name}.",
+            dir=path.parent,
+            prefix=f"{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as cache_file:
             temp_path = Path(cache_file.name)
             json.dump(data, cache_file, separators=(",", ":"))
-        os.replace(temp_path, _CACHE_PATH)
+        os.replace(temp_path, path)
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
 
 
-def _validate_bank_data(records: tuple[dict, ...], bank: tuple) -> None:
+def _validate_bank_data(records: tuple[dict, ...], bank: tuple, *, suite_size=_OPENINGS_PER_SUITE) -> None:
     if len(bank) != _BANK_SUITE_COUNT:
         raise ValueError(
             f"Expected {_BANK_SUITE_COUNT} promotion holdout suites, "
@@ -241,10 +260,10 @@ def _validate_bank_data(records: tuple[dict, ...], bank: tuple) -> None:
     ):
         if record.get("index") != index:
             raise ValueError(f"Promotion holdout suite index mismatch at {index}")
-        if len(opening_lines) != _OPENINGS_PER_SUITE:
+        if len(opening_lines) != suite_size:
             raise ValueError(
                 f"Promotion holdout suite {index} has {len(opening_lines)} lines, "
-                f"expected {_OPENINGS_PER_SUITE}"
+                f"expected {suite_size}"
             )
 
         digest = _suite_digest(opening_lines)
@@ -724,11 +743,12 @@ def _historical_suite_exposures() -> tuple[list[dict], list[dict]]:
     return list(exposures.values()), reference_rows
 
 
-def _holdout_bank_identity() -> str:
-    _ensure_bank()
-    assert _BANK_RECORDS is not None
+def _holdout_bank_identity(records=None) -> str:
+    if records is None:
+        _ensure_bank()
+        records = _BANK_RECORDS
     payload = json.dumps(
-        [(record["suite_id"], record["sha256"]) for record in _BANK_RECORDS],
+        [(record["suite_id"], record["sha256"]) for record in records],
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
@@ -805,12 +825,81 @@ def promotion_holdout_ledger_status(
         connection.close()
 
 
+def _paired_exclusions(config):
+    """Keep the original immutable self-play pool and selector disjoint from new banks."""
+    from src.mcts.search import _SELFPLAY_SELFPLAY_OPENING_LINES
+    from src.selfplay.opening_pool import load_opening_pool, _resolve_selector_terminal_lines
+
+    rl = config["reinforcement_learning"]
+    lines = set(_SELFPLAY_SELFPLAY_OPENING_LINES)
+    if rl.get("self_play_opening_pool_path"):
+        lines.update(load_opening_pool(
+            rl["self_play_opening_pool_path"],
+            history_positions=int(config["model"]["history_positions"]),
+            expected_sha256=rl.get("self_play_opening_pool_sha256"),
+        ))
+    lines.update(_resolve_selector_terminal_lines(config))
+    return frozenset(_position_key(line[:depth]) for line in lines
+                     for depth in (6, 7, 8) if len(line) >= depth)
+
+
+@lru_cache(maxsize=3)
+def _extra_paired_bank(cache_path, base_id, protected, generation):
+    """A separate bank for paired arenas only. Never replace the original or clear the ledger."""
+    assert _PROMOTION_HOLDOUT_BANK is not None
+    context = hashlib.sha256(repr((base_id, sorted(protected))).encode()).hexdigest()[:20]
+
+    def bank_path(index):
+        return cache_path.with_name(f"promotion_paired_{context}_{index:03d}.json")
+
+    excluded = {_position_key(line) for suite in _PROMOTION_HOLDOUT_BANK for line in suite}
+    previous_sources = set()
+    # Generations are visited in order. Reading their immutable contents here
+    # avoids recursively rebuilding every older bank on a cache miss.
+    for index in range(1, generation):
+        previous = json.loads(bank_path(index).read_text(encoding="utf-8"))
+        previous_sources.add(previous["source"])
+        excluded.update(_position_key(line) for suite in previous["suites"] for line in suite["openings"])
+    path = bank_path(generation)
+    generated = not path.is_file()
+    if generated:
+        for source in sorted(_PGN_PATH.parent.glob("lichess_elite_*.pgn"), reverse=True):
+            if source.name in previous_sources:
+                continue
+            print(f"Preparing new paired arena openings from {source.name} ...", flush=True)
+            try:
+                data = _build_bank(source=source, excluded_positions=excluded, excluded_prefixes=protected)
+            except _InsufficientOpenings as exc:
+                print(f"Skipping {source.name}: {exc}", flush=True)
+                continue
+            data["source"] = source.name
+            break
+        else:
+            return None
+    else:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    records = tuple(data["suites"])
+    bank = tuple(tuple(tuple(line) for line in r["openings"]) for r in records)
+    _validate_bank_data(records, bank, suite_size=_BANK_FAMILY_COUNT)
+    for suite in bank:
+        if len({line[:2] for line in suite}) != _BANK_FAMILY_COUNT:
+            raise ValueError(f"Unbalanced paired arena opening families in {path}")
+        for line in suite:
+            if _position_key(line) in excluded or any(
+                _position_key(line[:depth]) in protected for depth in (6, 7, 8)
+            ):
+                raise ValueError(f"Overlapping paired arena opening in {path}")
+    if generated:
+        _write_cache(data, path=path)
+    return records, bank
+
+
 def _available_promotion_holdout_roots(
-    connection, *, reserved_indices=(), preferred_start_index=0
+    connection, *, reserved_indices=(), preferred_start_index=0, bank=None
 ) -> list[dict]:
     """List unused roots in the eligible bank, respecting legacy suite burns."""
     _ensure_bank()
-    assert _BANK_RECORDS is not None and _PROMOTION_HOLDOUT_BANK is not None
+    records, suites = bank or (_BANK_RECORDS, _PROMOTION_HOLDOUT_BANK)
     reserved = {int(index) for index in reserved_indices}
     occupied_suite_ids = {
         str(row[0]) for row in connection.execute("SELECT suite_id FROM used_suites")
@@ -818,7 +907,7 @@ def _available_promotion_holdout_roots(
     occupied_roots = {
         str(row[0]) for row in connection.execute("SELECT root_signature FROM used_roots")
     }
-    capacity = len(_BANK_RECORDS)
+    capacity = len(records)
     start_index = int(preferred_start_index)
     if not 0 <= start_index < capacity:
         raise ValueError(
@@ -827,7 +916,7 @@ def _available_promotion_holdout_roots(
     order = tuple(range(start_index, capacity)) + tuple(range(0, start_index))
     available = []
     for index in order:
-        record, openings = _BANK_RECORDS[index], _PROMOTION_HOLDOUT_BANK[index]
+        record, openings = records[index], suites[index]
         suite_id = str(record["suite_id"])
         if index in reserved or suite_id in occupied_suite_ids:
             continue
@@ -846,7 +935,7 @@ def _available_promotion_holdout_roots(
 
 
 def promotion_holdout_root_status(
-    *, db_path=None, reserved_indices=(), preferred_start_index=0
+    *, db_path=None, reserved_indices=(), preferred_start_index=0, paired_config=None
 ) -> dict:
     """Return exact unused model-root capacity for partial-root arena allocation."""
     # Seed exposure evidence before querying the exact root-level capacity.
@@ -857,16 +946,32 @@ def promotion_holdout_root_status(
     )
     connection = _holdout_ledger_connect(db_path)
     try:
-        connection.execute("BEGIN")
-        available = _available_promotion_holdout_roots(
-            connection,
-            reserved_indices=reserved_indices,
-            preferred_start_index=preferred_start_index,
-        )
-        connection.commit()
+        generation = 0
+        bank = None
+        while True:
+            connection.execute("BEGIN")
+            available = _available_promotion_holdout_roots(
+                connection, reserved_indices=reserved_indices,
+                preferred_start_index=preferred_start_index, bank=bank,
+            )
+            connection.commit()
+            if (len(available) >= 2 or paired_config is None
+                    or len(set(reserved_indices)) >= _BANK_SUITE_COUNT):
+                break
+            # Build outside the ledger transaction. The allocator rechecks
+            # availability atomically before burning any of these positions.
+            supplement = _extra_paired_bank(
+                _CACHE_PATH, suite_status["bank_identity"], _paired_exclusions(paired_config), generation + 1,
+            )
+            if supplement is None:
+                break
+            generation += 1
+            bank = supplement
         return {
             **suite_status,
-            "root_capacity": sum(len(suite) for suite in (_PROMOTION_HOLDOUT_BANK or ())),
+            "bank_generation": generation,
+            "bank_identity": _holdout_bank_identity(bank[0]) if bank else suite_status["bank_identity"],
+            "root_capacity": sum(map(len, bank[1] if bank else _PROMOTION_HOLDOUT_BANK)),
             "remaining_roots": len(available),
             "available_root_count": len(available),
         }
@@ -879,7 +984,7 @@ def promotion_holdout_root_status(
 
 def reserve_promotion_holdout_roots(
     *, run_identity, attempt_index, count=128, mode="paired_arena",
-    reserved_indices=(), preferred_start_index=0, db_path=None,
+    reserved_indices=(), preferred_start_index=0, db_path=None, paired_config=None,
 ) -> dict:
     """Atomically reserve a uniform random sample of distinct eligible roots.
 
@@ -894,6 +999,7 @@ def reserve_promotion_holdout_roots(
         db_path=db_path,
         reserved_indices=reserved_indices,
         preferred_start_index=preferred_start_index,
+        paired_config=paired_config,
     )
     if status["remaining_roots"] < count:
         raise RuntimeError(
@@ -901,7 +1007,11 @@ def reserve_promotion_holdout_roots(
             f"need {count} unique roots, only {status['remaining_roots']} remain"
         )
     _ensure_bank()
-    assert _BANK_RECORDS is not None
+    bank = None
+    if status["bank_generation"]:
+        bank = _extra_paired_bank(
+            _CACHE_PATH, _holdout_bank_identity(), _paired_exclusions(paired_config), status["bank_generation"],
+        )
     connection = _holdout_ledger_connect(db_path)
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -909,6 +1019,7 @@ def reserve_promotion_holdout_roots(
             connection,
             reserved_indices=reserved_indices,
             preferred_start_index=preferred_start_index,
+            bank=bank,
         )
         population_size = len(available)
         if population_size < count:
@@ -917,7 +1028,7 @@ def reserve_promotion_holdout_roots(
                 f"need {count} unique roots, only {population_size} remain"
             )
 
-        bank_id = _holdout_bank_identity()
+        bank_id = status["bank_identity"]
         random_nonce = os.urandom(16)
         token = hashlib.sha256(
             f"{run_identity}:{attempt_index}:{mode}:{bank_id}:".encode("utf-8")
@@ -948,10 +1059,7 @@ def reserve_promotion_holdout_roots(
             }
             for item in selected
         ]
-        suite_indices = {
-            str(record["suite_id"]): int(record["index"])
-            for record in _BANK_RECORDS
-        }
+        suite_indices = {item["suite_id"]: item["suite_index"] for item in selected}
         detail = {
             "bank_identity": bank_id,
             "population_size": population_size,

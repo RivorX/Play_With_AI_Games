@@ -142,14 +142,13 @@ def _play_games_with_engine(
         torch.float16 if rl_cfg.get('self_play_compact_board_transport', False) else None
     )
     if stream_results_to_queue:
+        # Preserve the streaming default while honoring the configured IPC
+        # chunk size independently of the number of active games.
+        default_chunk = (
+            8 if game_job_queue is not None else rl_cfg.get('max_batch_games_per_worker', 1)
+        )
         save_every = max(
-            1,
-            int(
-                rl_cfg.get(
-                    'self_play_queue_chunk_games',
-                    rl_cfg.get('max_batch_games_per_worker', 1),
-                )
-            ),
+            1, int(rl_cfg.get('self_play_queue_chunk_games', default_chunk)),
         )
     elif save_every is None:
         save_mult = rl_cfg.get('self_play_save_every_games', 0)
@@ -217,7 +216,7 @@ def _play_games_with_engine(
             stream_task_id=task_id,
             initial_game_jobs=initial_game_jobs,
             completed_chunk_callback=_emit_completed_chunk,
-            completed_chunk_games=8,
+            completed_chunk_games=save_every,
         )
         stats = getattr(engine, 'last_selfplay_stats', {}) or {}
         total_positions = streamed_positions + len(positions)

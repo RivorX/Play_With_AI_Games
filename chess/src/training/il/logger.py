@@ -10,6 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.ticker import PercentFormatter
 
+from src.evaluation.elo_trend import trailing_elo
 from src.common.logger_helpers import (
     _CSV_RUN_SUMMARY_METADATA_KEY,
     _CSV_RESUME_METADATA_KEY,
@@ -1014,7 +1015,13 @@ class ILLoggerMixin:
                 visible_elos = elo_points[-1:]
         if visible_elos:
             epochs, values = zip(*visible_elos)
-            ax.plot(epochs, values, 'go-', label='Estimated Elo', linewidth=2, markersize=7)
+            ax.plot(epochs, values, 'go', label='Estimated Elo', alpha=0.7, markersize=5)
+            all_errors = [(self.estimated_elo_errors.get(int(x)) or {}).get('se') for x, _ in elo_points]
+            trend = trailing_elo([v for _, v in elo_points], all_errors)
+            by_epoch = {x: t for (x, _), t in zip(elo_points, trend)}
+            if len(epochs) > 1:
+                ax.plot(epochs, [by_epoch[x] for x in epochs], color='darkgreen',
+                        label='Trend (last 5 estimates)', linewidth=2)
             errors = [(self.estimated_elo_errors.get(int(epoch), {}) or {}).get('se') for epoch, _ in visible_elos]
             self._plot_elo_errorbars(ax, epochs, values, errors, 'green', label='Estimated Elo ±SE')
             for reference, label in [(1200, 'Beginner'), (1500, 'Club'), (1800, 'Expert'), (2000, 'Candidate Master')]:
@@ -2517,6 +2524,10 @@ class ILLoggerMixin:
         # Elo estimation storage
         if estimated_elo is not None:
             # CSV already contains this value in the current row.
-            self.record_estimated_elo(iteration, estimated_elo, update_csv=False)
+            self.record_estimated_elo(
+                iteration, estimated_elo, update_csv=False,
+                std_error=kwargs.get('estimated_elo_se'),
+                ci95=(kwargs.get('estimated_elo_ci95_low'), kwargs.get('estimated_elo_ci95_high')),
+            )
         with open(self.csv_path, 'a', newline='') as handle:
             csv.writer(handle).writerow(row)

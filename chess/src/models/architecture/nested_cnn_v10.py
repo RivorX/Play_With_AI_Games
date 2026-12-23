@@ -302,6 +302,7 @@ class NestedResidualUnit(nn.Module):
         self._reparameterized_eval = False
         self._eval_source_weight_versions = None
         self._managed_compiled_reparameterization = False
+        self._eval_weight_dtype: torch.dtype | None = None
 
     def _source_weight_versions(self):
         if self.reparam_conv1 is None or self.reparam_conv2 is None:
@@ -352,6 +353,10 @@ class NestedResidualUnit(nn.Module):
                     dtype=fused_conv2.dtype
                 )
             )
+            # Match autocast: round only the sum, never the two source kernels.
+            if self._eval_weight_dtype is not None:
+                fused_conv1 = fused_conv1.to(dtype=self._eval_weight_dtype)
+                fused_conv2 = fused_conv2.to(dtype=self._eval_weight_dtype)
             self._buffers["_eval_conv1_weight"] = self._cache_fused_weight(
                 self._eval_conv1_weight, fused_conv1
             )
@@ -362,6 +367,7 @@ class NestedResidualUnit(nn.Module):
         self._eval_source_weight_versions = self._source_weight_versions()
 
     def _clear_eval_reparameterization(self) -> None:
+        self._eval_weight_dtype = None
         if (
             not self._reparameterized_eval
             and self._eval_conv1_weight is None
@@ -395,6 +401,9 @@ class NestedResidualUnit(nn.Module):
     def train(self, mode: bool = True):
         result = super().train(mode)
         self._managed_compiled_reparameterization = False
+        if self._eval_weight_dtype is not None:
+            # A fresh eval() outside the server may run without autocast.
+            self._clear_eval_reparameterization()
         self._ensure_reparameterization_mode()
         return result
 
@@ -1000,17 +1009,27 @@ class NestedCNNV10(nn.Module):
         for unit in self._inner_residual_units():
             unit.invalidate_reparameterization_cache()
 
-    def prepare_for_compiled_inference(self):
+    def prepare_for_compiled_inference(
+        self, *, fused_weight_dtype: torch.dtype | None = None
+    ):
         """Select cached fused kernels for a managed compiled eval wrapper.
 
         Call after loading the final weights and before ``torch.compile``.
         ``load_state_dict`` refreshes the same buffers in-place if weights are
-        later reloaded through this model.
+        later reloaded through this model. Set fused_weight_dtype only on a
+        dedicated server model that always uses matching CUDA autocast.
         """
+        if fused_weight_dtype is not None and (
+            fused_weight_dtype != torch.bfloat16 or not self.stem_conv.conv.weight.is_cuda
+        ):
+            raise ValueError("Fused filter prepacking requires CUDA BF16 autocast")
         self.eval()
-        self.invalidate_reparameterization_cache()
         for unit in self._inner_residual_units():
             if unit.reparam_conv1 is not None and unit.reparam_conv2 is not None:
+                # Only cache the fused filters at AMP precision. Narrowing
+                # ordinary parameters changes compiled outputs on FP32 reload.
+                unit._eval_weight_dtype = fused_weight_dtype
+                unit.invalidate_reparameterization_cache()
                 unit._managed_compiled_reparameterization = True
         return self
 
@@ -1206,7 +1225,8 @@ class NestedCNNV10(nn.Module):
         include_soft_policy: bool = False,
         soft_policy_row_indices: torch.Tensor | None = None,
         apply_log_softmax: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return_policy: bool = True,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         trunk_global = pooled if pooled is not None else self._global_mean_max(trunk)
         if bn_branch:
             policy_conv = self.bn_policy_conv
@@ -1234,11 +1254,12 @@ class NestedCNNV10(nn.Module):
         else:
             features = policy_norm(conv_features) + global_bias
         features = F.silu(features, inplace=False)
-        policy_features = F.dropout(
-            features,
-            p=self.dropout_profiles[dropout_profile]["policy"],
-            training=self.training,
-        )
+        if return_policy:
+            policy_features = F.dropout(
+                features,
+                p=self.dropout_profiles[dropout_profile]["policy"],
+                training=self.training,
+            )
         soft_features = None
         if include_soft_policy and soft_logits_conv is not None:
             if soft_policy_row_indices is None:
@@ -1263,8 +1284,10 @@ class NestedCNNV10(nn.Module):
             )
             return az_logits.index_select(1, self.policy_index_to_az)
 
-        policy_logits = legal_logits(policy_logits_conv, policy_features)
-        policy = F.log_softmax(policy_logits, dim=1) if apply_log_softmax else policy_logits
+        policy = None
+        if return_policy:
+            policy_logits = legal_logits(policy_logits_conv, policy_features)
+            policy = F.log_softmax(policy_logits, dim=1) if apply_log_softmax else policy_logits
         soft_logits = None
         if soft_features is not None and soft_logits_conv is not None:
             if soft_features.shape[0] == 0:
@@ -1287,7 +1310,8 @@ class NestedCNNV10(nn.Module):
         dropout_profile: str = "il",
         return_moves_left: bool = False,
         return_search_aux: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        return_value: bool = True,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         if bn_branch:
             value_conv = self.bn_value_conv
             value_norm = self.bn_value_norm
@@ -1310,15 +1334,18 @@ class NestedCNNV10(nn.Module):
             search_q_fc = self.search_q_fc
 
         trunk_global = pooled if pooled is not None else self._global_mean_max(trunk)
-        value_spatial = F.silu(value_norm(value_conv(trunk)), inplace=False)
-        value_features = torch.cat((value_spatial.flatten(1), trunk_global), dim=1)
-        value_features = value_norm_flat(value_features)
-        value_hidden = F.silu(value_fc1(value_features), inplace=False)
-        value = value_fc2(F.dropout(
-            value_hidden,
-            p=self.dropout_profiles[dropout_profile]["wdl"],
-            training=self.training,
-        ))
+        value = None
+        if return_value or return_search_aux:
+            value_spatial = F.silu(value_norm(value_conv(trunk)), inplace=False)
+            value_features = torch.cat((value_spatial.flatten(1), trunk_global), dim=1)
+            value_features = value_norm_flat(value_features)
+            value_hidden = F.silu(value_fc1(value_features), inplace=False)
+            if return_value:
+                value = value_fc2(F.dropout(
+                    value_hidden,
+                    p=self.dropout_profiles[dropout_profile]["wdl"],
+                    training=self.training,
+                ))
 
         moves_left = None
         if return_moves_left:
@@ -1352,11 +1379,18 @@ class NestedCNNV10(nn.Module):
         soft_policy_row_indices: torch.Tensor | None = None,
         reply_policy_row_indices: torch.Tensor | None = None,
         include_bn_branch: bool = True,
+        include_bn_policy_branch: bool = True,
+        include_bn_value_branch: bool = True,
+        include_main_soft_policy: bool = True,
+        include_main_value_aux: bool = True,
+        include_bn_policy_logits: bool = True,
+        include_bn_wdl: bool = True,
+        diagnostic_bn_batch_stats: bool = False,
     ) -> dict[str, tuple | torch.Tensor | None]:
-        if not self.training:
-            raise RuntimeError(
-                "return_training_aux=True is a training-only path; call model.train()"
-            )
+        if self._is_fvi_inference_copy:
+            raise RuntimeError("The inference-only V10 copy has no training auxiliary heads.")
+        if diagnostic_bn_batch_stats and self.training:
+            raise ValueError("Diagnostic BN batch statistics require model.eval().")
         deployed_trunk = F.silu(self.deploy_trunk_scale(trunk_raw), inplace=False)
         indexed_bf16_il_max = (
             dropout_profile == "il"
@@ -1367,10 +1401,20 @@ class NestedCNNV10(nn.Module):
             deployed_trunk,
             indexed_max=indexed_bf16_il_max,
         )
-        # IL passes false only when the BN branch has zero objective weight.
-        # Other callers, including RL, keep the historical two-branch default.
-        if include_bn_branch:
-            bn_trunk = F.silu(self.training_trunk_bn(trunk_raw), inplace=False)
+        include_bn_policy_branch = include_bn_branch and include_bn_policy_branch
+        include_bn_value_branch = include_bn_branch and include_bn_value_branch
+        if include_bn_policy_branch or include_bn_value_branch:
+            if diagnostic_bn_batch_stats:
+                # Evaluate the auxiliary branch using this frozen cohort's
+                # statistics without changing running statistics or module modes.
+                bn = self.training_trunk_bn
+                normalized_trunk = F.batch_norm(
+                    trunk_raw, None, None, bn.weight, bn.bias,
+                    training=True, momentum=0.0, eps=bn.eps,
+                )
+            else:
+                normalized_trunk = self.training_trunk_bn(trunk_raw)
+            bn_trunk = F.silu(normalized_trunk, inplace=False)
             bn_global = self._global_mean_max(
                 bn_trunk,
                 indexed_max=(
@@ -1384,17 +1428,17 @@ class NestedCNNV10(nn.Module):
             deployed_trunk,
             pooled=deployed_global,
             dropout_profile=dropout_profile,
-            include_soft_policy=include_soft_policy,
+            include_soft_policy=include_soft_policy and include_main_soft_policy,
             soft_policy_row_indices=soft_policy_row_indices,
         )
         main_value, main_moves, main_search = self._value_branch(
             deployed_trunk,
             pooled=deployed_global,
             dropout_profile=dropout_profile,
-            return_moves_left=return_moves_left,
-            return_search_aux=return_search_aux,
+            return_moves_left=return_moves_left and include_main_value_aux,
+            return_search_aux=return_search_aux and include_main_value_aux,
         )
-        if include_bn_branch:
+        if include_bn_policy_branch:
             bn_policy, bn_soft = self._policy_branch(
                 bn_trunk,
                 pooled=bn_global,
@@ -1402,7 +1446,11 @@ class NestedCNNV10(nn.Module):
                 dropout_profile=dropout_profile,
                 include_soft_policy=include_soft_policy,
                 soft_policy_row_indices=soft_policy_row_indices,
+                return_policy=include_bn_policy_logits,
             )
+        else:
+            bn_policy = bn_soft = None
+        if include_bn_value_branch:
             bn_value, bn_moves, bn_search = self._value_branch(
                 bn_trunk,
                 pooled=bn_global,
@@ -1410,10 +1458,13 @@ class NestedCNNV10(nn.Module):
                 dropout_profile=dropout_profile,
                 return_moves_left=return_moves_left,
                 return_search_aux=return_search_aux,
+                return_value=include_bn_wdl,
             )
+        else:
+            bn_value = bn_moves = bn_search = None
+        if include_bn_policy_branch or include_bn_value_branch:
             bn_outputs = (bn_policy, bn_value, bn_moves, bn_search)
         else:
-            bn_soft = None
             bn_outputs = None
         reply_policy = None
         if reply_action_indices is not None:
@@ -1737,6 +1788,13 @@ class NestedCNNV10(nn.Module):
         soft_policy_row_indices: torch.Tensor | None = None,
         reply_policy_row_indices: torch.Tensor | None = None,
         include_bn_branch: bool = True,
+        include_bn_policy_branch: bool = True,
+        include_bn_value_branch: bool = True,
+        include_main_soft_policy: bool = True,
+        include_main_value_aux: bool = True,
+        include_bn_policy_logits: bool = True,
+        include_bn_wdl: bool = True,
+        diagnostic_bn_batch_stats: bool = False,
     ):
         if not isinstance(dropout_profile, str) or dropout_profile not in ("il", "rl"):
             raise ValueError(
@@ -1758,6 +1816,8 @@ class NestedCNNV10(nn.Module):
             raise ValueError(
                 "reply_action_indices is only supported with return_training_aux=True"
             )
+        if diagnostic_bn_batch_stats and not return_training_aux:
+            raise ValueError("Diagnostic BN statistics require return_training_aux=True")
         if return_training_aux:
             if policy_only:
                 raise ValueError("policy_only cannot be combined with return_training_aux")
@@ -1775,6 +1835,13 @@ class NestedCNNV10(nn.Module):
                 soft_policy_row_indices=soft_policy_row_indices,
                 reply_policy_row_indices=reply_policy_row_indices,
                 include_bn_branch=include_bn_branch,
+                include_bn_policy_branch=include_bn_policy_branch,
+                include_bn_value_branch=include_bn_value_branch,
+                include_main_soft_policy=include_main_soft_policy,
+                include_main_value_aux=include_main_value_aux,
+                include_bn_policy_logits=include_bn_policy_logits,
+                include_bn_wdl=include_bn_wdl,
+                diagnostic_bn_batch_stats=diagnostic_bn_batch_stats,
             )
 
         trunk_raw = self._forward_trunk(x, drop_path_profile=dropout_profile)

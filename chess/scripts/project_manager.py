@@ -258,7 +258,7 @@ class ProjectManager(tk.Tk):
         paths = []
         for path in (LOGS_DIR / "csv").glob("*.csv"):
             name = path.stem.lower()
-            if name.endswith(("_performance", "_data_quality", "_training_profile")):
+            if name.endswith(("_performance", "_data_quality", "_training_profile", "_progress")):
                 continue
             if (version and version in name) or (stem and stem in name):
                 paths.append(path)

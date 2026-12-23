@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 
 from src.model import create_model, normalize_state_dict_keys
+from src.evaluation.elo_trend import TrainingEloHistory
 from src.evaluation.elo_runner import (
     elo_inconclusive_lines,
     elo_rating_method_line,
@@ -166,6 +167,8 @@ class ILEloCoordinator:
         self.worker_payload = None
         self.worker_restart_count = 0
         self.last_estimated_elo = None
+        self.elo_history = TrainingEloHistory()
+        self.sync_uncertainty = {}
         try:
             _, previous_elo = self.logger.get_latest_estimated_elo_with_epoch()
             if previous_elo is not None:
@@ -275,6 +278,7 @@ class ILEloCoordinator:
                 elo_result = payload.get("result", {}) or {}
                 estimated_elo = elo_result.get("estimated_elo")
                 if estimated_elo is not None:
+                    self.elo_history.record(result_epoch, elo_result)
                     self._append_async_event(payload, "estimated", elo_result)
                     self.last_estimated_elo = float(estimated_elo)
                     self.logger.record_estimated_elo(
@@ -457,6 +461,7 @@ class ILEloCoordinator:
 
     def evaluate_if_due(self, epoch_num):
         """Run/schedule Elo for epoch and return sync `estimated_elo` or None."""
+        self.sync_uncertainty = {}
         if not self.is_due(epoch_num):
             return None
 
@@ -475,6 +480,14 @@ class ILEloCoordinator:
             raise KeyboardInterrupt
         estimated_elo = elo_result.get("estimated_elo")
         if estimated_elo is not None:
+            self.elo_history.record(epoch_num, elo_result)
+            ci = elo_result.get("elo_ci95") or (None, None)
+            self.sync_uncertainty = {
+                "estimated_elo_se": elo_result.get("elo_std_error"),
+                "estimated_elo_ci95_low": ci[0],
+                "estimated_elo_ci95_high": ci[1],
+            }
+            self._append_async_event({"epoch": epoch_num, "device": str(self.device)}, "estimated", elo_result)
             self.last_estimated_elo = float(estimated_elo)
             print(f"     Estimated Elo: {estimated_elo}")
             method_line = elo_rating_method_line(elo_result, indent="       ")

@@ -287,6 +287,7 @@ _RL_KEY_ALIASES = {
     'search.search_efficiency_feedback_enabled': 'mcts_search_efficiency_feedback_enabled',
     'self_play.teacher_policy_budget_weighting_enabled': 'self_play_teacher_policy_budget_weighting_enabled',
     'self_play.teacher_policy_min_budget_ratio': 'self_play_teacher_policy_min_budget_ratio',
+    'self_play.teacher_q_min_budget_ratio': 'self_play_teacher_q_min_budget_ratio',
     'self_play.cap_kl_weighted_fraction': 'self_play_cap_kl_weighted_fraction',
     'self_play.syzygy_paths': 'syzygy_paths',
     'self_play.syzygy_auto_download_enabled': 'syzygy_auto_download_enabled',
@@ -297,6 +298,11 @@ _RL_KEY_ALIASES = {
     'losses.moves_left': 'moves_left_loss_weight',
     'losses.search_q': 'search_q_loss_weight',
     'losses.policy_surprise_weight': 'policy_surprise_weight',
+    'losses.policy_retention_weight': 'policy_retention_weight',
+    'losses.policy_stale_discount': 'policy_stale_discount',
+    'losses.correction_confidence_weight': 'correction_confidence_weight',
+    'losses.iteration_policy_kl': 'iteration_policy_kl_weight',
+    'losses.iteration_wdl_kl': 'iteration_wdl_kl_weight',
 }
 
 
@@ -333,19 +339,20 @@ _RL_DEFAULTS = {
     'replay_reanalyse_fraction': 0.005, 'replay_reanalyse_max_positions': 512,
     'replay_reanalyse_min_age': 2, 'replay_reanalyse_min_staleness': 2,
     'replay_reanalyse_max_refreshes': 2, 'replay_reanalyse_simulations': 192,
-    'replay_reanalyse_batch_positions': 16,
+    'replay_reanalyse_batch_positions': 96,
     # Importing PyTorch commits about 1 GiB per Windows process even when the
     # central-inference worker holds no model. Nine workers still provide broad
     # 48-game request batches while avoiding the 18-process RAM cliff on 32 GiB.
     'self_play_device': 'cuda', 'self_play_worker_auto_multiplier': 0.75,
-    'max_batch_games_per_worker': 48,
+    'max_batch_games_per_worker': 64,
     'mcts_algorithm': 'gumbel',
     'mcts_dynamic_budget_strategy': 'feedback',
     'mcts_search_efficiency_feedback_enabled': True,
     'mcts_gumbel_root_schedule': 'standard',
     'mcts_gumbel_reuse_q_scale': 'fresh',
-    'mcts_gumbel_c_scale': 0.10, 'mcts_gumbel_q_range_floor': 0.25,
-    'mcts_gumbel_q_confidence_visits': 0.0,
+    'mcts_gumbel_c_scale': 0.15, 'mcts_gumbel_q_range_floor': 0.25,
+    'mcts_gumbel_q_confidence_visits': 1.0,
+    'mcts_gumbel_calibrate_q_range': True,
     'mcts_gumbel_target_q_confidence_visits': None,
     'mcts_gumbel_target_q_evidence': False,
     # Exponent 1 preserves the historical linear Q-growth exactly. Values
@@ -354,6 +361,8 @@ _RL_DEFAULTS = {
     'mcts_gumbel_q_scale_visit_exponent': 1.0,
     'mcts_gumbel_target_temperature': 0.95,
     'mcts_root_mate_check': True,
+    'mcts_solver_enabled': True,
+    'mcts_gumbel_adaptive_width': False,
     'mcts_single_root_batch_cap': 0,
     'mcts_local_cuda_graph_forward': None,
     'mcts_reuse_tree': True, 'mcts_tree_reuse_visit_credit_enabled': True,
@@ -511,12 +520,9 @@ def normalize_rl_config(config):
             rl_cfg['mcts_gumbel_q_scale_visit_knee'],
             rl_cfg['mcts_gumbel_q_scale_visit_exponent'],
         )
-        rl_cfg['policy_surprise_weight'] = _validate_policy_surprise_weight(
-            rl_cfg.get('policy_surprise_weight', 0.0)
-        )
         _reject_removed_fixed_teacher_budget_keys(rl_cfg)
         _validate_teacher_policy_budget_config(rl_cfg)
-        _validate_policy_weighting_mode(rl_cfg)
+        _validate_rl_training_options(rl_cfg)
         rl_cfg['search_control_effective_archive_capacity'] = (
             _effective_search_control_archive_capacity(rl_cfg)
         )
@@ -549,11 +555,8 @@ def normalize_rl_config(config):
     _reject_removed_fixed_teacher_budget_keys(normalized)
     _reject_removed_policy_correction_mixture(normalized)
     normalized['mcts_batch_size'] = int(normalized.get('mcts_simulations', 192))
-    normalized['policy_surprise_weight'] = _validate_policy_surprise_weight(
-        normalized.get('policy_surprise_weight', 0.0)
-    )
     _validate_teacher_policy_budget_config(normalized)
-    _validate_policy_weighting_mode(normalized)
+    _validate_rl_training_options(normalized)
     _validate_mcts_algorithm(normalized['mcts_algorithm'])
     _validate_dynamic_budget_strategy(normalized['mcts_dynamic_budget_strategy'])
     _validate_search_efficiency_feedback_enabled(
@@ -596,22 +599,50 @@ def _reject_removed_policy_correction_mixture(rl_cfg):
         )
 
 
-def _validate_policy_surprise_weight(value):
+def _validate_policy_weight(value, key):
     if isinstance(value, bool) or not isinstance(value, Real):
         raise ValueError(
-            'reinforcement_learning.losses.policy_surprise_weight '
+            f'reinforcement_learning.losses.{key} '
             'must be a finite number in [0.0, 1.0]'
         )
     value = float(value)
     if not math.isfinite(value) or not 0.0 <= value <= 1.0:
         raise ValueError(
-            'reinforcement_learning.losses.policy_surprise_weight '
+            f'reinforcement_learning.losses.{key} '
             'must be a finite number in [0.0, 1.0]'
         )
     return value
 
 
-def _validate_policy_weighting_mode(rl_cfg):
+def _validate_rl_training_options(rl_cfg):
+    if rl_cfg.get('correction_rank_curve', 'tanh') not in ('tanh', 'atan'):
+        raise ValueError("reinforcement_learning.losses.correction_rank_curve must be tanh or atan")
+    if not isinstance(rl_cfg.get('tail_weight_averaging', False), bool):
+        raise ValueError('reinforcement_learning.training.tail_weight_averaging must be boolean')
+    if not isinstance(rl_cfg.get('dynamic_backbone_lr', False), bool):
+        raise ValueError('reinforcement_learning.training.dynamic_backbone_lr must be boolean')
+    if rl_cfg.get('dynamic_backbone_lr') and str(rl_cfg.get('optimizer', 'adamw')).lower() != 'adamw':
+        raise ValueError('dynamic_backbone_lr requires the AdamW optimizer')
+    rl_cfg['value_warmup_min_lr_ratio'] = _validate_unit_interval(
+        rl_cfg.get('value_warmup_min_lr_ratio', 0.0),
+        'reinforcement_learning.training.value_warmup_min_lr_ratio',
+    )
+    rl_cfg['replay_version_weight'] = _validate_unit_interval(
+        rl_cfg.get('replay_version_weight', 0.5), 'reinforcement_learning.replay.version_weight',
+    )
+    for key in ('iteration_policy_kl', 'iteration_wdl_kl'):
+        field = f'{key}_weight'
+        value = rl_cfg.get(field, 0.0)
+        if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value < 0:
+            raise ValueError(f'reinforcement_learning.losses.{key} must be finite and non-negative')
+        rl_cfg[field] = float(value)
+    for key, default in (
+        ('policy_surprise_weight', 0.0), ('correction_confidence_weight', 0.0),
+        ('policy_retention_weight', 0.75), ('policy_stale_discount', 1.0),
+        ('adaptive_policy_protection', 0.0),
+        ('correction_rank_weight', 0.75),
+    ):
+        rl_cfg[key] = _validate_policy_weight(rl_cfg.get(key, default), key)
     if (
         float(rl_cfg.get('policy_surprise_weight', 0.0)) > 0.0
         and float(rl_cfg.get('self_play_cap_kl_weighted_fraction', 0.0)) > 0.0
@@ -679,6 +710,10 @@ def _validate_teacher_policy_budget_config(rl_cfg):
         policy_weighting_enabled
     )
     rl_cfg['self_play_teacher_policy_min_budget_ratio'] = min_policy_budget_ratio
+    rl_cfg['self_play_teacher_q_min_budget_ratio'] = _validate_unit_interval(
+        rl_cfg.get('self_play_teacher_q_min_budget_ratio', min_policy_budget_ratio),
+        'reinforcement_learning.self_play.teacher_q_min_budget_ratio',
+    )
     rl_cfg['self_play_cap_kl_weighted_fraction'] = cap_fraction
 
 
@@ -700,6 +735,9 @@ def _validate_search_efficiency_feedback_enabled(value):
 
 def _validate_dynamic_budget_config(rl_cfg):
     """Validate the public per-root adaptive simulation-budget bounds."""
+    for key in ('solver_enabled', 'gumbel_adaptive_width'):
+        if type(rl_cfg.get('mcts_' + key, False)) is not bool:
+            raise ValueError(f'reinforcement_learning.search.{key} must be true or false')
     if type(rl_cfg.get('mcts_root_mate_check', True)) is not bool:
         raise ValueError('reinforcement_learning.search.root_mate_check must be true or false')
     enabled_key = 'mcts_dynamic_budget_enabled'
@@ -763,11 +801,11 @@ def _validate_gumbel_reuse_q_scale(value):
 
 
 def _validate_q_confidence_visits(cfg):
-    if not isinstance(cfg.setdefault('mcts_gumbel_calibrate_q_range', False), bool):
+    if not isinstance(cfg.setdefault('mcts_gumbel_calibrate_q_range', True), bool):
         raise ValueError('reinforcement_learning.search.gumbel_calibrate_q_range must be boolean')
     if not isinstance(cfg.setdefault('mcts_gumbel_target_q_evidence', False), bool):
         raise ValueError('reinforcement_learning.search.gumbel_target_q_evidence must be boolean')
-    for key, default in (('gumbel_q_confidence_visits', 0.0), ('gumbel_target_q_confidence_visits', None)):
+    for key, default in (('gumbel_q_confidence_visits', 1.0), ('gumbel_target_q_confidence_visits', None)):
         value = cfg.setdefault('mcts_' + key, default)
         if value is None and default is None:
             continue

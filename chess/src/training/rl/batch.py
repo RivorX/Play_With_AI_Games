@@ -7,6 +7,28 @@ from typing import Sequence
 
 import torch
 
+from src.mcts.q_delta import RELIABLE_POLICY_TARGET_GAP_MIN, RELIABLE_POLICY_TARGET_TOP1_MIN
+
+
+def policy_target_reliability(policy_values, policy_mask):
+    """Use the same normalized winner and gap for replay selection and rank loss."""
+    if policy_values.dim() != 2 or not policy_values.numel():
+        empty = policy_values.new_zeros(policy_values.size(0), dtype=torch.bool)
+        return empty, empty.float()
+    values = policy_values.float().clamp_min(0.0).masked_fill_(~policy_mask, 0.0)
+    mass = values.sum(dim=1, keepdim=True)
+    # A common positive divisor preserves order. Normalize only the two
+    # leading probabilities rather than allocating another full replay matrix.
+    winners = values.topk(min(2, values.size(1)), dim=1).values / mass.clamp_min(1e-8)
+    top = winners[:, 0]
+    gap = top - winners[:, 1] if winners.size(1) > 1 else top
+    reliable = (
+        (mass.squeeze(1) > 0.0)
+        & (top >= RELIABLE_POLICY_TARGET_TOP1_MIN)
+        & (gap >= RELIABLE_POLICY_TARGET_GAP_MIN)
+    )
+    return reliable, gap
+
 
 @dataclass(frozen=True)
 class ReplayBatch:
@@ -36,6 +58,10 @@ class ReplayBatch:
     reply_targets: torch.Tensor
     policy_target_proven: torch.Tensor
     game_ply_indices: torch.Tensor
+    actor_top_indices: torch.Tensor
+    actor_top_probs: torch.Tensor
+    actor_versions: torch.Tensor
+    target_versions: torch.Tensor
 
     @classmethod
     def from_tuple(cls, batch: Sequence[torch.Tensor]) -> "ReplayBatch":
@@ -43,7 +69,7 @@ class ReplayBatch:
         if isinstance(batch, cls):
             return batch
         if len(batch) >= 18:
-            fields = list(batch[:26])
+            fields = list(batch[:30])
         elif len(batch) >= 13:
             fields = list(batch[:13]) + [None] * 11
         elif len(batch) >= 11:
@@ -70,8 +96,8 @@ class ReplayBatch:
                 policy_indices, policy_mask,
             ] + [None] * 10
 
-        if len(fields) < 26:
-            fields.extend([None] * (26 - len(fields)))
+        if len(fields) < 30:
+            fields.extend([None] * (30 - len(fields)))
 
         value_targets = fields[4]
         policy_sample_weights = fields[5]
@@ -92,6 +118,10 @@ class ReplayBatch:
             (23, policy_sample_weights, -1, torch.int16),
             (24, policy_sample_weights, False, torch.bool),
             (25, policy_sample_weights, -1, torch.int16),
+            (26, policy_sample_weights, -1, torch.int16),
+            (27, policy_sample_weights, float("nan"), torch.float16),
+            (28, policy_sample_weights, -1, torch.int32),
+            (29, policy_sample_weights, -1, torch.int32),
         )
         for index, template, fill_value, dtype in defaults:
             if fields[index] is None:

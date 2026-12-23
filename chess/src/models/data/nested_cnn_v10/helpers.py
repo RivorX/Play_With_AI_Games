@@ -37,6 +37,7 @@ from src.models.data.nested_cnn_v10.encoder import (
 
 
 _PIECE_TYPES = (chess.PAWN, chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN, chess.KING)
+_CASTLING_FLAGS = {chess.castling_rights_from_flags(i): i for i in range(16)}
 
 
 def _opposite_color(color):
@@ -46,6 +47,10 @@ def _opposite_color(color):
 def _normalize_repetition_count(repetition_count):
     if repetition_count is None:
         return -1.0
+    # MCTS already returns a bounded Python int. Avoid the Integral ABC
+    # check for every leaf while retaining validation for external inputs.
+    if type(repetition_count) is int and 0 <= repetition_count <= 2:
+        return repetition_count * 0.5
     if isinstance(repetition_count, bool) or not isinstance(repetition_count, Integral):
         raise TypeError("repetition_count must be an integer or None")
     value = int(repetition_count)
@@ -72,18 +77,9 @@ def _piece_masks_white(board):
 
 
 def _current_metadata_values(board):
-    castling_rights = board.castling_rights
-    castling_flags = (
-        (int(chess.WHITE_KINGSIDE in castling_rights) << 3)
-        | (int(chess.WHITE_QUEENSIDE in castling_rights) << 2)
-        | (int(chess.BLACK_KINGSIDE in castling_rights) << 1)
-        | int(chess.BLACK_QUEENSIDE in castling_rights)
-    )
-    en_passant_square = (
-        -1
-        if board.en_passant_square is None
-        else chess.square_index(board.en_passant_square)
-    )
+    castling_flags = _CASTLING_FLAGS[board.castling_rights]
+    target = board.en_passant_square
+    en_passant_square = -1 if target is None else chess.square_index(target)
     halfmove_clock = int(board.halfmove_clock)
     if halfmove_clock < 0:
         raise ValueError(f"halfmove_clock must be nonnegative, got {halfmove_clock}")

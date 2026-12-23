@@ -754,6 +754,6 @@ class TrainingLogger(RLLoggerMixin, ILLoggerMixin):
                 return
             self._plot_il()
         else:
-            if len(self.iterations) < 2:
+            if not self.iterations:
                 return
             self._plot_rl()

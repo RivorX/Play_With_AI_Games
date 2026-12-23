@@ -30,6 +30,19 @@ def encode_pair(board, dtype=None):
     )
 
 
+def encode_history(current_board, history_boards, history_positions, *, flip_perspective=None, dtype=None):
+    """Encode the current board and its history from the same side's perspective."""
+    from src.game import backend as chess
+
+    flip = current_board.turn == chess.BLACK if flip_perspective is None else flip_perspective
+    history = history_boards[-history_positions:] if history_positions else ()
+    return stack_history(
+        encode(current_board, flip_perspective=flip, dtype=dtype),
+        [encode(board, flip_perspective=flip, dtype=dtype) for board in history],
+        history_positions, dtype=dtype,
+    )
+
+
 def stack_history(current_tensor, history_tensors, history_positions, dtype=None):
     """Stack v9's 16-plane history frames and current position."""
     history_positions = int(history_positions)

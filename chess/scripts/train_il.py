@@ -2625,7 +2625,7 @@ def _main_impl(argv=None, runtime_context=None):
                 # Log metrics + periodic Elo estimation.
                 estimated_elo = elo_coordinator.evaluate_if_due(epoch + 1)
                 logger.log(epoch + 1, train_losses, val_losses, train_metrics, val_metrics, epoch_lr,
-                           estimated_elo=estimated_elo)
+                           estimated_elo=estimated_elo, **elo_coordinator.sync_uncertainty)
                 completed_epochs_this_run += 1
                 logger.plot()
                 elo_coordinator.poll_results()

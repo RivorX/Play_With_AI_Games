@@ -57,20 +57,22 @@ imitation_learning:
 # ------------------------------------------------------------------------------
 reinforcement_learning:
   optimizer: "adamw"            # adamw, muon, or normuon (nested_cnn_v10 only)
+  # normuon_axis: "row"         # row (legacy RL default) or column, only for NorMuon
   # v10 whole-block DropPath maximum; its per-block schedule starts at zero.
   drop_path_rate: 0.02
   # Main run size.
   run:
-    version: "rl83"
+    version: "rl84"
     iterations: 100
     games_per_iteration: 1000
-    # Start each RL comparison from the canonical IL best with empty replay.
-    # Select RESUME explicitly in the startup menu to continue an existing run.
+    # First launch starts from the selected architecture's IL best with empty replay.
+    # An existing run keeps the startup menu for explicit resume.
     fresh_il_start: true
 
   # Game generation. Runtime mechanics use tested internal defaults.
   self_play:
     workers: auto
+    max_batch_games_per_worker: 64
     max_moves: 272
     # One snapshot plays both sides. Two MCTS regressions select the champion for one iteration.
     # Apply a sampled prefix to every normal-start game. The separate 20% hard
@@ -94,9 +96,13 @@ reinforcement_learning:
     # Estimated Policy targets use completed effective simulations against
     # the nominal teacher budget. A proven mating policy always weighs 1.
     teacher_policy_budget_weighting_enabled: true
-    teacher_policy_min_budget_ratio: 0.60
+    # Ramp policy weight from zero at 1/4 budget to 0.5 at the scout.
+    # Above the scout use completed / nominal, capped at 1. For MCTS192
+    # this gives 64 -> 1/6, 96 -> 0.5, 192+ -> 1. Q uses raw effort.
+    teacher_policy_min_budget_ratio: 0.25
+    teacher_q_min_budget_ratio: 0.60
     # Keep one half of each game's replay cap for rows with high teacher KL.
-    # Policy loss remains uniform so the same KL signal is not weighted twice.
+    # This KL-based selection is separate from weighting by completed simulations.
     cap_kl_weighted_fraction: 0.50
 
   # Optimizer and the few regularizers worth tuning between runs.
@@ -110,6 +116,10 @@ reinforcement_learning:
     # lowering supervised loss but raw NN fell back to 50%, so three is the
     # measured quality/overfit boundary rather than simply using the maximum.
     train_epochs_per_iteration: 3
+    # Average the final quarter of long updates, or five points on short runs.
+    tail_weight_averaging: true
+    # AdamW only. Adjust trunk LR from previous held-out policy transfer.
+    dynamic_backbone_lr: false
     # Optional draw limit per retained fresh position, independent of capacity.
     # Set train_replay_ratio to 4.0 or 6.0 for the controlled alternatives.
     # train_replay_ratio: 6.0
@@ -120,19 +130,20 @@ reinforcement_learning:
     # Optional BN-only regularization: use running stats without freezing affine
     # parameters; dropout and other train-mode behavior remain enabled.
     freeze_batchnorm_stats: false
-    # Optional RL-only V10 overrides. Both inherit the checkpoint/profile
+    # Optional RL-only overrides for One-BN models. Both inherit the checkpoint
     # One-BN weight when not specified.
     # bn_policy_head_loss_weight: 0.80
     # bn_value_head_loss_weight: 0.80
-    # Optional V10 RL overrides for auxiliary Soft Policy. The main Gumbel
-    # target and the IL model configuration are unaffected.
-    # soft_policy_loss_weight: 0.25
+    # Auxiliary soft policy is off in RL regardless of its IL weight.
+    soft_policy_loss_weight: 0.0
     # soft_policy_temperature: 4.0
 
-    # RL72 reached near-zero late holdout uptake while gradient clipping was
-    # effectively inactive. Raise plasticity in one controlled axis; retain the
-    # measured three-pass replay contract and the existing dynamic batch.
-    learning_rate: 0.00005
+    learning_rate: 0.000025
+    # Only for new runs from IL. Resume keeps the original warmup schedule.
+    value_head_warmup_iterations: 3
+    # During linear LR warmup only, a frozen trunk allows a faster WDL start.
+    # The first three iterations use 2/3, 2/3 and 1 times the base LR.
+    value_warmup_min_lr_ratio: 0.6666666666666666
     weight_decay: 0.002
     # One base LR for the shared tower and every head. Task balance is defined
     # only by the explicit losses below, so resume/new runs use the same contract.
@@ -141,7 +152,7 @@ reinforcement_learning:
     # Keep clipping as a spike guard instead of making it the normal update.
     grad_clip: 1.0
 
-    # Warm up the pretrained IL checkpoint to 5e-5, then keep a 2.5e-5 floor.
+    # Warm up to the shared RL learning rate, then use its scheduled floor.
     # This isolates optimizer plasticity from replay-pass and batch-size changes.
     warmup_pct: 0.05
     min_lr_ratio: 0.50
@@ -152,6 +163,8 @@ reinforcement_learning:
   # at least their recorded prior search effort.
   replay:
     buffer_multiplier: 3.2
+    # Blend in bounded recency of the MCTS teacher without dropping draws.
+    version_weight: 0.5
     # Trial settings. Keep the FIFO baseline above for matched comparisons.
     # sampling_strategy: experimental
     # buffer_multiplier: 7.0
@@ -167,7 +180,9 @@ reinforcement_learning:
     # Minimum refresh budget; each row is raised to at least its recorded prior
     # assigned/effective/fresh search effort when that metadata is available.
     reanalyse_simulations: 192
-    reanalyse_batch_positions: 16
+    # Upper bound on simultaneous roots. Timed searches start with a small
+    # probe and shrink the final batch to fit the remaining time.
+    reanalyse_batch_positions: 96
     reanalyse_max_selfplay_time_fraction: 0.03
     reanalyse_max_simulations: 384
 
@@ -176,7 +191,7 @@ reinforcement_learning:
     promotion_protocol: paired_sprt  # legacy_funnel retains selection + confirmation
     eval_every: 4
     arena_max_games: 256
-    arena_batch_games: 32
+    arena_batch_games: 32  # Statistical look interval. Central evaluation dispatches two at once.
     arena_simulations: 192
     arena_null_score: 0.50
     arena_alternative_score: 0.55
@@ -218,6 +233,8 @@ reinforcement_learning:
     anchor_eval_enabled: true
     anchor_eval_every: 10
     anchor_eval_games: 40
+    # Compare against a prior champion, or the preceding learner evaluation
+    # when no historical champion is available. Diagnostic only.
     historical_eval_every: 20
     historical_eval_games: 32
 
@@ -243,11 +260,25 @@ reinforcement_learning:
     # Optional loss-side KL attention. Default zero because cap retention uses
     # the same teacher KL for replay selection; enable only as an alternative.
     policy_surprise_weight: 0.0
+    # Protect shrinking, search-confirmed priors and discount stale weak targets.
+    policy_retention_weight: 0.75
+    # 0 = original retention, 1 = also protect shrinking winners near a top-1 flip.
+    adaptive_policy_protection: 0.0
+    policy_stale_discount: 1.0
+    # Blend in target margin and root/edge Q agreement for the rank term only.
+    correction_confidence_weight: 0.0
+    # Ranking is auxiliary to the full MCTS distribution. Zero skips both heads' rank loss.
+    correction_rank_weight: 0.75
+    correction_rank_curve: tanh  # tanh or atan (slower gradient decay for large gaps)
+    # Optional penalties for drifting from the learner at iteration start.
+    # Both zero skips the frozen copy and its forward pass entirely.
+    iteration_policy_kl: 0.0
+    iteration_wdl_kl: 0.0
     value: 1.00
     # Half squared error targets the same conditional mean as WDL CE.
     value_scalar_aux: 0.20
     # Optional root-Q supervision of WDL's P(win)-P(loss). With zero weight
-    # the metric is still logged. search_q trains a separate auxiliary head.
+    # the loss is skipped. Root-Q MAE and bias are still measured separately.
     value_search_consistency: 0.0
     moves_left: 0.05
     search_q: 0.20
@@ -267,6 +298,8 @@ hardware:
 # SHARED CENTRAL GPU INFERENCE
 # ------------------------------------------------------------------------------
 central_inference:
+  # Keep the exponent range of BF16 in central self-play and arenas.
+  use_bfloat16: true
   max_batch_size: 384            # Production 192-sim throughput optimum.
   flush_ms: 0.5                  # Coalesce concurrent MCTS requests.
   # Optional one-example eager forward during model loading. It adds startup

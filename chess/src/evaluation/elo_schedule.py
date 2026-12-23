@@ -208,7 +208,9 @@ class AdaptiveEloSchedule:
     def probe_order(self) -> list[int]:
         if self.initial_elo is None:
             return self._interleaved_order(self.levels)
-        center = float(self.initial_elo)
+        # Match the candidate grid so jitter around e.g. 1800 does not
+        # alternate the second opponent between 1700 and 1900.
+        center = round(self.initial_elo / 100.0) * 100
         nearest = min(self.levels, key=lambda level: (abs(float(level) - center), level))
         lower = sorted(
             (level for level in self.levels if level < nearest),
@@ -480,6 +482,22 @@ class AdaptiveEloSchedule:
 
     def games(self, level: int) -> int:
         return int(self.played_by_level.get(int(level), 0) or 0)
+
+    def complete_pair_scores(self) -> list[list[float | int]]:
+        """Return [opponent Elo, opening index, paired mean] for valid pairs.
+
+        Keep this panel independent of rating-level selection so training can
+        compare checkpoints using every completed probe and focus opening.
+        """
+        if not self.paired_games or self.opening_suite_positions <= 0:
+            return []
+        totals = {}
+        for i in self._rating_indices():
+            level = int(round(self.all_opponent_elos[i]))
+            opening = self.all_cluster_ids[i][1]
+            key = (level, opening)
+            totals[key] = totals.get(key, 0.0) + self.all_scores[i]
+        return [[level, opening, total / 2] for (level, opening), total in sorted(totals.items())]
 
     def played_levels(self) -> list[int]:
         return [level for level in self.levels if self.games(level) > 0]

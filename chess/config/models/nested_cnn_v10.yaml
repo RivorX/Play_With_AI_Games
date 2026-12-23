@@ -80,18 +80,3 @@ model:
       soft_policy: 0.00
 
   print_summary: true
-
-reinforcement_learning:
-  self_play:
-    # Keep more games in flight per existing worker so V10 fills MCTS batches.
-    # This leaves the worker and search simulation budgets unchanged.
-    max_batch_games_per_worker: 64
-  search:
-    # Measure WDL spread on fixed self-play lines once per evaluator generation.
-    # Disable for experiments with an exact, constant gumbel_q_range_floor.
-    gumbel_calibrate_q_range: true
-
-central_inference:
-  # V10 residual activations on rare but legal roots can overflow FP16.
-  # Keep the exponent range of BF16 in central self-play and arenas.
-  use_bfloat16: true

@@ -2932,6 +2932,7 @@ class EloEstimator:
             },
             "opening_suite_id": _EVAL_OPENING_SUITE_ID,
             "opening_suite_positions": len(self._opening_lines),
+            "opening_pair_scores": schedule.complete_pair_scores(),
         }
         if bracket_status == "above_stockfish_range":
             result["elo_lower_bound"] = sf_max_elo

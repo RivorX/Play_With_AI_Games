@@ -87,7 +87,8 @@ if not _is_spawned_worker_process():
     import numpy as np
     from tqdm import tqdm
 
-    from src.config import default_config_path, load_project_config
+    from src.config import DEFAULT_ARCHITECTURE_ID, default_config_path, load_project_config
+    from src.mcts.policy_budget import completed_search_count
     from src.mcts.q_delta import (
         Q_DELTA_HIST_BINS as _Q_DELTA_HIST_BINS,
         USEFUL_SEARCH_Q_DELTA_MIN,
@@ -108,6 +109,7 @@ if not _is_spawned_worker_process():
     from src.training.optimizers import (
         build_chess_optimizer,
         is_muon_optimizer,
+        normalize_normuon_axis,
         normalize_optimizer_name,
     )
     from src.game import backend as chess
@@ -116,7 +118,6 @@ if not _is_spawned_worker_process():
     from src.mcts.search import (
         MultiGameBatchMCTS,
         _board_position_key as _reanalysis_position_key,
-        _build_sparse_policy_target_from_visits,
         _resolve_dynamic_simulation_budget,
         _resolve_replay_max_policy_targets,
         _search_correction_metadata,
@@ -127,6 +128,7 @@ if not _is_spawned_worker_process():
     from src.common.logger import TrainingLogger
     from src.common.msvc import prepare_windows_msvc_environment
     from src.common.torch_cache import configure_torch_compile_cache
+    from src.evaluation.elo_trend import TrainingEloHistory
     from src.evaluation.elo_runner import (
         build_final_elo_config,
         build_final_mcts_elo_configs,
@@ -139,19 +141,34 @@ if not _is_spawned_worker_process():
         safe_float as _safe_float,
     )
     from src.models.catalog import load_checkpoint_metadata, persist_checkpoint_elo_metadata
+    from src.models.data.nested_cnn_v10.encoder import (
+        resolve_repetition_plane_mode as _resolve_repetition_plane_mode,
+    )
     from src.training.rl.replay import (
         REPLAY_SOURCE_CHAMPION,
         ReplayBuffer,
     )
     from src.training.rl.search_control import RegretOpeningArchive
+    from src.training.rl.version_replay import VersionReplayStats, weight_policy_versions
+    from src.training.rl.backbone_lr import (
+        backbone_factor, backbone_learning_rate, update_backbone_factor,
+    )
+    from src.training.rl.wdl_calibration import calibrate_il_wdl
+    from src.training.rl.telemetry import UpdateCounts, arena_signals, audit_signals, replay_signals
     from src.training.rl.correction_audit import (
         CORRECTION_AUDIT_MAX_ROWS,
         correction_audit_metrics,
+        trained_correction_metrics,
+        correction_transfer_by_budget,
         evaluate_correction_cohort,
-        freeze_replay_batch,
+        holdout_brier_change,
         holdout_metrics,
+        holdout_policy_transfer,
     )
     from src.training.rl.trainer import (
+        IterationWeightAverage,
+        begin_value_head_warmup,
+        build_iteration_reference,
         close_eval_central_runtime,
         evaluate_models,
         evaluate_models_no_mcts,
@@ -295,10 +312,9 @@ _ACTOR_GUARD_FAILURES = 2
 _ACTOR_GUARD_CONTRACT_VERSION = 4
 _RL_HOLDOUT_FRACTION = 0.05
 _RL_HOLDOUT_MAX_POSITIONS = 8192
-# A full compact replay is roughly 1.5 GiB at the current adaptive capacity.
-# Persist it often enough to bound resume loss without adding that write to
-# every five-minute training iteration.
-_REPLAY_SIDECAR_INTERVAL = 5
+# Older checkpoints saved replay periodically. New ones always publish a
+# matching snapshot before replacing latest.pt.
+_LEGACY_REPLAY_MAX_LAG = 5
 
 
 def _apply_promotion_confirmation_config_defaults(rl_cfg):
@@ -817,7 +833,7 @@ def _resolve_resume_history_csv(
         for candidate in csv_dir.glob(pattern):
             discovered[candidate.resolve()] = candidate
     for candidate in discovered.values():
-        if candidate.name.endswith(("_performance.csv", "_data_quality.csv")):
+        if candidate.name.endswith(("_performance.csv", "_data_quality.csv", "_progress.csv")):
             continue
         if excluded is not None and candidate.resolve() == excluded:
             continue
@@ -1052,23 +1068,33 @@ def _restore_actor_guard_state(runtime_payload, *, is_resume, paired_promotion=T
     return safe, failures, confirmation_due, False
 
 
+def _holdout_game_mask(game_ids, seed, assignments):
+    """Make the split independent of worker completion order and chunk size."""
+    unique, inverse = np.unique(game_ids, return_inverse=True)
+    held = np.empty(unique.size, dtype=np.bool_)
+    for index, raw_id in enumerate(unique):
+        game_id = int(raw_id)
+        if game_id < 0:
+            raise ValueError("RL holdout requires a non-negative game_id for every replay row.")
+        if game_id not in assignments:
+            # A local generator per *game*, not per position. Dispatcher job
+            # IDs are stable across retries. The seed includes the iteration.
+            rng = np.random.default_rng([int(seed), game_id])
+            assignments[game_id] = bool(rng.random() < _RL_HOLDOUT_FRACTION)
+        held[index] = assignments[game_id]
+    return held[inverse.reshape(-1)]
+
+
 def _split_replay_holdout_positions(positions, *, seed):
     """Reserve complete games so adjacent positions cannot leak into training."""
     positions = list(positions or [])
     if not positions:
         return positions, []
-    rng = np.random.default_rng(int(seed))
-    game_assignment = {}
-    selected = np.zeros(len(positions), dtype=np.bool_)
-    for index, position in enumerate(positions):
-        game_id = int(position[20]) if len(position) > 20 and position[20] is not None else -1
-        if game_id < 0:
-            raise ValueError(
-                "RL holdout requires a non-negative game_id for every replay row."
-            )
-        if game_id not in game_assignment:
-            game_assignment[game_id] = bool(rng.random() < _RL_HOLDOUT_FRACTION)
-        selected[index] = game_assignment[game_id]
+    game_ids = np.fromiter(
+        (_ReplayHoldoutRouter._position_game_id(position) for position in positions),
+        dtype=np.int64, count=len(positions),
+    )
+    selected = _holdout_game_mask(game_ids, seed, {})
     training = [position for idx, position in enumerate(positions) if not selected[idx]]
     holdout = [position for idx, position in enumerate(positions) if selected[idx]]
     return training, holdout
@@ -1080,12 +1106,16 @@ class _ReplayHoldoutRouter:
     def __init__(self, training_buffer, holdout_buffer, *, seed):
         self.training_buffer = training_buffer
         self.holdout_buffer = holdout_buffer
-        self.rng = np.random.default_rng(int(seed))
+        self.seed = int(seed)
         self.training_count = 0
         self.holdout_count = 0
         self._game_assignment = {}
         self.training_game_ids = set()
         self.holdout_game_ids = set()
+        self.history_integrity_dropped_positions = 0
+        self.training_history_integrity_dropped_positions = 0
+        self.holdout_history_integrity_dropped_positions = 0
+        self._history_integrity_dropped_game_ids = set()
 
     def _holdout_mask(self, count, game_ids=None):
         count = max(0, int(count))
@@ -1095,29 +1125,49 @@ class _ReplayHoldoutRouter:
             raise ValueError("RL holdout routing requires game_ids for packed replay.")
         if torch.is_tensor(game_ids):
             game_ids = game_ids.reshape(-1).cpu().numpy()
-        mask = np.zeros(count, dtype=np.bool_)
-        for row, raw_game_id in enumerate(game_ids):
-            game_id = int(raw_game_id)
-            if game_id < 0:
-                raise ValueError(
-                    "RL holdout requires a non-negative game_id for every replay row."
-                )
-            if game_id not in self._game_assignment:
-                self._game_assignment[game_id] = bool(
-                    self.rng.random() < _RL_HOLDOUT_FRACTION
-                )
-            mask[row] = self._game_assignment[game_id]
-            (self.holdout_game_ids if mask[row] else self.training_game_ids).add(game_id)
-        return mask
+        else:
+            game_ids = np.asarray(game_ids).reshape(-1)
+        if game_ids.size != count or game_ids.dtype.kind not in 'iu':
+            raise ValueError("RL holdout requires one integer game_id per replay row.")
+        return _holdout_game_mask(game_ids, self.seed, self._game_assignment)
+
+    @staticmethod
+    def _position_game_id(position):
+        return int(position[20]) if len(position) > 20 and position[20] is not None else -1
+
+    def _record_rejected_position(self, game_id):
+        self.history_integrity_dropped_positions += 1
+        if int(game_id) >= 0:
+            self._history_integrity_dropped_game_ids.add(int(game_id))
+
+    def _insert_position(self, buffer, position, *, holdout):
+        game_id = self._position_game_id(position)
+        accepted = buffer.add(position)
+        if not accepted:
+            self._record_rejected_position(game_id)
+            if holdout:
+                self.holdout_history_integrity_dropped_positions += 1
+            else:
+                self.training_history_integrity_dropped_positions += 1
+            return False
+        if holdout:
+            self.holdout_count += 1
+            if game_id >= 0:
+                self.holdout_game_ids.add(game_id)
+        else:
+            self.training_count += 1
+            if game_id >= 0:
+                self.training_game_ids.add(game_id)
+        return True
 
     def add(self, position):
-        game_id = int(position[20]) if len(position) > 20 and position[20] is not None else -1
-        if bool(self._holdout_mask(1, [game_id])[0]):
-            self.holdout_buffer.add(position)
-            self.holdout_count += 1
+        game_id = self._position_game_id(position)
+        if game_id not in self._game_assignment:
+            _holdout_game_mask([game_id], self.seed, self._game_assignment)
+        if self._game_assignment[game_id]:
+            self._insert_position(self.holdout_buffer, position, holdout=True)
         else:
-            self.training_buffer.add(position)
-            self.training_count += 1
+            self._insert_position(self.training_buffer, position, holdout=False)
 
     @staticmethod
     def _take_rows(value, indices):
@@ -1139,23 +1189,83 @@ class _ReplayHoldoutRouter:
             indices = slice(int(indices[0]), int(indices[-1]) + 1)
         selected_args = tuple(self._take_rows(value, indices) for value in args)
         selected_kwargs = {
-            key: self._take_rows(value, indices)
+            key: (
+                value if key == 'packed_board_shape'
+                else self._take_rows(value, indices)
+            )
             for key, value in kwargs.items()
         }
-        buffer.add_packed_batch(*selected_args, **selected_kwargs)
+        selected_kwargs['_history_integrity_checked'] = True
+        accepted = buffer.add_packed_batch(*selected_args, **selected_kwargs)
+        if int(accepted or 0) != int(indices.stop - indices.start if isinstance(indices, slice) else indices.size):
+            raise RuntimeError("Replay history validation changed after holdout routing.")
 
     def add_packed_batch(self, *args, **kwargs):
         if not args or args[0] is None:
             return
         count = int(args[0].shape[0])
         game_ids = kwargs.get('game_ids')
-        holdout_mask = self._holdout_mask(count, game_ids)
+        if game_ids is None:
+            raise ValueError("RL holdout routing requires game_ids for packed replay.")
+        all_holdout_mask = self._holdout_mask(count, game_ids)
+        keep_mask = self.training_buffer.history_integrity_keep_mask(
+            args[0],
+            packed_board_shape=kwargs.get('packed_board_shape'),
+            game_ply_indices=kwargs.get('game_ply_indices'),
+        )
+        keep_mask = torch.as_tensor(keep_mask, dtype=torch.bool, device='cpu').reshape(-1)
+        keep_indices = torch.nonzero(keep_mask, as_tuple=False).reshape(-1)
+        rejected_indices = torch.nonzero(~keep_mask, as_tuple=False).reshape(-1)
+        rejected_count = int(rejected_indices.numel())
+        self.history_integrity_dropped_positions += rejected_count
+        rejected_holdout = int(
+            np.count_nonzero(all_holdout_mask[rejected_indices.numpy()])
+        )
+        rejected_training = rejected_count - rejected_holdout
+        self.training_history_integrity_dropped_positions += rejected_training
+        self.holdout_history_integrity_dropped_positions += rejected_holdout
+        self.training_buffer.history_integrity_dropped_positions += rejected_training
+        self.holdout_buffer.history_integrity_dropped_positions += rejected_holdout
+        if game_ids is not None and rejected_indices.numel():
+            if torch.is_tensor(game_ids):
+                game_ids = game_ids.reshape(-1).cpu().numpy()
+            self._history_integrity_dropped_game_ids.update(
+                int(game_ids[int(index)])
+                for index in rejected_indices.tolist()
+                if int(game_ids[int(index)]) >= 0
+            )
+        if keep_indices.numel() <= 0:
+            return
+        if int(keep_indices.numel()) != count:
+            args = tuple(
+                self._take_rows(value, keep_indices)
+                for value in args
+            )
+            kwargs = {
+                key: (
+                    value if key == 'packed_board_shape'
+                    else self._take_rows(value, keep_indices)
+                )
+                for key, value in kwargs.items()
+            }
+            count = int(keep_indices.numel())
+            game_ids = kwargs.get('game_ids')
+        if game_ids is None:
+            raise ValueError("RL holdout routing requires game_ids for packed replay.")
+        holdout_mask = all_holdout_mask[keep_indices.numpy()]
         holdout_indices = np.flatnonzero(holdout_mask).astype(np.int64, copy=False)
         training_indices = np.flatnonzero(~holdout_mask).astype(np.int64, copy=False)
         self._add_packed_selection(self.training_buffer, training_indices, args, kwargs)
         self._add_packed_selection(self.holdout_buffer, holdout_indices, args, kwargs)
         self.training_count += int(training_indices.size)
         self.holdout_count += int(holdout_indices.size)
+        game_ids_array = (
+            game_ids.reshape(-1).cpu().numpy()
+            if torch.is_tensor(game_ids)
+            else np.asarray(game_ids).reshape(-1)
+        )
+        self.training_game_ids.update(int(game_ids_array[index]) for index in training_indices)
+        self.holdout_game_ids.update(int(game_ids_array[index]) for index in holdout_indices)
 
 
 def _resolve_champion_replay_sample_fraction(base_fraction, replay_age):
@@ -1192,6 +1302,24 @@ def _summarize_opening_sequence_counts(sequence_counts):
         'effective': float(math.exp(entropy)),
         'top1_rate': float(max(counts)) / float(total),
     }
+
+
+def _historical_eval_due(iteration, eval_every, cadence):
+    """Run on the first scheduled arena crossing each historical boundary."""
+    return bool(
+        cadence and iteration >= eval_every and iteration % eval_every == 0
+        and iteration // cadence > (iteration - eval_every) // cadence
+    )
+
+
+def _historical_reference(champions, learner, iteration):
+    """Prefer a past champion. Before promotions, compare consecutive learners."""
+    for entry in champions:
+        if 0 < int(entry.get('iteration', 0)) < iteration:
+            return 'champion', entry
+    if learner and 0 < int(learner.get('iteration', 0)) < iteration:
+        return 'learner', learner
+    return None, None
 
 
 def _champion_replay_age(iteration_number, refresh_iteration):
@@ -1237,13 +1365,25 @@ def _raw_nn_evaluation_is_scheduled(*, iteration_number, cadence, enabled):
     )
 
 
+def _resolve_value_head_warmup(startup_state, rl_cfg, resume_payload):
+    """Do not introduce a new training stage into an older resumed run."""
+    mode = startup_state.get('start_mode')
+    if mode == 'resume':
+        count = resume_payload.get('value_head_warmup_iterations', 0)
+    elif mode == 'new' and startup_state.get('initialized_from_il'):
+        count = rl_cfg.get('value_head_warmup_iterations', 0)
+    else:
+        return 0
+    if type(count) is not int or count < 0:
+        raise ValueError("value_head_warmup_iterations must be a non-negative integer")
+    return count
+
+
 def _build_rl_optimizer_param_groups(model, rl_config, base_lr):
     """Build resume-compatible AdamW groups with one global learning rate.
 
-    Families remain separate so old optimizer checkpoints can be loaded and
-    gradient/update telemetry stays readable.  They no longer have independent
-    LR multipliers: task balance belongs in the explicit loss contract, not in
-    hidden optimizer geometry.
+    Preserve the historic group layout for checkpoint loading. The optional
+    backbone controller applies a temporary factor only during learner steps.
     """
     base_lr = float(base_lr)
     backbone_weight_decay = float(rl_config.get('weight_decay', 0.01))
@@ -1341,6 +1481,18 @@ def _build_rl_optimizer_param_groups(model, rl_config, base_lr):
     return param_groups, group_summaries
 
 
+def _build_rl_optimizer(model, rl_config, *, fused):
+    """Keep the RL optimizer independent of the IL checkpoint's optimizer."""
+    lr = float(rl_config['learning_rate'])
+    groups, _ = _build_rl_optimizer_param_groups(model, rl_config, lr)
+    name = normalize_optimizer_name(rl_config.get('optimizer'))
+    return build_chess_optimizer(
+        model, groups, optimizer_name=name, lr=lr,
+        weight_decay=rl_config.get('weight_decay', 0.01), fused=fused,
+        normuon_axis=rl_config.get('normuon_axis') if name == 'normuon' else None,
+    )
+
+
 def _enforce_uniform_rl_optimizer_contract(optimizer, rl_config, current_lr=None):
     """Migrate loaded optimizers from legacy family-specific LR/decay values."""
     base_lr = float(
@@ -1416,7 +1568,7 @@ def _print_rl_startup_plan(
     )
     if rl_cfg.get('promotion_protocol') == 'paired_sprt':
         promotion_contract = (
-            f"paired SPRT up to {int(rl_cfg.get('arena_max_games', 256))} games "
+            f"paired arena up to {int(rl_cfg.get('arena_max_games', 256))} games "
             f"at MCTS{int(rl_cfg.get('arena_simulations', 192))} | "
             f"H0 <= {float(rl_cfg.get('arena_null_score', .50)):.1%}, "
             f"H1 >= {float(rl_cfg.get('arena_alternative_score', .55)):.1%}"
@@ -1486,6 +1638,7 @@ def _print_rl_startup_plan(
             "one frozen actor, MCTS guard | "
             f"regret-guided starts {hard_start_share:.0%} | "
             f"champion replay {rehearsal} | {draw_schedule} | "
+            f"version weight {float(rl_cfg.get('replay_version_weight', 0.0)):.2f} | "
             f"fresh holdout {_RL_HOLDOUT_FRACTION:.0%} | "
             f"reanalyse every {int(rl_cfg.get('replay_reanalyse_interval', 1))} iter | "
             f"replay {int(rl_cfg.get('replay_buffer_size', 0)):,} "
@@ -1500,7 +1653,11 @@ def _print_rl_startup_plan(
             "learning",
             f"batch {int(rl_cfg.get('batch_size', 0)):,} | lr {float(rl_cfg.get('learning_rate', 0.0)):.2e} "
             f"| {train_schedule} | direct policy CE + final WDL CE "
-            f"| {str(rl_cfg.get('optimizer', 'adamw')).upper()} uniform LR",
+            f"| {str(rl_cfg.get('optimizer', 'adamw')).upper()}"
+            + (" dynamic backbone LR" if rl_cfg.get("dynamic_backbone_lr") else " uniform LR")
+            + (f" | adaptive policy {rl_cfg['adaptive_policy_protection']:.2f}"
+               if rl_cfg.get('adaptive_policy_protection') else "")
+            + (" | late weight averaging" if rl_cfg.get("tail_weight_averaging") else ""),
         ),
         (
             "evaluation",
@@ -1523,6 +1680,7 @@ def _compute_rl_learning_rate(
     warmup_iters,
     min_lr_ratio,
     total_iterations,
+    value_warmup_min_lr_ratio=0.0,
 ):
     """Resolve one continuous LR schedule independent of noisy arena results."""
     iter_idx = max(0, int(iter_idx))
@@ -1534,7 +1692,8 @@ def _compute_rl_learning_rate(
     total_iterations = max(1, int(total_iterations))
     min_lr_ratio = max(0.0, min(1.0, float(min_lr_ratio)))
     if warmup_iters > 0 and iter_idx < warmup_iters:
-        return lr_base * ((iter_idx + 1) / warmup_iters)
+        ratio = max((iter_idx + 1) / warmup_iters, value_warmup_min_lr_ratio)
+        return lr_base * min(1.0, ratio)
 
     progress = (iter_idx - warmup_iters) / max(
         1,
@@ -1767,6 +1926,7 @@ def _save_rl_replay_sidecar(
     replay_buffer,
     champion_replay_buffer,
     search_control_archive=None,
+    run_identity=None,
 ):
     path = Path(path)
     if path.exists():
@@ -1777,6 +1937,7 @@ def _save_rl_replay_sidecar(
         {
             "format_version": 1,
             "completed_iteration": int(completed_iteration),
+            "replay_run_id": _json_sha256(run_identity) if run_identity else None,
             "replay": replay_buffer.checkpoint_state(),
             "champion_replay": champion_replay_buffer.checkpoint_state(),
             "search_control_archive": (
@@ -1795,7 +1956,7 @@ def _restore_rl_replay_sidecar(
     replay_buffer,
     champion_replay_buffer,
     search_control_archive=None,
-    max_iteration_lag=_REPLAY_SIDECAR_INTERVAL,
+    max_iteration_lag=_LEGACY_REPLAY_MAX_LAG,
 ):
     """Restore replay only when its sidecar belongs to this exact checkpoint."""
     filename = checkpoint_payload.get("replay_state_file")
@@ -1810,6 +1971,13 @@ def _restore_rl_replay_sidecar(
     payload = torch.load(sidecar_path, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict) or int(payload.get("format_version", 0) or 0) != 1:
         return False, "unsupported replay sidecar format"
+    # Version numbers are local to the originating run. Compare against the
+    # saved parent, even when resume creates a new experiment identity.
+    run_id = payload.get("replay_run_id")
+    if run_id is not None:
+        parent = checkpoint_payload.get("mcts_candidate_archive_run_identity")
+        if not parent or _json_sha256(parent) != run_id:
+            return False, "replay sidecar belongs to a different training run"
     completed_iteration = int(payload.get("completed_iteration", -1) or -1)
     recorded_iteration = int(
         checkpoint_payload.get("replay_state_iteration", completed_iteration) or -1
@@ -1829,8 +1997,9 @@ def _restore_rl_replay_sidecar(
     champion_replay_buffer.load_checkpoint_state(payload.get("champion_replay"))
     if search_control_archive is not None and payload.get("search_control_archive"):
         archive_state = payload["search_control_archive"]
-        replay_buffer.restore_archive_history(archive_state.get("entries") or ())
-        search_control_archive.load_state_dict(archive_state)
+        search_control_archive.load_state_dict(
+            archive_state, restore_history=replay_buffer.restore_archive_history,
+        )
     detail = str(sidecar_path)
     if lag > 0:
         detail = f"{detail} (bounded lag: {lag} iteration(s))"
@@ -1916,6 +2085,28 @@ def _resolve_train_batch_size(replay_size, rl_cfg):
     return max(min_batch_size, min(max_batch_size, target_batch_size))
 
 
+def _training_pass_splits(pass_size, batch_size, champion_size, champion_fraction):
+    """Keep the draw and rehearsal budgets while avoiding a tiny final update."""
+    splits = []
+    for start in range(0, pass_size, batch_size):
+        count = min(batch_size, pass_size - start)
+        rehearsal = min(count - 1, round(count * champion_fraction), champion_size)
+        splits.append((count - rehearsal, rehearsal))
+
+    # Each mean loss gets a full AdamW step. Share a small remainder with
+    # the preceding batch, keeping earlier batches at the compiled size.
+    tail = pass_size % batch_size
+    if len(splits) >= 2 and 0 < 2 * tail < batch_size:
+        total = batch_size + tail
+        rehearsal = splits[-2][1] + splits[-1][1]
+        last = total // 2
+        last_rehearsal = rehearsal // 2
+        first_rehearsal = rehearsal - last_rehearsal
+        splits[-2] = (total - last - first_rehearsal, first_rehearsal)
+        splits[-1] = (last - last_rehearsal, last_rehearsal)
+    return splits
+
+
 def _plan_budgeted_training_batches(
     replay, champion, *, draws, batch_size, champion_fraction, seed,
     experimental=False, recent_window=8, category_fractions=(40 / 95, 30 / 95, 25 / 95),
@@ -1930,19 +2121,24 @@ def _plan_budgeted_training_batches(
     # fresh rows. Draw smaller disjoint rounds, then reshuffle between rounds.
     round_size = len(replay)
     if experimental:
-        round_size = min(round_size, max(batch_size, 2 * int(fresh_count or 1)))
+        # No replacement within a round. A fixed 2x round caps the
+        # current cohort at ~50% even when a higher quota was requested.
+        fresh = max(1, int(fresh_count or 1))
+        limit = 2 * fresh
+        if replay._allocate_quotas(limit, category_fractions)[0] > fresh:
+            limit = math.floor(fresh * sum(category_fractions) / category_fractions[0])
+        round_size = min(round_size, max(batch_size, limit))
         if round_size < len(replay):
             round_size -= round_size % batch_size
     pass_number = 0
+    pending = np.empty(0, dtype=np.int64)
     while draws > 0 and (not max_steps or len(plan) < max_steps):
         pass_size = min(draws, round_size)
         if max_steps:
             pass_size = min(pass_size, (max_steps - len(plan)) * batch_size)
-        splits = []
-        for start in range(0, pass_size, batch_size):
-            count = min(batch_size, pass_size - start)
-            rehearsal = min(count - 1, round(count * champion_fraction), len(champion))
-            splits.append((count - rehearsal, rehearsal))
+        splits = _training_pass_splits(
+            pass_size, batch_size, len(champion), champion_fraction,
+        )
         main_count = sum(count for count, _ in splits)
         pass_seed = seed + 97_409 * (pass_number + 1)
         if experimental:
@@ -1953,15 +2149,40 @@ def _plan_budgeted_training_batches(
             for name, count in replay.last_sample_selection_stats['category_selected_counts'].items():
                 categories[name] += count
         else:
-            indices = replay.select_game_balanced_indices(pass_size, seed=pass_seed)
+            # Champion slots consume the draw budget, not rows of the main
+            # permutation. Finish that permutation before repeating any row.
+            if pending.size >= main_count:
+                indices, pending = pending[:main_count], pending[main_count:]
+            else:
+                need = main_count - pending.size
+                order = replay.select_game_balanced_indices(
+                    len(replay) if pending.size else pass_size,
+                    seed=pass_seed,
+                )
+                if pending.size:
+                    # A batch straddling a shuffle must still be disjoint.
+                    offset = 0
+                    for count, _ in splits:
+                        if offset < pending.size < offset + count:
+                            prefix = offset + count - pending.size
+                            tail = pending[offset:]
+                            duplicates = np.flatnonzero(np.isin(order[:prefix], tail))
+                            if duplicates.size:
+                                swaps = prefix + np.flatnonzero(
+                                    ~np.isin(order[prefix:], tail)
+                                )[:duplicates.size]
+                                order[duplicates], order[swaps] = order[swaps], order[duplicates]
+                            break
+                        offset += count
+                indices = np.concatenate((pending, order[:need])) if pending.size else order[:need]
+                pending = order[need:]
             categories['game_balanced'] += main_count
-        expected = main_count if experimental else pass_size
-        if len(indices) != expected:
-            raise RuntimeError(f'Replay returned {len(indices)} positions for {expected} planned draws')
+        if len(indices) != main_count:
+            raise RuntimeError(f'Replay returned {len(indices)} positions for {main_count} planned draws')
         first = 0
         for count, rehearsal in splits:
             plan.append((indices[first:first + count], rehearsal))
-            first += count if experimental else count + rehearsal
+            first += count
         draws -= pass_size
         pass_number += 1
     categories['champion'] = sum(rehearsal for _, rehearsal in plan)
@@ -2181,6 +2402,7 @@ class RLEloCoordinator:
         self.rl_elo_config = dict(rl_cfg.get("stockfish_elo", {}) or {})
         self.checkpoint_targets = [Path(p) for p in list(checkpoint_targets or []) if p is not None]
         self._elo_priors = {}
+        self.elo_history = TrainingEloHistory()
         self._elo_prior_settings = {}
         self._load_checkpoint_elo_priors()
         self.enabled = bool(self.rl_elo_config.get("enabled", True))
@@ -2759,6 +2981,7 @@ class RLEloCoordinator:
             break
 
         elo_result = elo_result or {}
+        self.elo_history.record(model_iteration_num, elo_result)
         self._append_elo_event(
             iteration_num=iteration_num,
             model_iteration_num=model_iteration_num,
@@ -2911,6 +3134,21 @@ _EVAL_TIMING_STAGE_LABELS = (
     ('promotion_confirmation', 'independent holdout'),
     ('elo_eval', 'Stockfish Elo'),
 )
+
+
+def _format_holdout_transfer(groups):
+    """Make gains and regressions visible even when net top-1 barely changes."""
+    parts = []
+    for key, label in (
+        ('all', 'all'), ('corrections', 'corrections'), ('prior_agreement', 'prior agreement'),
+    ):
+        group = groups.get(key)
+        if group:
+            parts.append(
+                f"{label} ({group['rows']:,}) +{group['gained']}/-{group['lost']}"
+                + (" [top1 regression]" if group.get("regression_warning") else "")
+            )
+    return 'held-out top1 gained/lost | ' + ' | '.join(parts) if parts else 'n/a'
 
 
 def _format_iteration_stage_summary(stage_times):
@@ -3760,23 +3998,38 @@ def _run_paired_promotion_arena(
         eval_fixed_openings_max_plies=8,
     )
 
-    def evaluate_batch(offset, count):
-        return _evaluate_models_with_paired_scores(
-            model, champion, arena_config, device, count,
-            game_index_offset=offset, use_fixed_openings=True,
-            central_runtime=central_runtime, progress_desc='Paired promotion arena',
-        )
+    with tqdm(total=max_games, desc='Paired promotion arena', unit='game') as progress:
+        def evaluate_batch(offset, count):
+            unresolved_indices = []
 
-    eval_stats, decision = evaluate_paired_arena(
-        evaluate_batch=evaluate_batch,
-        population_size=population_size,
-        batch_games=batch_games, max_games=max_games, min_games=min(batch_games, max_games),
-        opening_count=len(roots),
-        null_score=float(arena_settings.get('arena_null_score', 0.50)),
-        alternative_score=float(arena_settings.get('arena_alternative_score', 0.55)),
-        alpha=float(arena_settings.get('arena_alpha', 0.05)),
-        beta=float(arena_settings.get('arena_beta', 0.10)),
-    )
+            def on_progress(completed, game_idx, wins, draws, losses, unresolved, *_):
+                if unresolved:
+                    unresolved_indices.append(game_idx)
+                progress.update(completed)
+
+            stats = _evaluate_models_with_paired_scores(
+                model, champion, arena_config, device, count,
+                game_index_offset=offset, use_fixed_openings=True,
+                central_runtime=central_runtime, progress_desc='Paired promotion arena',
+                progress_callback=on_progress, show_progress=False,
+            )
+            stats['unresolved_indices'] = unresolved_indices
+            return stats
+
+        eval_stats, decision = evaluate_paired_arena(
+            evaluate_batch=evaluate_batch,
+            population_size=population_size,
+            batch_games=batch_games, max_games=max_games, min_games=min(batch_games, max_games),
+            batches_per_dispatch=2 if central_runtime is not None else 1,
+            opening_count=len(roots),
+            null_score=float(arena_settings.get('arena_null_score', 0.50)),
+            alternative_score=float(arena_settings.get('arena_alternative_score', 0.55)),
+            alpha=float(arena_settings.get('arena_alpha', 0.05)),
+            beta=float(arena_settings.get('arena_beta', 0.10)),
+        )
+        if decision['status'] in {'accept', 'reject', 'inconclusive'}:
+            progress.total = progress.n
+            progress.set_postfix_str(f"{decision['status']}, {decision['games']} scored")
     decision.update(
         simulations=int(simulations), reservation_token=reservation['token'],
         bank_identity=reservation['bank_identity'],
@@ -3835,7 +4088,10 @@ def _measure_replay_policy_gaps(replay, indices, model, config, device, deadline
     return np.asarray(gaps, dtype=np.float32)
 
 
-def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *, selfplay_seconds=None):
+def _run_selective_reanalyse(
+    replay_buffer, model, config, device, iteration, *, selfplay_seconds=None, refreshed_indices=None,
+    target_version=-1,
+):
     """Refresh a small stale replay cohort with deterministic current-model MCTS."""
     rl_cfg = config.get('reinforcement_learning', {})
     if not bool(rl_cfg.get('replay_reanalyse_enabled', True)):
@@ -3906,7 +4162,7 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
     max_simulations = int(rl_cfg.get('replay_reanalyse_max_simulations', 384))
     if max_simulations < minimum_simulations:
         raise ValueError('reanalyse_max_simulations must cover reanalyse_simulations')
-    batch_size = max(1, int(rl_cfg.get('replay_reanalyse_batch_positions', 16)))
+    batch_size = max(1, int(rl_cfg.get('replay_reanalyse_batch_positions', 96)))
     mcts_rl_cfg = dict(rl_cfg)
     mcts_rl_cfg.update({
         'mcts_simulations': minimum_simulations,
@@ -3921,25 +4177,42 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
     model.eval()
     updated = skipped = corrections = 0
     changed_targets = q_comparisons = skipped_weaker = 0
+    correction_checks = []
     q_change_sum = 0.0
     attempted = 0
     reanalysis_effective_simulations = []
     policy_target_sample_count = 0
     policy_target_challenge_delta_intervention_count = 0
-    last_chunk_seconds = 0.0
+    seconds_per_position = 0.0
     stopped_for_budget = False
     try:
         positions = replay_buffer.hard_positions_for_indices(indices)
-        for start in range(0, len(positions), batch_size):
+        start = 0
+        while start < len(positions):
             chunk_started = time.perf_counter()
-            if deadline is not None and chunk_started + last_chunk_seconds >= deadline:
-                stopped_for_budget = True
-                break
-            chunk_indices = indices[start:start + batch_size]
+            count = min(batch_size, len(positions) - start)
+            if deadline is not None:
+                # Probe throughput with a small first chunk. On the final
+                # chunk leave room for fixed search overhead on fewer roots.
+                remaining = deadline - chunk_started
+                if seconds_per_position > 0:
+                    affordable = int(remaining / seconds_per_position)
+                    if affordable < count:
+                        affordable = int(0.8 * affordable)
+                        count = affordable if affordable >= min(16, count) else 0
+                else:
+                    count = min(count, 16)
+                if remaining <= 0 or count <= 0:
+                    stopped_for_budget = True
+                    break
+            stop = start + count
+            chunk_indices = indices[start:stop]
+            chunk_positions = positions[start:stop]
+            start = stop
             states = []
             boards = []
             valid_indices = []
-            for replay_idx, payload in zip(chunk_indices.tolist(), positions[start:start + batch_size]):
+            for replay_idx, payload in zip(chunk_indices.tolist(), chunk_positions):
                 try:
                     board = chess.new_board(payload['fen'])
                     previous_effort = _reanalysis_simulation_budget(payload, 1)
@@ -3961,7 +4234,8 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
                             skipped += 1
                             continue
                         if any(
-                            count is not None and int(count) not in (0, 1, 2)
+                            (count is None and replay_buffer.repetition_plane_mode == 'exact')
+                            or (count is not None and int(count) not in (0, 1, 2))
                             for count in history_repetition_counts
                         ):
                             skipped += 1
@@ -3970,6 +4244,7 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
                             history_fens,
                             board,
                             int(repetition_count),
+                            history_repetition_counts=history_repetition_counts,
                         )
                         if root_position_counts is None:
                             skipped += 1
@@ -4015,17 +4290,27 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
                 num_simulations=minimum_simulations,
                 add_root_noise=False,
                 return_search_metadata=True,
+                include_move_scores=False,
                 simulation_deadline=deadline,
             )
+            # Each key is searched exactly once. Keep only the materialized
+            # results, not a forest spanning every chunk of this iteration.
+            for state in states:
+                mcts.release_native_tree(state['_native_tree_key'])
+            states.clear()
             policy_targets = []
             metadata_rows = []
             accepted_metrics = {}
             completed_indices = []
             for row, board, visits, metadata in zip(valid_indices, boards, visits_list, metadata_list):
                 metadata = dict(metadata or {})
-                effective_simulations = metadata.get('simulations_used')
+                effective_simulations = completed_search_count(
+                    metadata.get('simulations_used'), metadata.get('fresh_simulations_used'),
+                    metadata.get('inherited_visit_credit'),
+                )
+                metadata['simulations_used'] = effective_simulations
                 if (
-                    not _is_nonnegative_int(effective_simulations)
+                    effective_simulations is None
                     or (
                         not metadata.get('policy_target_proven', False)
                         and effective_simulations < int(metadata.get('simulation_budget', minimum_simulations))
@@ -4036,7 +4321,8 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
                 completed_indices.append(row)
                 probability_target = metadata.get('policy_target_probs_override')
                 target = probability_target if isinstance(probability_target, dict) and probability_target else visits
-                policy_targets.append(_build_sparse_policy_target_from_visits(target, board))
+                indices_target, probabilities, _ = mcts.replay_policy_target(target, board)
+                policy_targets.append((indices_target, probabilities))
                 changed_top, q_delta = _search_correction_metadata(metadata)
                 accepted_metrics[row] = (
                     int(effective_simulations),
@@ -4061,6 +4347,7 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
                 policy_targets,
                 metadata_rows,
                 target_iteration=int(iteration),
+                target_version=target_version,
                 policy_budget_weighting_enabled=bool(
                     rl_cfg.get('self_play_teacher_policy_budget_weighting_enabled', False)
                 ),
@@ -4071,11 +4358,15 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
                 min_budget_ratio=float(
                     rl_cfg.get('self_play_teacher_policy_min_budget_ratio', 0.60)
                 ),
+                min_q_budget_ratio=rl_cfg.get('self_play_teacher_q_min_budget_ratio'),
                 require_higher_effort=measured,
             )
             updated += batch_updated
             skipped += len(completed_indices) - batch_updated
             applied = replay_buffer.last_reanalysis_apply_stats
+            if refreshed_indices is not None:
+                refreshed_indices.update(applied['accepted_indices'])
+            correction_checks.extend(applied['correction_checks'])
             skipped_weaker += applied['skipped_weaker_target']
             changed_targets += applied['changed_targets']
             q_change_sum += applied['root_q_abs_change_sum']
@@ -4086,13 +4377,23 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
                 policy_target_sample_count += 1
                 policy_target_challenge_delta_intervention_count += intervention
                 corrections += correction
-            last_chunk_seconds = time.perf_counter() - chunk_started
+            seconds_per_position = (time.perf_counter() - chunk_started) / len(valid_indices)
     finally:
         model.train(modes[0][1])
         for module, training in modes[1:]:
             module.training = training
+    correction_stability = {}
+    for same_move, label in ((True, 'confirmed'), (False, 'changed')):
+        changes = [drift for same, drift in correction_checks if same == same_move]
+        measured_changes = [drift for drift in changes if drift is not None]
+        correction_stability[label] = {
+            'rows': len(changes),
+            'q_comparisons': len(measured_changes),
+            'mean_abs_q_change': float(np.mean(measured_changes)) if measured_changes else None,
+        }
     return {
         'selected': int(indices.size), 'updated': int(updated), 'skipped': int(skipped),
+        'correction_stability_before_filter': correction_stability,
         'corrections': int(corrections), 'simulations': minimum_simulations,
         'policy_target_sample_count': int(policy_target_sample_count),
         'policy_target_challenge_delta_intervention_count': int(
@@ -4113,7 +4414,9 @@ def _run_selective_reanalyse(replay_buffer, model, config, device, iteration, *,
     }
 
 
-def _exact_reanalysis_position_counts(history_fens, board, stored_root_repetition_count):
+def _exact_reanalysis_position_counts(
+    history_fens, board, stored_root_repetition_count, *, history_repetition_counts=None,
+):
     """Build exact MCTS repetition context only when the recent suffix is complete.
 
     FENs carry a halfmove clock, not the full move stack. For a root with clock
@@ -4135,20 +4438,18 @@ def _exact_reanalysis_position_counts(history_fens, board, stored_root_repetitio
 
     context_boards = suffix_boards + [board]
     for previous, current in zip(context_boards, context_boards[1:]):
-        expected_fullmove = int(previous.fullmove_number) + int(
-            previous.turn == chess.BLACK
-        )
-        if (
-            current.turn == previous.turn
-            or int(current.fullmove_number) != expected_fullmove
-            or int(current.halfmove_clock)
-            not in (0, int(previous.halfmove_clock) + 1)
-        ):
+        if not chess.is_legal_successor(previous, current):
             return None
 
     position_counts = {}
-    for context_board in context_boards:
+    if history_repetition_counts is not None and len(history_repetition_counts) != len(history_fens):
+        return None
+    for offset, context_board in enumerate(context_boards):
         key = _reanalysis_position_key(context_board)
+        if history_repetition_counts is not None and offset < halfmove_clock:
+            stored = history_repetition_counts[offset - halfmove_clock]
+            if stored != min(2, position_counts.get(key, 0)):
+                return None
         position_counts[key] = int(position_counts.get(key, 0)) + 1
     expected_prior_occurrences = int(position_counts[_reanalysis_position_key(board)]) - 1
     if min(2, expected_prior_occurrences) != int(stored_root_repetition_count):
@@ -4223,6 +4524,58 @@ def _resolve_selfplay_worker_plan(config, num_games):
     }
 
 
+def _accept_stream_chunk(job_ids, game_lengths, jobs, completed, packed=None):
+    """Validate identities before any rows or counters are committed."""
+    if len(job_ids) != len(game_lengths):
+        raise RuntimeError(
+            "self-play stream payload has no exact game identity: "
+            f"{len(job_ids)} ids for {len(game_lengths)} games"
+        )
+    if not job_ids and packed is None:
+        return True  # Final worker telemetry, with no games attached.
+    ids = set(job_ids)
+    if len(ids) != len(job_ids):
+        raise RuntimeError("self-play stream payload repeats a game ID")
+    unknown = [job_id for job_id in ids if job_id not in jobs]
+    if unknown:
+        raise RuntimeError(f"Unknown self-play game IDs: {sorted(unknown)[:8]}")
+    duplicates = completed.intersection(ids)
+    if duplicates and len(duplicates) != len(ids):
+        raise RuntimeError(
+            "self-play recovery produced a partially duplicated chunk: "
+            f"{sorted(duplicates)[:8]}"
+        )
+    if duplicates:
+        return False
+    # A completed game may legitimately contribute no rows. Every row that
+    # does arrive must belong to a game in this chunk, including on retries.
+    if packed is not None:
+        count = int(packed.get('num_positions', 0))
+        if count <= 0 or any(
+            packed.get(key) is None or len(packed[key]) != count
+            for key in ('boards', 'policy_indices', 'policy_values', 'policy_lengths', 'values')
+        ):
+            raise RuntimeError("Incomplete self-play replay batch")
+        row_ids = np.asarray(packed.get('game_ids'))
+        if (
+            row_ids.shape != (count,)
+            or row_ids.dtype.kind not in 'iu'
+            or not ids.issuperset(row_ids.tolist())
+        ):
+            raise RuntimeError("Self-play replay rows do not match their game IDs")
+    return True
+
+
+def _recovery_game_jobs(jobs, assigned_ids, task_id):
+    """Give each restarted worker a closed list independent of the old FIFO."""
+    task_id = str(task_id)
+    batch = [{**jobs[job_id], 'task_id': task_id} for job_id in assigned_ids]
+    # A worker can crash after consuming its end marker but before sending
+    # its last chunk. Never wait for another marker or draw unassigned jobs.
+    batch.append({'cmd': 'end_game_stream', 'task_id': task_id})
+    return batch
+
+
 def play_games_parallel_mcts(
     model,
     config,
@@ -4294,6 +4647,7 @@ def play_games_parallel_mcts(
     queue_total_positions = 0
     queue_game_lengths = []
     queue_total_dropped_positions = 0
+    queue_total_history_invalid_dropped_positions = 0
     queue_total_truncated_games = 0
     queue_total_truncated_policy_positions = 0
     queue_total_claimable_draw_ended_games = 0
@@ -4482,15 +4836,23 @@ def play_games_parallel_mcts(
             if not use_queue_transport:
                 torch.save(model_state_cpu, model_state_path)
 
-            def _selfplay_runtime_overrides():
+            def _selfplay_runtime_overrides(recovery_attempt=0):
+                task_seed = (
+                    int(config.get('seed', 490050))
+                    + int(rl_cfg.get('current_iteration', 1) or 1) * 1_000_003
+                )
+                if recovery_attempt:
+                    # The restarted rank may already have contributed games.
+                    # Reusing its initial RNG stream would replay the same
+                    # opening/noise sequence under different game IDs.
+                    task_seed = int(np.random.SeedSequence(
+                        [task_seed, recovery_attempt]
+                    ).generate_state(1)[0])
                 return {
                     'mcts_temperature': rl_cfg.get('mcts_temperature'),
                     'mcts_temperature_threshold': rl_cfg.get('mcts_temperature_threshold'),
                     'self_play_compact_board_transport': compact_board_transport,
-                    'self_play_task_seed': (
-                        int(config.get('seed', 490050))
-                        + int(rl_cfg.get('current_iteration', 1) or 1) * 1_000_003
-                    ),
+                    'self_play_task_seed': task_seed,
                 }
 
             stream_job_by_id = {}
@@ -4688,22 +5050,11 @@ def play_games_parallel_mcts(
                                     int(value)
                                     for value in list(message.get('game_job_ids', []) or [])
                                 ]
-                                if global_game_stream_enabled and chunk_lengths:
-                                    if len(chunk_job_ids) != len(chunk_lengths):
-                                        raise RuntimeError(
-                                            "self-play stream payload has no exact game identity: "
-                                            f"{len(chunk_job_ids)} ids for {len(chunk_lengths)} games"
-                                        )
-                                    duplicate_ids = completed_stream_job_ids.intersection(
-                                        chunk_job_ids
-                                    )
-                                    if duplicate_ids:
-                                        if len(duplicate_ids) == len(chunk_job_ids):
-                                            continue
-                                        raise RuntimeError(
-                                            "self-play recovery produced a partially duplicated chunk: "
-                                            f"{sorted(duplicate_ids)[:8]}"
-                                        )
+                                if global_game_stream_enabled and not _accept_stream_chunk(
+                                    chunk_job_ids, chunk_lengths, stream_job_by_id,
+                                    completed_stream_job_ids, packed,
+                                ):
+                                    continue
                                 chunk_stats = message.get('stats', {}) or {}
                                 if packed is not None:
                                     boards = packed.get('boards')
@@ -4785,6 +5136,8 @@ def play_games_parallel_mcts(
                                             reply_action_indices=reply_action_indices,
                                             reply_targets=reply_targets,
                                             policy_target_proven=packed.get('policy_target_proven'),
+                                            actor_top_indices=packed.get('actor_top_indices'),
+                                            actor_top_probs=packed.get('actor_top_probs'),
                                         )
                                     queue_total_positions += chunk_positions
                                     if values is not None:
@@ -4796,6 +5149,9 @@ def play_games_parallel_mcts(
                                 queue_game_lengths.extend(chunk_lengths)
                                 completed_stream_job_ids.update(chunk_job_ids)
                                 queue_total_dropped_positions += int(chunk_stats.get('dropped_positions', 0))
+                                queue_total_history_invalid_dropped_positions += int(
+                                    chunk_stats.get('history_invalid_dropped_positions', 0)
+                                )
                                 queue_total_truncated_games += int(chunk_stats.get('truncated_games', 0))
                                 queue_total_truncated_policy_positions += int(
                                     chunk_stats.get('truncated_policy_positions', 0)
@@ -4922,12 +5278,15 @@ def play_games_parallel_mcts(
                                 missing_ids = sorted(
                                     set(stream_job_by_id).difference(completed_stream_job_ids)
                                 )
+                                # A worker may have sent all game chunks but
+                                # lost its final search/profile summary. Count
+                                # that restart even when no games need replay.
+                                stream_recovery_attempts += 1
                                 if not missing_ids:
                                     for recovery_rank in sorted(crashed_stream_workers):
                                         selfplay_pool.restart_worker(recovery_rank)
                                     crashed_stream_workers.clear()
                                     continue
-                                stream_recovery_attempts += 1
                                 if stream_recovery_attempts > 2:
                                     raise RuntimeError(
                                         "Persistent self-play recovery failed twice; "
@@ -4952,20 +5311,18 @@ def play_games_parallel_mcts(
                                     selfplay_pool.restart_worker(recovery_rank)
                                     if count <= 0:
                                         continue
-                                    recovery_jobs = [
-                                        {
-                                            **stream_job_by_id[job_id],
-                                            'task_id': str(task_id),
-                                        }
-                                        for job_id in assigned_ids
-                                    ]
+                                    recovery_jobs = _recovery_game_jobs(
+                                        stream_job_by_id, assigned_ids, task_id
+                                    )
                                     result_file, progress_file = selfplay_pool.dispatch_task(
                                         rank=int(recovery_rank),
                                         task_id=task_id,
                                         model_state_path=model_state_path,
                                         model_state=model_state_cpu,
                                         temperature=rl_cfg.get('mcts_temperature'),
-                                        runtime_overrides=_selfplay_runtime_overrides(),
+                                        runtime_overrides=_selfplay_runtime_overrides(
+                                            recovery_attempt=stream_recovery_attempts
+                                        ),
                                         num_games=0,
                                         stream_results_to_queue=True,
                                         hard_start_positions=[],
@@ -5014,9 +5371,19 @@ def play_games_parallel_mcts(
                             interrupted = True
                             print("\r\nCtrl+C detected in self-play worker. Stopping workers...")
                             raise RLTrainingInterrupted("self-play")
-                if pending:
+                # Persistent workers already block on result_queue.get().
+                # A second delay here holds up workers waiting to send data.
+                if pending and not use_persistent_pool:
                     time.sleep(0.05)
 
+            if (
+                global_game_stream_enabled
+                and len(completed_stream_job_ids) != len(stream_job_by_id)
+            ):
+                missing = sorted(set(stream_job_by_id).difference(completed_stream_job_ids))
+                raise RuntimeError(
+                    f"Self-play stream ended with {len(missing)} missing games: {missing[:8]}"
+                )
             games_bar.n = num_games
             games_bar.refresh()
         finally:
@@ -5057,6 +5424,9 @@ def play_games_parallel_mcts(
     total_positions = queue_total_positions if use_queue_transport else 0
     game_lengths = list(queue_game_lengths) if use_queue_transport else []
     total_dropped_positions = queue_total_dropped_positions if use_queue_transport else 0
+    total_history_invalid_dropped_positions = (
+        queue_total_history_invalid_dropped_positions if use_queue_transport else 0
+    )
     total_truncated_games = queue_total_truncated_games if use_queue_transport else 0
     total_truncated_policy_positions = (
         queue_total_truncated_policy_positions if use_queue_transport else 0
@@ -5192,6 +5562,9 @@ def play_games_parallel_mcts(
                                 all_positions.extend(positions)
                             game_lengths.extend(lengths)
                             total_dropped_positions += int((stats or {}).get('dropped_positions', 0))
+                            total_history_invalid_dropped_positions += int(
+                                (stats or {}).get('history_invalid_dropped_positions', 0)
+                            )
                             total_truncated_games += int((stats or {}).get('truncated_games', 0))
                             total_truncated_policy_positions += int(
                                 (stats or {}).get('truncated_policy_positions', 0)
@@ -5491,6 +5864,9 @@ def play_games_parallel_mcts(
         'decisive_avg_length': float(decisive_avg_length),
         'curriculum_dropped_positions': int(total_curriculum_dropped_positions),
         'cap_dropped_positions': int(total_cap_dropped_positions),
+        'history_invalid_dropped_positions': int(
+            total_history_invalid_dropped_positions
+        ),
         'teacher_cap_selected_policy_kld_mean': (
             total_teacher_cap_selected_kld_sum / total_teacher_cap_selected_kld_count
             if total_teacher_cap_selected_kld_count > 0 else None
@@ -5827,24 +6203,6 @@ def _should_pause_after_iteration(completed_iteration, total_iterations, pause_a
     )
 
 
-def _should_save_replay_sidecar_for_iteration(
-    completed_iteration,
-    total_iterations,
-    pause_after_iteration=None,
-):
-    """Keep periodic sidecars and force one at an explicitly requested pause."""
-    completed_iteration = int(completed_iteration)
-    return bool(
-        completed_iteration == 1
-        or completed_iteration % _REPLAY_SIDECAR_INTERVAL == 0
-        or completed_iteration == int(total_iterations)
-        or (
-            pause_after_iteration is not None
-            and completed_iteration == int(pause_after_iteration)
-        )
-    )
-
-
 def _parse_cli_args(argv=None):
     parser = argparse.ArgumentParser(description="Train the chess RL learner.")
     parser.add_argument(
@@ -5863,6 +6221,11 @@ def _parse_cli_args(argv=None):
         ),
     )
     initialization = parser.add_mutually_exclusive_group()
+    initialization.add_argument(
+        "--menu",
+        action="store_true",
+        help="Choose the startup mode and checkpoint even on the first launch.",
+    )
     initialization.add_argument(
         "--fresh-canonical-il",
         action="store_true",
@@ -6024,11 +6387,13 @@ def main(argv=None):
                 legacy,
                 models_dir / "IL" / "nested_cnn_v10" / "v10" / "best.pt",
             )
-        return (
-            alias,
-            models_dir / "best_model_v9_il.pt",
-            models_dir / "IL" / "v9.9b_best.pt",
-        )
+        if architecture == "se_cnn_v9":
+            return (
+                alias,
+                models_dir / "best_model_v9_il.pt",
+                models_dir / "IL" / "v9.9b_best.pt",
+            )
+        return (alias,)
 
     if args.architecture:
         default_architecture_id = args.architecture
@@ -6036,10 +6401,10 @@ def main(argv=None):
         default_architecture_id = next(
             (
                 architecture
-                for architecture in ("nested_cnn_v10", "se_cnn_v9")
+                for architecture in dict.fromkeys((DEFAULT_ARCHITECTURE_ID, *MODEL_REGISTRY))
                 if any(path.is_file() for path in _il_candidates_for(architecture))
             ),
-            "se_cnn_v9",
+            DEFAULT_ARCHITECTURE_ID,
         )
 
     def _initial_il_checkpoint(architecture):
@@ -6076,10 +6441,37 @@ def main(argv=None):
         path for path in models_dir.glob("best_model*rl*.pt")
         if path.is_file() and path != configured_best_model_rl_path
     )
-    if args.fresh_canonical_il:
+    # Shared log and model directories also contain older runs. Only the
+    # selected architecture's current run should trigger the startup menu.
+    default_launch = (
+        fresh_il_start_recommended
+        and not args.menu
+        and not args.fresh_canonical_il
+        and resume_checkpoint_path is None
+        and args.config is None
+    )
+    existing_run = False
+    if default_launch:
+        if not rl_init_checkpoint_path.is_file():
+            raise FileNotFoundError(
+                f"Default RL training requires an IL checkpoint for {default_architecture_id}. "
+                "Use --menu to select a different initialization."
+            )
+        run_dir, _, _ = versioned_checkpoint_paths(
+            architecture_scoped_directory(rl_root, default_architecture_id),
+            rl_version,
+            family="RL",
+        )
+        run_alias = model_alias_file(
+            configured_best_model_rl_path, default_architecture_id, "rl", rl_version=rl_version
+        )
+        existing_run = run_alias.exists() or (run_dir.exists() and any(run_dir.iterdir()))
+    first_launch = default_launch and not existing_run
+    if args.fresh_canonical_il or first_launch:
         forced_startup_plan = {
             "start_mode": "new",
             "new_init_mode": "default",
+            "available_checkpoints": [],
         }
     elif resume_checkpoint_path is not None:
         forced_startup_plan = {
@@ -6097,11 +6489,9 @@ def main(argv=None):
         best_model_rl_path=configured_best_model_rl_path,
         rl_dir=rl_root,
         default_new_checkpoint=rl_init_checkpoint_path,
-        prefer_fresh_il=fresh_il_start_recommended,
+        existing_run=existing_run,
         initial_plan=forced_startup_plan,
         fallback_best_paths=fallback_rl_paths,
-        preferred_rl_version=rl_version,
-        preferred_architecture_id=args.architecture,
     )
 
     selected_checkpoint_path = startup_choice.get("selected_checkpoint")
@@ -6117,6 +6507,11 @@ def main(argv=None):
     else:
         selected_architecture_id = default_architecture_id
 
+    if first_launch and selected_architecture_id != default_architecture_id:
+        raise ValueError(
+            f"Expected {default_architecture_id} IL weights in {selected_checkpoint_path}, "
+            f"got {selected_architecture_id}."
+        )
     if args.architecture and selected_architecture_id != args.architecture:
         raise ValueError(
             f"Selected checkpoint architecture {selected_architecture_id!r} does not "
@@ -6129,8 +6524,8 @@ def main(argv=None):
             f"checkpoint, but none was found for {selected_architecture_id}."
         )
 
-    # The menu may start with V9 and select a V10 checkpoint. Resolve RL only
-    # now: normalized bootstrap defaults would overwrite profile-specific search.
+    # RL settings are shared. Input encoding, heads and parameter shapes must
+    # still be resolved from the selected checkpoint before model creation.
     config = load_project_config(
         architecture_id=selected_architecture_id,
         config_path=config_path,
@@ -6143,6 +6538,8 @@ def main(argv=None):
         rl_cfg.get('optimizer', 'adamw')
     )
     rl_cfg['optimizer'] = rl_optimizer_name
+    if rl_optimizer_name == 'normuon':
+        rl_cfg['normuon_axis'] = normalize_normuon_axis(rl_cfg.get('normuon_axis'))
     pause_after_iteration = _validate_pause_after_iteration(
         args.pause_after_iteration,
         rl_cfg.get('iterations', 0),
@@ -6297,11 +6694,10 @@ def main(argv=None):
         and startup_choice.get("new_init_mode", "default") == "default"
         and selected_checkpoint_path is None
     ):
-        if architecture_id == "nested_cnn_v10":
-            raise FileNotFoundError(
-                "A fresh nested_cnn_v10 RL run requires its own IL checkpoint. "
-                "Train V10 IL first or choose SCRATCH explicitly."
-            )
+        raise FileNotFoundError(
+            f"A fresh {architecture_id} RL run requires its own IL checkpoint. "
+            "Train IL first or choose SCRATCH explicitly."
+        )
 
     models_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -6387,8 +6783,6 @@ def main(argv=None):
         default_new_checkpoint=rl_init_checkpoint_path,
         initial_plan=startup_choice,
         fallback_best_paths=(legacy_best_model_rl_path,),
-        preferred_rl_version=rl_version,
-        preferred_architecture_id=architecture_id,
     )
     startup_choice.pop("selected_checkpoint_data", None)
     selected_checkpoint_data = None
@@ -6448,24 +6842,11 @@ def main(argv=None):
         logger=logger,
         checkpoint_targets=[best_model_rl_path, version_best_model_path],
     )
-    rl_optimizer_groups, _rl_optimizer_summary = _build_rl_optimizer_param_groups(
-        model,
-        config['reinforcement_learning'],
-        config['reinforcement_learning']['learning_rate'],
+    optimizer = _build_rl_optimizer(
+        model, config['reinforcement_learning'], fused=bool(torch.cuda.is_available()),
     )
-    rl_optimizer_name = normalize_optimizer_name(
-        config['reinforcement_learning'].get('optimizer', 'adamw')
-    )
-    config['reinforcement_learning']['optimizer'] = rl_optimizer_name
-    optimizer = build_chess_optimizer(
-        model,
-        rl_optimizer_groups,
-        optimizer_name=rl_optimizer_name,
-        lr=config['reinforcement_learning']['learning_rate'],
-        weight_decay=config['reinforcement_learning'].get('weight_decay', 0.01),
-        fused=bool(torch.cuda.is_available()),
-    )
-    print(f"RL optimizer: {rl_optimizer_name.upper()}")
+    axis = f" ({optimizer.normuon_axis})" if rl_optimizer_name == 'normuon' else ""
+    print(f"RL optimizer: {rl_optimizer_name.upper()}{axis}")
 
     scaler = torch.amp.GradScaler('cuda', enabled=use_amp)
 
@@ -6512,7 +6893,7 @@ def main(argv=None):
     selected_checkpoint_path = startup_state.get("selected_checkpoint")
     if fresh_il_start_recommended and not controlled_new_init:
         print(
-            "RL53 note: the recommended fresh canonical-IL start was explicitly "
+            "The recommended fresh canonical-IL start was explicitly "
             f"overridden by menu choice ({start_mode}/{new_init_mode})."
         )
     if start_mode == "resume" and selected_checkpoint_path is not None:
@@ -6890,6 +7271,7 @@ def main(argv=None):
         confirmation_ledger_status = promotion_holdout_root_status(
             reserved_indices=confirmation_reserved_indices,
             preferred_start_index=confirmation_suite_offset,
+            paired_config=config,
         )
         confirmation_remaining = int(confirmation_ledger_status['remaining_roots'])
         required_capacity = arena_max_games // 2
@@ -6951,6 +7333,10 @@ def main(argv=None):
         getattr(model, 'input_encoder_id', None)
         or config.get('model', {}).get('input_encoder_id', 'planes_history_v1')
     )
+    repetition_plane_mode = _resolve_repetition_plane_mode(
+        model_spec=getattr(model, 'model_spec', None),
+        model_config=config.get('model', {}),
+    )
     replay_buffer = ReplayBuffer(
         config['reinforcement_learning']['replay_buffer_size'],
         max_policy_targets=replay_max_policy_targets,
@@ -6958,6 +7344,7 @@ def main(argv=None):
         compact_boards=True,
         compact_board_codec=compact_board_codec,
         store_hard_positions=store_hard_positions,
+        repetition_plane_mode=repetition_plane_mode,
     )
     holdout_replay_buffer = ReplayBuffer(
         _RL_HOLDOUT_MAX_POSITIONS,
@@ -6966,6 +7353,7 @@ def main(argv=None):
         compact_boards=True,
         compact_board_codec=compact_board_codec,
         store_hard_positions=False,
+        repetition_plane_mode=repetition_plane_mode,
     )
     champion_replay_fraction = max(
         0.0,
@@ -6978,6 +7366,7 @@ def main(argv=None):
         compact_boards=True,
         compact_board_codec=compact_board_codec,
         store_hard_positions=False,
+        repetition_plane_mode=repetition_plane_mode,
     )
     configured_search_control_capacity = max(
         1, int(rl_cfg.get('search_control_archive_capacity', 800))
@@ -7004,9 +7393,6 @@ def main(argv=None):
         rank_alpha=float(rl_cfg.get('search_control_rank_alpha', 0.50)),
         ema_alpha=float(rl_cfg.get('search_control_ema_alpha', 0.50)),
     )
-    replay_sidecar_iteration = resume_runtime_payload.get("replay_state_iteration")
-    if replay_sidecar_iteration is not None:
-        replay_sidecar_iteration = int(replay_sidecar_iteration)
     replay_sidecar_filename = (
         resume_runtime_payload.get("replay_state_file")
         if start_mode == "resume"
@@ -7017,7 +7403,6 @@ def main(argv=None):
         if start_mode == "resume"
         else None
     )
-    replay_sidecar_migration_pending = False
     replay_resume_restored = False
     if start_mode == "resume" and selected_checkpoint_path is not None:
         replay_resume_restored, replay_resume_detail = _restore_rl_replay_sidecar(
@@ -7029,6 +7414,11 @@ def main(argv=None):
             search_control_archive=search_control_archive,
         )
         if replay_resume_restored:
+            if replay_buffer.current_iteration < start_iteration:
+                print(
+                    f"WARNING: legacy replay ends at iteration {replay_buffer.current_iteration}, "
+                    f"learner at {start_iteration}. Intervening self-play is absent from replay."
+                )
             print(
                 "Replay resume restored: "
                 f"rolling={replay_buffer.size}/{replay_buffer.max_size}, "
@@ -7054,8 +7444,6 @@ def main(argv=None):
             # sidecars are siblings of latest.pt.
             replay_sidecar_filename = None
             previous_replay_sidecar_filename = None
-            replay_sidecar_iteration = None
-            replay_sidecar_migration_pending = True
     replay_capacity_round_to = max(1, int(rl_cfg.get('replay_buffer_capacity_round_to', 256)))
     replay_buffer_min_size = max(1, int(rl_cfg.get('replay_buffer_min_size', replay_buffer.max_size)))
     replay_buffer_ema_alpha = max(
@@ -7074,7 +7462,7 @@ def main(argv=None):
     warmup_pct = max(0.0, min(1.0, warmup_pct))
     min_lr_ratio = max(0.0, min(1.0, min_lr_ratio))
     warmup_iters = _resolve_rl_warmup_iterations(total_iterations, warmup_pct)
-    def _compute_lr(iter_idx):
+    def _compute_lr(iter_idx, *, value_warmup):
         return _compute_rl_learning_rate(
             iter_idx,
             use_schedule=use_lr_schedule,
@@ -7082,6 +7470,9 @@ def main(argv=None):
             warmup_iters=warmup_iters,
             min_lr_ratio=min_lr_ratio,
             total_iterations=total_iterations,
+            value_warmup_min_lr_ratio=(
+                float(rl_cfg.get('value_warmup_min_lr_ratio', 0.0)) if value_warmup else 0.0
+            ),
         )
 
     def _compute_value_loss_weight(iter_idx):
@@ -7160,6 +7551,7 @@ def main(argv=None):
     anchor_eval_games += anchor_eval_games % 2
     historical_eval_games = max(4, int(rl_cfg.get('historical_eval_games', 32)))
     historical_eval_games += historical_eval_games % 2
+    historical_learner = resume_runtime_payload.pop('historical_learner', None) if start_mode == 'resume' else None
     no_mcts_eval_enabled = bool(rl_cfg.get('eval_no_mcts_enabled', True))
     no_mcts_eval_every = max(1, int(rl_cfg.get('eval_no_mcts_every', 4)))
     no_mcts_eval_games = max(1, int(rl_cfg.get('eval_no_mcts_games', 30)))
@@ -7242,6 +7634,9 @@ def main(argv=None):
             print("Resume RNG unavailable; stochastic streams continue from startup state.")
     # Runtime metadata has been restored; release the old checkpoint snapshots
     # before the first full self-play iteration.
+    value_warmup_iterations = _resolve_value_head_warmup(
+        startup_state, rl_cfg, resume_runtime_payload,
+    )
     resume_runtime_payload.clear()
 
     persistent_eval_runtime = None
@@ -7286,7 +7681,7 @@ def main(argv=None):
                 iteration_stage_times[stage_key] = float(iteration_stage_times.get(stage_key, 0.0)) + (now - iteration_stage_start)
                 iteration_stage_start = now
 
-            def _evaluate_correction_audit(batch):
+            def _evaluate_correction_audit(batch, *, collect_wdl_calibration=False):
                 if batch is None:
                     return None
                 try:
@@ -7297,6 +7692,7 @@ def main(argv=None):
                         use_amp=use_amp,
                         use_bfloat16=use_bfloat16,
                         use_batch_stats_for_bn=not rl_cfg.get('freeze_batchnorm_stats', False),
+                        collect_wdl_calibration=collect_wdl_calibration,
                         value_phase_opening_max=int(
                             rl_cfg.get('value_phase_opening_max_fullmove', 12)
                         ),
@@ -7390,7 +7786,9 @@ def main(argv=None):
                 iteration_profile_printed = True
 
             # Update learning rate (cosine decay + warmup)
-            current_lr = _compute_lr(iteration)
+            current_value_loss_weight = _compute_value_loss_weight(iteration)
+            value_warmup = iteration < value_warmup_iterations and current_value_loss_weight > 0
+            current_lr = _compute_lr(iteration, value_warmup=value_warmup)
             for group in optimizer.param_groups:
                 group['lr'] = current_lr * float(group.get('lr_factor', 1.0))
 
@@ -7402,8 +7800,9 @@ def main(argv=None):
 
             rl_cfg['current_iteration'] = int(iteration + 1)
 
-            current_value_loss_weight = _compute_value_loss_weight(iteration)
-            current_policy_loss_weight = float(rl_cfg.get('policy_loss_weight', 1.0))
+            current_policy_loss_weight = (
+                0.0 if value_warmup else float(rl_cfg.get('policy_loss_weight', 1.0))
+            )
             current_correction_rank_weight = 0.0
             current_search_q_weight = 0.0
 
@@ -7462,6 +7861,11 @@ def main(argv=None):
             actor_is_best = not learner_selfplay_safe
             actor_model = best_model if actor_is_best else model
             actor_name = 'frozen_best' if actor_is_best else 'learner'
+            # Versions identify completed updates in this run. Frozen self-play
+            # can produce many iterations of new games with the same weights.
+            actor_version = int(best_iteration if actor_is_best else iteration)
+            replay_buffer.set_actor_version(actor_version)
+            holdout_replay_buffer.set_actor_version(actor_version)
             champion_bootstrap_due = _champion_replay_bootstrap_due(
                 iteration_number=iteration + 1,
                 first_iteration_number=start_iteration + 1,
@@ -7505,6 +7909,9 @@ def main(argv=None):
                     actor_is_best=actor_is_best,
                 )
             selfplay_stats = dict(selfplay_stats or {})
+            producer_history_invalid = int(
+                selfplay_stats.get('history_invalid_dropped_positions', 0) or 0
+            )
             if not bool(selfplay_stats.get('telemetry_complete', 1)):
                 iteration_notes.append(
                     "self-play recovery completed; Gumbel/opening telemetry is partial "
@@ -7522,17 +7929,12 @@ def main(argv=None):
                     iteration_stage_times['selfplay'] = float(current_selfplay_stage - transfer_time)
                     iteration_stage_times['setup'] = float(iteration_stage_times.get('setup', 0.0) or 0.0) + float(transfer_time)
 
-            training_positions, holdout_positions = _split_replay_holdout_positions(
-                positions,
-                seed=holdout_seed,
-            )
             # Holdout rows are never inserted into the learner replay. They
             # therefore measure transfer to fresh MCTS targets rather than
             # memorisation of an optimizer batch.
-            for position in training_positions:
-                replay_buffer.add(position)
-            for position in holdout_positions:
-                holdout_replay_buffer.add(position)
+            for position in positions or ():
+                replay_router.add(position)
+            budget_stats = {}
             if bool(
                 rl_cfg.get(
                     'self_play_teacher_policy_budget_weighting_enabled',
@@ -7546,17 +7948,22 @@ def main(argv=None):
                 policy_budget_min_ratio = float(
                     rl_cfg.get('self_play_teacher_policy_min_budget_ratio', 0.60)
                 )
-                replay_buffer.reweight_policy_targets_from_budget(
-                    nominal_simulations=policy_budget_nominal,
-                    min_budget_ratio=policy_budget_min_ratio,
-                )
-                champion_replay_buffer.reweight_policy_targets_from_budget(
-                    nominal_simulations=policy_budget_nominal,
-                    min_budget_ratio=policy_budget_min_ratio,
-                )
-            training_position_count = int(replay_router.training_count + len(training_positions))
-            holdout_position_count = int(replay_router.holdout_count + len(holdout_positions))
+                for name, buffer in (('main', replay_buffer), ('champion', champion_replay_buffer)):
+                    budget_stats[name] = buffer.reweight_policy_targets_from_budget(
+                        nominal_simulations=policy_budget_nominal,
+                        min_budget_ratio=policy_budget_min_ratio,
+                        min_q_budget_ratio=rl_cfg.get('self_play_teacher_q_min_budget_ratio'),
+                    )
+            training_position_count = int(replay_router.training_count)
+            holdout_position_count = int(replay_router.holdout_count)
             positions_added = training_position_count
+            selfplay_stats['history_invalid_dropped_positions'] = producer_history_invalid
+            selfplay_stats['history_integrity_dropped_positions'] = int(
+                replay_router.history_integrity_dropped_positions
+            )
+            selfplay_stats['history_integrity_dropped_games'] = len(
+                replay_router._history_integrity_dropped_game_ids
+            )
             search_control_updates = search_control_archive.update_replayed(
                 replay_buffer.search_control_replay_updates(iteration + 1),
                 iteration + 1,
@@ -7575,6 +7982,21 @@ def main(argv=None):
                 'holdout_fraction': (
                     float(holdout_position_count)
                     / float(max(1, training_position_count + holdout_position_count))
+                ),
+                'history_invalid_dropped_positions': int(
+                    producer_history_invalid
+                ),
+                'history_integrity_dropped_positions': int(
+                    replay_router.history_integrity_dropped_positions
+                ),
+                'history_integrity_dropped_training_positions': int(
+                    replay_router.training_history_integrity_dropped_positions
+                ),
+                'history_integrity_dropped_holdout_positions': int(
+                    replay_router.holdout_history_integrity_dropped_positions
+                ),
+                'history_integrity_dropped_games': int(
+                    len(replay_router._history_integrity_dropped_game_ids)
                 ),
                 **search_control_archive.stats(search_control_sampled),
                 'search_control_candidates': len(search_control_candidates),
@@ -7634,9 +8056,47 @@ def main(argv=None):
             )
             champion_rows_added = 0
 
+            # Refresh after FIFO rotation, before drawing any training batches.
+            # Otherwise the next self-play insert can evict the new targets
+            # before the learner ever sees them. Use the same actor as self-play.
+            _finish_stage('replay')
+            search_seconds = iteration_stage_times['selfplay']
+            refreshed_indices = set()
+            reanalyse_stats = _run_selective_reanalyse(
+                replay_buffer,
+                actor_model,
+                config,
+                device,
+                iteration + 1,
+                selfplay_seconds=search_seconds,
+                refreshed_indices=refreshed_indices,
+                target_version=actor_version,
+            )
+            _finish_stage('reanalyse')
+            reanalyse_stats['selfplay_time_fraction'] = (
+                iteration_stage_times['reanalyse'] / search_seconds if search_seconds > 0 else None
+            )
+
             replay_quality_stats.update(replay_buffer.quality_stats(
                 recent_window_fraction=config['reinforcement_learning'].get('replay_recent_window_fraction', None)
             ))
+            replay_quality_stats['history_invalid_dropped_positions_iteration'] = int(
+                producer_history_invalid
+            )
+            replay_quality_stats['history_integrity_dropped_positions_iteration'] = int(
+                replay_router.history_integrity_dropped_positions
+            )
+            replay_quality_stats['history_integrity_dropped_training_positions'] = int(
+                replay_router.training_history_integrity_dropped_positions
+            )
+            replay_quality_stats['history_integrity_dropped_holdout_positions'] = int(
+                replay_router.holdout_history_integrity_dropped_positions
+            )
+            replay_quality_stats['history_integrity_dropped_positions_total'] = int(
+                replay_buffer.history_integrity_dropped_positions
+                + holdout_replay_buffer.history_integrity_dropped_positions
+                + champion_replay_buffer.history_integrity_dropped_positions
+            )
             replay_quality_stats['champion_replay_size'] = int(len(champion_replay_buffer))
             replay_quality_stats['champion_replay_capacity'] = int(champion_replay_buffer.max_size)
             replay_quality_stats['champion_replay_added'] = int(champion_rows_added)
@@ -7692,6 +8152,11 @@ def main(argv=None):
             general_holdout_before = None
             general_holdout_after = None
             iteration_holdout_metrics = holdout_metrics(None, None)
+            brier_change = None
+            optimizer_brier_change = None
+            calibrated_holdout = None
+            iteration_policy_transfer = {}
+            version_stats = VersionReplayStats()
             champion_replay_age = _champion_replay_age(
                 iteration + 1,
                 champion_replay_refresh_iteration,
@@ -7734,8 +8199,13 @@ def main(argv=None):
                 rl_cfg,
             )
             total_train_steps = 0
+            updates = UpdateCounts()
+            averaged_snapshots = 0
+            exposure = {}
             selected_samples = 0
             applied_draws = 0
+            applied_fresh_draws = 0
+            applied_recent = None
             if replay_size > 0 and base_batch_size > 0 and (train_draw_ratio is None or positions_added > 0):
                 model.train()
                 training_model.train()
@@ -7752,6 +8222,7 @@ def main(argv=None):
                 policy_correction_rank_rows = 0
                 policy_correction_rank_loss_sum = 0.0
                 policy_correction_rank_objective_sum = 0.0
+                policy_ce_objective_sum = 0.0
                 policy_surprise_effective_weight_sum = 0.0
                 policy_surprise_active_steps = 0
                 policy_surprise_valid_rows_total = 0
@@ -7764,6 +8235,13 @@ def main(argv=None):
                 value_primary_loss_total = 0.0
                 value_scalar_aux_loss_total = 0.0
                 value_search_consistency_loss_total = 0.0
+                consistency_contribution_total = 0.0
+                policy_kl_total = wdl_kl_total = 0.0
+                drift_totals = dict.fromkeys((
+                    'drift_rows', 'drift_sum', 'older_rows', 'older_drift_sum',
+                    'retention_rows', 'discount_rows',
+                    'retention_mass', 'discount_mass',
+                ), 0.0)
                 bn_head_loss_weight_total = 0.0
                 bn_policy_loss_total = 0.0
                 bn_value_loss_total = 0.0
@@ -7827,8 +8305,16 @@ def main(argv=None):
                     category_fractions=tuple(rl_cfg.get('replay_category_fractions', (40 / 95, 30 / 95, 25 / 95))),
                 )
                 total_train_steps = len(training_batch_specs)
+                weight_average = IterationWeightAverage(
+                    total_train_steps,
+                    enabled=(
+                        rl_cfg.get('tail_weight_averaging', False) and not value_warmup
+                        and current_policy_loss_weight > 0 and current_value_loss_weight > 0
+                    ),
+                )
                 unstable_gradient_skips = 0
                 consecutive_unstable_gradient_skips = 0
+                inactive_objective_skips = 0
                 selected_recent_samples = sum(len(indices) for indices, _ in training_batch_specs)
                 selected_champion_samples = selection_counts['champion']
                 selected_recent_unique = np.zeros(replay_size, dtype=np.bool_)
@@ -7865,6 +8351,26 @@ def main(argv=None):
                 replay_quality_stats.update(
                     replay_buffer.game_diversity_stats(selected_recent_unique)
                 )
+                # Compare fitting and transfer on distinct games from the same
+                # generation. Resample immutable replay rows after training to
+                # avoid retaining another dense board batch throughout the epoch.
+                fresh_indices = (
+                    replay_buffer.select_iteration_indices(iteration + 1)
+                    if current_policy_loss_weight > 0 else np.empty(0, dtype=np.int64)
+                )
+                fresh_corrections = replay_buffer.select_policy_correction_audit_indices(
+                    fresh_indices, 0,
+                )
+                planned_corrections = fresh_corrections[selected_recent_unique[fresh_corrections]]
+                audit_limit = min(512, CORRECTION_AUDIT_MAX_ROWS)
+                trained_indices = replay_buffer.sample_audit_indices(
+                    planned_corrections, audit_limit, seed=0xFA17 + int(iteration),
+                )
+                trained_before = (
+                    _evaluate_correction_audit(replay_buffer.sample_from_indices(trained_indices))
+                    if trained_indices.size else None
+                )
+                applied_recent = np.zeros(replay_size, dtype=np.bool_)
                 eligible_audit_indices = holdout_replay_buffer.select_policy_correction_audit_indices(
                     holdout_candidate_indices,
                     int(holdout_candidate_indices.size),
@@ -7876,22 +8382,17 @@ def main(argv=None):
                     float(eligible_audit_indices.size) / float(holdout_candidate_indices.size)
                     if holdout_candidate_indices.size > 0 else float('nan')
                 )
-                if eligible_audit_indices.size > CORRECTION_AUDIT_MAX_ROWS:
-                    audit_rng = np.random.default_rng(0xC0DEC0DE + int(iteration))
-                    audit_indices = np.sort(audit_rng.choice(
-                        eligible_audit_indices,
-                        CORRECTION_AUDIT_MAX_ROWS,
-                        replace=False,
-                    )).astype(np.int64)
-                else:
-                    audit_indices = eligible_audit_indices
+                audit_indices = holdout_replay_buffer.sample_audit_indices(
+                    eligible_audit_indices, CORRECTION_AUDIT_MAX_ROWS,
+                    seed=0xC0DEC0DE + int(iteration),
+                )
                 correction_audit_coverage = (
                     float(audit_indices.size) / float(eligible_audit_indices.size)
                     if eligible_audit_indices.size > 0 else float('nan')
                 )
                 if int(audit_indices.size) > 0:
-                    correction_audit_batch = freeze_replay_batch(
-                        holdout_replay_buffer.sample_from_indices(audit_indices)
+                    correction_audit_batch = holdout_replay_buffer.sample_from_indices(
+                        audit_indices, retain=True,
                     )
                     correction_audit_before = _evaluate_correction_audit(correction_audit_batch)
                 general_holdout_count = min(
@@ -7899,41 +8400,91 @@ def main(argv=None):
                     int(holdout_candidate_indices.size),
                 )
                 if general_holdout_count > 0:
-                    holdout_rng = np.random.default_rng(0xA11D17 + int(iteration))
-                    general_holdout_indices = np.sort(
-                        holdout_rng.choice(
-                            holdout_candidate_indices,
-                            general_holdout_count,
-                            replace=False,
-                        )
-                    ).astype(np.int64)
-                    general_holdout_batch = freeze_replay_batch(
-                        holdout_replay_buffer.sample_from_indices(general_holdout_indices)
+                    general_holdout_indices = holdout_replay_buffer.sample_audit_indices(
+                        holdout_candidate_indices, general_holdout_count,
+                        seed=0xA11D17 + int(iteration),
                     )
-                    general_holdout_before = _evaluate_correction_audit(general_holdout_batch)
+                    general_holdout_batch = holdout_replay_buffer.sample_from_indices(
+                        general_holdout_indices, retain=True,
+                    )
+                    general_holdout_before = _evaluate_correction_audit(
+                        general_holdout_batch, collect_wdl_calibration=True,
+                    )
+                # The audit above measures the actual IL starting point. Fit
+                # only on training games, before AdamW accumulates any moments.
+                il_wdl_calibration = None
+                step_config = config
+                frozen_parameters = ()
+                if value_warmup:
+                    step_config, frozen_parameters = begin_value_head_warmup(model, config)
+                    warmup_note = f"Value heads only {iteration + 1}/{value_warmup_iterations}"
+                    bn_weight = step_config['reinforcement_learning']['bn_value_head_loss_weight']
+                    if bn_weight:
+                        warmup_note += f", One-BN weight {bn_weight:.2f}"
+                    print(warmup_note)
+                    iteration_notes.append(warmup_note)
+                if (
+                    iteration == 0 and start_mode == 'new'
+                    and startup_state.get('initialized_from_il')
+                    and current_value_loss_weight > 0 and total_train_steps
+                ):
+                    il_wdl_calibration = calibrate_il_wdl(
+                        model, replay_buffer, step_config, device, seed=holdout_seed,
+                        separate_scales=value_warmup,
+                    )
+                    if 'reason' in il_wdl_calibration:
+                        iteration_notes.append(
+                            f"IL WDL calibration skipped ({il_wdl_calibration['reason']})"
+                        )
+                    for branch in ('main', 'bn'):
+                        fit = il_wdl_calibration.get(branch)
+                        if fit is not None:
+                            iteration_notes.append(
+                                f"IL WDL {branch} calibration "
+                                f"{'applied' if fit['accepted'] else 'rejected'}, "
+                                f"W/L scale={fit['scale']:.2f}, draw scale={fit['draw_scale']:.2f}, "
+                                f"draw bias={fit['draw_bias']:+.3f}, "
+                                f"check Brier {fit['brier_before']:.4f} -> {fit['brier_after']:.4f}"
+                            )
+                    if (
+                        general_holdout_batch is not None
+                        and il_wdl_calibration.get('main', {}).get('accepted')
+                    ):
+                        # Measure optimization separately from the one-time
+                        # affine change. This cohort never affects either fit.
+                        calibrated_holdout = _evaluate_correction_audit(general_holdout_batch)
+                iteration_reference = build_iteration_reference(model, step_config['reinforcement_learning'])
+                # The guard deliberately selects an older, stronger actor.
+                # Do not reward recency while that protection is active.
+                version_strength = (
+                    0.0 if actor_is_best or value_warmup
+                    else float(rl_cfg.get('replay_version_weight', 0.0))
+                )
                 rehearsal_plan = _plan_champion_indices(
                     champion_replay_buffer, training_batch_specs, seed=holdout_seed + 1_299_709,
                 )
+                dynamic_lr = bool(rl_cfg.get('dynamic_backbone_lr', False))
+                trunk_factor = backbone_factor(optimizer, enabled=dynamic_lr and not value_warmup)
                 for batch_index, (recent_indices, champion_count) in enumerate(
                     tqdm(training_batch_specs, desc="Training")
                 ):
                     recent_batch = replay_buffer.sample_from_indices(recent_indices)
-                    age_parts = []
+                    weight_policy_versions(
+                        recent_batch, learner_version=iteration, strength=version_strength,
+                    )
                     recent_ages = getattr(replay_buffer, 'last_sample_ages', None)
                     if recent_ages is not None and getattr(recent_ages, "size", 0) > 0:
-                        age_parts.append(recent_ages.copy())
-                        recent_sample_age_batches.append(recent_ages.copy())
+                        sample_age_batches.append(recent_ages)
+                        recent_sample_age_batches.append(recent_ages)
                     champion_indices = next(rehearsal_plan)
                     champion_batch = None
                     if champion_count > 0:
                         champion_batch = champion_replay_buffer.sample_from_indices(champion_indices)
                         champion_ages = getattr(champion_replay_buffer, 'last_sample_ages', None)
                         if champion_ages is not None and getattr(champion_ages, "size", 0) > 0:
-                            age_parts.append(champion_ages.copy())
-                            champion_sample_age_batches.append(champion_ages.copy())
+                            sample_age_batches.append(champion_ages)
+                            champion_sample_age_batches.append(champion_ages)
                     batch = _merge_replay_batches(recent_batch, champion_batch)
-                    if age_parts:
-                        sample_age_batches.append(np.concatenate(age_parts))
                     # The first batch retains the graph for task-gradient
                     # diagnostics, which is incompatible with AOTAutograd buffer
                     # donation. Keep that one probe eager; compile all ordinary
@@ -7943,28 +8494,26 @@ def main(argv=None):
                         if batch_index == 0
                         else training_model
                     )
-                    (
-                        loss,
-                        policy_loss,
-                        value_loss,
-                        policy_entropy,
-                        value_pred_std,
-                        target_value_std,
-                        policy_diagnostics,
-                    ) = train_on_batch_rl(
-                        optimizer_step_model,
-                        optimizer,
-                        batch,
-                        config,
-                        device,
-                        scaler,
-                        metrics_calc,
-                        value_weight_override=current_value_loss_weight,
-                        policy_weight_override=current_policy_loss_weight,
-                        collect_gradient_diagnostics=(batch_index == 0),
-                    )
+                    with backbone_learning_rate(model, optimizer, trunk_factor):
+                        (
+                            loss, policy_loss, value_loss, policy_entropy,
+                            value_pred_std, target_value_std, policy_diagnostics,
+                        ) = train_on_batch_rl(
+                            optimizer_step_model, optimizer, batch, step_config,
+                            device, scaler, metrics_calc,
+                            value_weight_override=current_value_loss_weight,
+                            policy_weight_override=current_policy_loss_weight,
+                            collect_gradient_diagnostics=(batch_index == 0),
+                            iteration_reference=iteration_reference,
+                            collect_replay_metrics=True,
+                        )
+                    del batch
 
-                    if policy_diagnostics.get('grad_step_skipped', 0):
+                    no_active_objective = bool(policy_diagnostics.get('grad_no_active_objective', 0))
+                    if no_active_objective:
+                        inactive_objective_skips += 1
+                        consecutive_unstable_gradient_skips = 0
+                    elif policy_diagnostics.get('grad_step_skipped', 0):
                         unstable_gradient_skips += 1
                         consecutive_unstable_gradient_skips += 1
                         if (
@@ -7984,15 +8533,31 @@ def main(argv=None):
                         not policy_diagnostics.get('grad_step_skipped', 0)
                         and math.isfinite(float(policy_diagnostics.get('total_grad_norm', 0.0)))
                     ):
-                        if experimental_replay:
-                            replay_buffer.record_policy_gaps(
-                                recent_indices, policy_diagnostics.pop('replay_policy_gaps')[:len(recent_indices)]
-                            )
+                        gaps = policy_diagnostics.pop('replay_policy_gaps', None)
+                        weights = policy_diagnostics.pop('replay_policy_weights', None)
+                        split = len(recent_indices)
+                        if experimental_replay and weights is not None:
+                            replay_buffer.record_policy_gaps(recent_indices, gaps[:split])
                         replay_buffer.record_training_exposures(recent_indices)
+                        version_stats.record(
+                            recent_batch, gaps=None if gaps is None else gaps[:split],
+                            weights=None if weights is None else weights[:split],
+                        )
+                        applied_recent[recent_indices] = True
                         if champion_count > 0:
                             champion_replay_buffer.record_training_exposures(champion_indices)
+                            version_stats.record(
+                                champion_batch, champion=True,
+                                gaps=None if gaps is None else gaps[split:],
+                                weights=None if weights is None else weights[split:],
+                            )
                         applied_draws += len(recent_indices) + champion_count
+                        updates.record(policy_diagnostics)
+                        weight_average.observe(model, updates.applied)
+                        if recent_ages is not None:
+                            applied_fresh_draws += int(np.count_nonzero(recent_ages == 0))
 
+                    del recent_batch, champion_batch
                     batch_loss_metrics = (
                         float(loss),
                         float(policy_loss),
@@ -8012,6 +8577,16 @@ def main(argv=None):
                         total_value_pred_std += batch_loss_metrics[4]
                         total_target_value_std += batch_loss_metrics[5]
                         loss_metric_steps += 1
+                        policy_correction_rank_objective_sum += policy_diagnostics['correction_rank_objective']
+                        policy_ce_objective_sum += policy_diagnostics['policy_ce_objective']
+                        value_primary_loss_total += policy_diagnostics['value_primary_loss']
+                        value_scalar_aux_loss_total += policy_diagnostics['value_scalar_aux_loss']
+                        value_search_consistency_loss_total += policy_diagnostics['value_search_consistency_loss']
+                        consistency_contribution_total += policy_diagnostics['value_search_consistency_contribution']
+                        policy_kl_total += policy_diagnostics['iteration_policy_kl_penalty']
+                        wdl_kl_total += policy_diagnostics['iteration_wdl_kl_penalty']
+                        for key in drift_totals:
+                            drift_totals[key] += policy_diagnostics.get(key, 0.0)
                     policy_correction_rows += int(policy_diagnostics.get('correction_rows', 0) or 0)
                     policy_rows += int(policy_diagnostics.get('policy_rows', 0) or 0)
                     positive_weight_policy_rows += int(
@@ -8025,9 +8600,6 @@ def main(argv=None):
                     )
                     policy_correction_rank_loss_sum += float(
                         policy_diagnostics.get('correction_rank_loss_sum', 0.0) or 0.0
-                    )
-                    policy_correction_rank_objective_sum += float(
-                        policy_diagnostics.get('correction_rank_objective', 0.0) or 0.0
                     )
                     current_correction_rank_weight = float(
                         policy_diagnostics.get(
@@ -8071,15 +8643,6 @@ def main(argv=None):
                                 'policy_surprise_max_weight_multiplier', 1.0
                             ) or 1.0
                         ),
-                    )
-                    value_primary_loss_total += float(
-                        policy_diagnostics.get('value_primary_loss', 0.0) or 0.0
-                    )
-                    value_scalar_aux_loss_total += float(
-                        policy_diagnostics.get('value_scalar_aux_loss', 0.0) or 0.0
-                    )
-                    value_search_consistency_loss_total += float(
-                        policy_diagnostics.get('value_search_consistency_loss', 0.0) or 0.0
                     )
                     bn_head_loss_weight_total += float(
                         policy_diagnostics.get('bn_head_loss_weight', 0.0) or 0.0
@@ -8189,7 +8752,7 @@ def main(argv=None):
                     step_grad_norm = float(
                         policy_diagnostics.get('total_grad_norm', 0.0) or 0.0
                     )
-                    if math.isfinite(step_grad_norm):
+                    if not no_active_objective and math.isfinite(step_grad_norm):
                         grad_total_norm_sum += step_grad_norm
                         grad_norm_valid_steps += 1
                         grad_total_norm_max = max(grad_total_norm_max, step_grad_norm)
@@ -8201,18 +8764,55 @@ def main(argv=None):
                     )
                     if batch_index == 0:
                         gradient_probe_metrics = dict(policy_diagnostics)
+                del iteration_reference
+                averaged_snapshots = weight_average.finish()
+                for parameter in frozen_parameters:
+                    parameter.requires_grad_(True)
+                del frozen_parameters, step_config
                 if correction_audit_batch is not None:
                     correction_audit_after = _evaluate_correction_audit(correction_audit_batch)
                 if general_holdout_batch is not None:
-                    general_holdout_after = _evaluate_correction_audit(general_holdout_batch)
+                    general_holdout_after = _evaluate_correction_audit(
+                        general_holdout_batch, collect_wdl_calibration=True,
+                    )
+                holdout_corrections = (
+                    np.isin(general_holdout_indices, eligible_audit_indices)
+                    if general_holdout_batch is not None else None
+                )
                 iteration_holdout_metrics = holdout_metrics(
                     general_holdout_before,
                     general_holdout_after,
-                    noncorrection_mask=(
-                        ~np.isin(general_holdout_indices, eligible_audit_indices)
-                        if general_holdout_batch is not None else None
-                    ),
+                    noncorrection_mask=~holdout_corrections if holdout_corrections is not None else None,
                 )
+                holdout_game_ids = (
+                    holdout_replay_buffer.game_ids_for_indices(general_holdout_indices)
+                    if general_holdout_batch is not None else None
+                )
+                iteration_policy_transfer = holdout_policy_transfer(
+                    general_holdout_before, general_holdout_after,
+                    general_holdout_batch, holdout_corrections,
+                    game_ids=holdout_game_ids,
+                )
+                next_trunk_factor = update_backbone_factor(
+                    optimizer, iteration_policy_transfer if (
+                        loss_metric_steps and not value_warmup and current_policy_loss_weight > 0
+                    ) else {}, enabled=dynamic_lr,
+                )
+                if dynamic_lr and not value_warmup:
+                    iteration_notes.append(
+                        f"Backbone LR {current_lr * trunk_factor:.3g} "
+                        f"(x{trunk_factor:.3f}, next x{next_trunk_factor:.3f})"
+                    )
+                if general_holdout_batch is not None:
+                    brier_change = holdout_brier_change(
+                        general_holdout_before, general_holdout_after, holdout_game_ids,
+                    )
+                    if calibrated_holdout is not None:
+                        optimizer_brier_change = holdout_brier_change(
+                            calibrated_holdout, general_holdout_after, holdout_game_ids,
+                        )
+                        il_wdl_calibration['holdout_optimizer_brier_change'] = optimizer_brier_change
+                del general_holdout_batch
                 if previous_correction_audit_batch is not None:
                     correction_audit_previous_now = _evaluate_correction_audit(
                         previous_correction_audit_batch
@@ -8223,6 +8823,13 @@ def main(argv=None):
                     previous_after=previous_correction_audit_after,
                     previous_now=correction_audit_previous_now,
                 )
+                trained_after = (
+                    _evaluate_correction_audit(replay_buffer.sample_from_indices(trained_indices))
+                    if trained_before is not None else None
+                )
+                iteration_correction_audit_metrics.update(trained_correction_metrics(
+                    trained_before, trained_after, applied_recent[trained_indices],
+                ))
                 iteration_correction_audit_metrics.update({
                     'correction_audit_candidate_rows': correction_audit_candidate_rows,
                     'correction_audit_eligible_rows': correction_audit_eligible_rows,
@@ -8234,16 +8841,88 @@ def main(argv=None):
                 replay_quality_stats['train_applied_draw_ratio'] = (
                     applied_draws / positions_added if positions_added else None
                 )
-                replay_quality_stats['train_exposures_json'] = json.dumps(
-                    {
-                        **replay_buffer.training_exposure_stats(np.flatnonzero(selected_recent_unique)),
-                        'tensor_storage_bytes': replay_rotation_after['tensor_storage_bytes'],
-                        'champion': champion_replay_buffer.training_exposure_stats(),
-                        'champion_tensor_storage_bytes': champion_replay_buffer.storage_rotation_stats()['tensor_storage_bytes'],
+                exposure = {
+                    **replay_buffer.training_exposure_stats(np.flatnonzero(selected_recent_unique)),
+                    'budget_before_training': budget_stats,
+                    'version_weight': version_strength,
+                    'replay_run_id': archive_key,
+                    'versions': version_stats.summary(),
+                    'fresh_policy_corrections': {
+                        'eligible_unique': int(fresh_corrections.size),
+                        'planned_unique': int(planned_corrections.size),
+                        'applied_unique': int(np.count_nonzero(applied_recent[fresh_corrections])),
                     },
-                    sort_keys=True,
-                )
+                    'value_search_consistency': {
+                        'weight': float(rl_cfg.get('value_search_consistency_loss_weight', 0.0)),
+                        'mean_loss_contribution': (
+                            consistency_contribution_total / loss_metric_steps if loss_metric_steps else None
+                        ),
+                        'applied_steps': loss_metric_steps,
+                    },
+                    'iteration_kl': {
+                        'policy_weight': rl_cfg.get('iteration_policy_kl_weight', 0.0),
+                        'wdl_weight': rl_cfg.get('iteration_wdl_kl_weight', 0.0),
+                        'mean_policy_penalty': policy_kl_total / loss_metric_steps if loss_metric_steps else None,
+                        'mean_wdl_penalty': wdl_kl_total / loss_metric_steps if loss_metric_steps else None,
+                    },
+                    'holdout_policy_transfer': iteration_policy_transfer,
+                    'policy_drift': {
+                        'backbone_lr_factor': trunk_factor,
+                        'next_backbone_lr_factor': next_trunk_factor,
+                        'adaptive_policy_protection': rl_cfg.get('adaptive_policy_protection', 0.0),
+                        'actor_version': actor_version,
+                        'learner_version': iteration,
+                        'retention_weight': rl_cfg.get('policy_retention_weight', 0.0),
+                        'stale_discount': rl_cfg.get('policy_stale_discount', 0.0),
+                        **drift_totals,
+                        'mean_absolute_change': (
+                            drift_totals['drift_sum'] / drift_totals['drift_rows']
+                            if drift_totals['drift_rows'] else None
+                        ),
+                        'older_mean_absolute_change': (
+                            drift_totals['older_drift_sum'] / drift_totals['older_rows']
+                            if drift_totals['older_rows'] else None
+                        ),
+                    },
+                    'il_wdl_calibration': il_wdl_calibration,
+                    'holdout_brier_change': brier_change,
+                    'holdout_wdl_calibration': {
+                        'before': general_holdout_before.wdl_calibration if general_holdout_before else None,
+                        'after': general_holdout_after.wdl_calibration if general_holdout_after else None,
+                    },
+                    'correction_transfer_by_budget': {
+                        'nominal_simulations': int(rl_cfg['mcts_simulations']),
+                        'correction_confidence_weight': float(
+                            rl_cfg.get('correction_confidence_weight', 0.0)
+                        ),
+                        'trained': correction_transfer_by_budget(
+                            trained_before, trained_after,
+                            replay_buffer.effective_search_counts(trained_indices),
+                            int(rl_cfg['mcts_simulations']), applied=applied_recent[trained_indices],
+                        ),
+                        'holdout': correction_transfer_by_budget(
+                            correction_audit_before, correction_audit_after,
+                            holdout_replay_buffer.effective_search_counts(audit_indices),
+                            int(rl_cfg['mcts_simulations']),
+                        ),
+                    },
+                    'fresh_applied_draws': applied_fresh_draws,
+                    'fresh_applied_fraction': (
+                        applied_fresh_draws / applied_draws if applied_draws else None
+                    ),
+                    'fresh_draws_per_added_position': (
+                        applied_fresh_draws / positions_added if positions_added else None
+                    ),
+                    'tensor_storage_bytes': replay_rotation_after['tensor_storage_bytes'],
+                    'champion': champion_replay_buffer.training_exposure_stats(),
+                    'champion_tensor_storage_bytes': champion_replay_buffer.storage_rotation_stats()['tensor_storage_bytes'],
+                }
+                replay_quality_stats['train_exposures_json'] = json.dumps(exposure, sort_keys=True)
                 if total_train_steps and not loss_metric_steps:
+                    if inactive_objective_skips == total_train_steps:
+                        raise ValueError(
+                            "RL iteration has no active loss with eligible training targets."
+                        )
                     raise FloatingPointError(
                         "RL iteration has no successful optimizer step with finite loss metrics"
                     )
@@ -8262,6 +8941,7 @@ def main(argv=None):
                     sample_age_p90 = float(np.percentile(sample_ages, 90))
                     sample_age_new_fraction = float(np.mean(sample_ages <= 0.0))
                     sample_age_le1_fraction = float(np.mean(sample_ages <= 1.0))
+                    del sample_ages
                 if recent_sample_age_batches:
                     recent_sample_ages = np.concatenate(recent_sample_age_batches).astype(
                         np.float32, copy=False
@@ -8271,6 +8951,7 @@ def main(argv=None):
                     recent_sample_age_p90 = float(np.percentile(recent_sample_ages, 90))
                     recent_sample_age_new_fraction = float(np.mean(recent_sample_ages <= 0.0))
                     recent_sample_age_le1_fraction = float(np.mean(recent_sample_ages <= 1.0))
+                    del recent_sample_ages
                 if champion_sample_age_batches:
                     champion_sample_ages = np.concatenate(champion_sample_age_batches).astype(
                         np.float32, copy=False
@@ -8278,6 +8959,8 @@ def main(argv=None):
                     champion_sample_age_avg = float(np.mean(champion_sample_ages))
                     champion_sample_age_p50 = float(np.percentile(champion_sample_ages, 50))
                     champion_sample_age_p90 = float(np.percentile(champion_sample_ages, 90))
+                    del champion_sample_ages
+                del sample_age_batches, recent_sample_age_batches, champion_sample_age_batches
 
                 # Compute metrics
                 train_metrics = metrics_calc.compute()
@@ -8377,18 +9060,17 @@ def main(argv=None):
                         else 0.0
                     ),
                     'policy_correction_rank_objective': (
-                        policy_correction_rank_objective_sum / float(total_train_steps)
+                        policy_correction_rank_objective_sum / loss_metric_denominator
                     ),
                     'policy_correction_rank_contribution': (
                         float(current_correction_rank_weight)
                         * policy_correction_rank_objective_sum
-                        / float(total_train_steps)
+                        / loss_metric_denominator
                     ),
                     'policy_correction_rank_to_ce_ratio': (
                         float(current_correction_rank_weight)
                         * policy_correction_rank_objective_sum
-                        / float(total_train_steps)
-                        / max(float(avg_policy), 1.0e-12)
+                        / max(policy_ce_objective_sum, 1.0e-12)
                     ),
                     'policy_correction_top1_acc': (
                         float(policy_correction_top1_correct) / float(policy_correction_rows)
@@ -8405,12 +9087,12 @@ def main(argv=None):
                         if policy_effective_weight_sum > 0.0
                         else 0.0
                     ),
-                    'value_primary_loss': value_primary_loss_total / float(total_train_steps),
+                    'value_primary_loss': value_primary_loss_total / loss_metric_denominator,
                     'value_scalar_aux_loss': (
-                        value_scalar_aux_loss_total / float(total_train_steps)
+                        value_scalar_aux_loss_total / loss_metric_denominator
                     ),
                     'value_search_consistency_loss': (
-                        value_search_consistency_loss_total / float(total_train_steps)
+                        value_search_consistency_loss_total / loss_metric_denominator
                     ),
                     # Existing policy/value metrics remain the deployment-head
                     # losses returned by train_on_batch_rl. These additional
@@ -8504,8 +9186,9 @@ def main(argv=None):
                         grad_total_norm_max if grad_norm_valid_steps else None
                     ),
                     'grad_skipped_steps': unstable_gradient_skips,
-                    'grad_clip_fraction': float(grad_clipped_steps) / float(total_train_steps),
-                    'grad_clip_scale_mean': grad_clip_scale_sum / float(total_train_steps),
+                    'grad_no_active_objective_steps': inactive_objective_skips,
+                    'grad_clip_fraction': float(grad_clipped_steps) / float(max(1, total_train_steps - inactive_objective_skips)),
+                    'grad_clip_scale_mean': grad_clip_scale_sum / float(max(1, total_train_steps - inactive_objective_skips)),
                     'grad_backbone_norm': float(gradient_probe_metrics.get('grad_backbone_norm', 0.0) or 0.0),
                     'grad_policy_head_norm': float(gradient_probe_metrics.get('grad_policy_head_norm', 0.0) or 0.0),
                     'grad_value_head_norm': float(gradient_probe_metrics.get('grad_value_head_norm', 0.0) or 0.0),
@@ -8527,6 +9210,19 @@ def main(argv=None):
                 positive_weight_policy_rows = 0
                 policy_correction_rows = 0
                 policy_rows = 0
+            train_metrics.update(updates.summary(
+                warmup=value_warmup, planned=total_train_steps,
+                draws=applied_draws, fresh=applied_fresh_draws,
+            ))
+            train_metrics.update(audit_signals(exposure))
+            train_metrics.update(replay_signals(exposure))
+            train_metrics.update(
+                selfplay_actor=actor_name, actor_version=actor_version,
+                learner_version_before=iteration, best_iteration_before=int(best_iteration),
+                policy_loss_weight=current_policy_loss_weight,
+                averaged_snapshots=averaged_snapshots,
+                train_policy_entropy=avg_policy_entropy if updates.applied else None,
+            )
             train_metrics.update(
                 _policy_correction_fractions(
                     policy_rows=policy_rows,
@@ -8591,19 +9287,15 @@ def main(argv=None):
                         "champion replay capture failed: no positions from scheduled iteration"
                     )
 
-            _finish_stage('replay')  # charge champion capture to replay, outside the search cap
-            search_seconds = iteration_stage_times['selfplay']
-            reanalyse_stats = _run_selective_reanalyse(
-                replay_buffer,
-                actor_model,
-                config,
-                device,
-                iteration + 1,
-                selfplay_seconds=search_seconds,
+            _finish_stage('replay')
+            # Count unique accepted targets in successful optimizer steps only.
+            trained_refreshes = (
+                sum(1 for idx in refreshed_indices if applied_recent[idx])
+                if applied_recent is not None else 0
             )
-            _finish_stage('reanalyse')
-            reanalyse_stats['selfplay_time_fraction'] = (
-                iteration_stage_times['reanalyse'] / search_seconds if search_seconds > 0 else None
+            reanalyse_stats['trained_unique'] = trained_refreshes
+            reanalyse_stats['trained_fraction'] = (
+                trained_refreshes / len(refreshed_indices) if refreshed_indices else None
             )
             replay_quality_stats['reanalyse_log_json'] = json.dumps(reanalyse_stats, sort_keys=True)
             replay_quality_stats['reanalyse_selected'] = int(
@@ -8659,7 +9351,8 @@ def main(argv=None):
                     "reanalyse: "
                     f"{int(reanalyse_stats['updated'])}/{int(reanalyse_stats['selected'])} stale targets "
                     f"@{float(reanalyse_stats['reanalyse_simulations_mean']):.1f} mean sims in "
-                    f"{float(reanalyse_stats.get('seconds', 0.0)):.1f}s"
+                    f"{float(reanalyse_stats.get('seconds', 0.0)):.1f}s, "
+                    f"{trained_refreshes} used in optimizer steps"
                 )
             elif reanalyse_stats.get('reason') not in {'cadence', 'disabled', 'below_fraction'}:
                 iteration_notes.append(f"reanalyse skipped: {reanalyse_stats.get('reason')}")
@@ -8731,7 +9424,19 @@ def main(argv=None):
                     no_mcts_games_total,
                 ) = _raw_eval_metric_values(no_mcts_stats)
                 _finish_eval_substage('regular_eval', regular_eval_t0)
-            should_run_mcts_eval = (iteration_number % eval_every) == 0
+            # Evaluate the value-only candidate before the first joint update.
+            should_run_mcts_eval = (
+                iteration_number % eval_every == 0
+                or iteration_number == value_warmup_iterations
+            )
+            until_mcts_eval = eval_every - (iteration_number % eval_every)
+            if iteration_number < value_warmup_iterations:
+                until_mcts_eval = min(until_mcts_eval, value_warmup_iterations - iteration_number)
+            train_metrics.update(
+                mcts_eval_scheduled=int(should_run_mcts_eval),
+                nn_eval_scheduled=int(should_run_no_mcts_eval),
+                mcts_eval_in_iterations=until_mcts_eval,
+            )
             if should_run_mcts_eval:
                 promotion_eval_t0 = _start_eval_substage()
                 eval_subject_model = model
@@ -8762,6 +9467,7 @@ def main(argv=None):
                             arena_capacity = promotion_holdout_root_status(
                                 reserved_indices=confirmation_reserved_indices,
                                 preferred_start_index=confirmation_suite_offset,
+                                paired_config=config,
                             )
                             available_arena_roots = int(
                                 arena_capacity.get('remaining_roots', 0)
@@ -8781,6 +9487,7 @@ def main(argv=None):
                                 run_identity=candidate_archive.run_identity,
                                 attempt_index=iteration_number, mode='paired_sprt',
                                 count=arena_root_count,
+                                paired_config=config,
                                 reserved_indices=confirmation_reserved_indices,
                                 preferred_start_index=confirmation_suite_offset,
                             )
@@ -8817,6 +9524,7 @@ def main(argv=None):
                                 except Exception as exc:
                                     iteration_notes.append(f'Paired arena ledger outcome could not be recorded ({exc})')
                         eval_stage = f"arena:{paired_arena_result['status']}"
+                        train_metrics.update(arena_signals(paired_arena_result))
                         train_metrics['promotion_arena_json'] = json.dumps(paired_arena_result, sort_keys=True)
                     else:
                         eval_stats, eval_stage = _evaluate_models_funnel(
@@ -8962,7 +9670,15 @@ def main(argv=None):
                 )
                 if paired_promotion:
                     arena_status = paired_result_status or 'unavailable'
-                    promotion_status = f'paired SPRT {arena_status} ({eval_games_total} games)'
+                    promotion_status = f'paired arena {arena_status} ({eval_games_total} games)'
+                    if paired_decision_available:
+                        arena = paired_arena_result
+                        promotion_status += (
+                            f" | promote E={arena['e_value_accept']:.4g}/{1 / arena['alpha']:g}"
+                            f" | reject E={arena['e_value_reject']:.4g}/{1 / arena['beta']:g}"
+                        )
+                        if arena_status == 'inconclusive':
+                            promotion_status += f" | {arena['reason']}"
                 promotion_stat_gate_enabled = bool(rl_cfg.get('promotion_stat_gate_enabled', True))
                 stat_gate_z = max(0.0, float(rl_cfg.get('promotion_stat_gate_z', 1.28) or 1.28))
                 stat_gate_games = max(1.0, float(eval_games_total or 1))
@@ -9152,7 +9868,7 @@ def main(argv=None):
                 anchor_decision_due = bool(anchor_candidate_due)
                 anchor_report_due = bool(
                     anchor_eval_every
-                    and iteration_number // anchor_eval_every > (iteration_number - eval_every) // anchor_eval_every
+                    and iteration_number // anchor_eval_every > max(0, iteration_number - eval_every) // anchor_eval_every
                 )
                 anchor_raw_required = bool(
                     anchor_decision_due and rl_cfg.get('promotion_anchor_no_mcts_gate_enabled', False)
@@ -9548,16 +10264,20 @@ def main(argv=None):
                     estimated_elo = elo_coordinator.evaluate_promoted_best(iteration + 1)
                     _finish_eval_substage('elo_eval', elo_eval_t0)
 
-                historical_eval_due = bool(
-                    historical_eval_every
-                    and iteration_number // historical_eval_every > (iteration_number - eval_every) // historical_eval_every
+                historical_eval_due = _historical_eval_due(
+                    iteration_number, eval_every, historical_eval_every,
                 )
                 if historical_eval_due and not eval_infrastructure_failed:
-                    reference = next((entry for entry in recent_evaluation_champions if entry.get('iteration', 0) > 0), None)
+                    reference_kind, reference = _historical_reference(
+                        recent_evaluation_champions, historical_learner, iteration_number,
+                    )
                     if reference is not None:
                         historical_started = _start_eval_substage()
-                        historical_model = create_model(config).to(device, memory_format=torch.channels_last)
-                        _load_model_snapshot(historical_model, reference['state'])
+                        # Initializing a diagnostic opponent must not change training RNG.
+                        with torch.random.fork_rng(devices=[]):
+                            historical_model = create_model(config).to(device, memory_format=torch.channels_last)
+                        if not _load_model_snapshot(historical_model, reference['state']):
+                            raise ValueError("Historical evaluation requires a valid model snapshot")
                         historical_model.eval().requires_grad_(False)
                         historical_config = _build_eval_config_with_exact_simulations(config, anchor_eval_simulations)
                         historical_games = historical_eval_games
@@ -9569,7 +10289,7 @@ def main(argv=None):
                             historical_stats = _evaluate_models_with_paired_scores(
                                 eval_subject_model, historical_model, historical_config, device,
                                 historical_games, use_fixed_openings=True,
-                                progress_desc=f"Eval vs champion {reference['iteration']}",
+                                progress_desc=f"Eval vs {reference_kind} {reference['iteration']}",
                                 central_runtime=historical_runtime,
                             )
                         except Exception as exc:
@@ -9581,6 +10301,7 @@ def main(argv=None):
                         elif not historical_stats.get('cancelled') and _paired_evidence_error(historical_stats, historical_games) is None:
                             historical_score = historical_stats['score_rate']
                             train_metrics.update(
+                                historical_eval_reference=reference_kind,
                                 historical_eval_iteration=reference['iteration'],
                                 historical_eval_games=historical_games,
                                 historical_eval_score_rate=historical_score,
@@ -9592,6 +10313,19 @@ def main(argv=None):
                             )
                         _finish_eval_substage('promotion_eval', historical_started)
                         del historical_model
+                    del reference
+
+                # Keep at most one CPU snapshot, only across the interval
+                # preceding a scheduled match without a historical champion.
+                historical_learner = None
+                if (
+                    _historical_eval_due(iteration_number + eval_every, eval_every, historical_eval_every)
+                    and not any(entry.get('iteration', 0) > 0 for entry in recent_evaluation_champions)
+                ):
+                    historical_learner = {
+                        'iteration': iteration_number,
+                        'state': _snapshot_model_state_cpu(model, config=config),
+                    }
 
                 if eval_infrastructure_failed:
                     # An incomplete infrastructure-failed match is not evidence
@@ -9984,33 +10718,19 @@ def main(argv=None):
                 'learner_actor_safe': bool(learner_selfplay_safe),
             }
             latest_metadata.update(elo_coordinator.metadata_for_iteration(iteration + 1))
-            should_save_replay_sidecar = _should_save_replay_sidecar_for_iteration(
-                iteration + 1,
-                total_iterations,
-                pause_after_iteration=pause_after_iteration,
-            ) or replay_sidecar_migration_pending or (
-                promotion_holdout_exhausted_iteration == iteration + 1
+            # Keep both generations reachable until the checkpoint referencing
+            # the new sidecar has been atomically published.
+            new_replay_sidecar_path = _new_rl_replay_sidecar_path(
+                latest_checkpoint_path, iteration + 1,
             )
-            checkpoint_replay_sidecar_filename = replay_sidecar_filename
-            checkpoint_previous_replay_sidecar_filename = (
-                previous_replay_sidecar_filename
+            _save_rl_replay_sidecar(
+                new_replay_sidecar_path,
+                completed_iteration=iteration + 1,
+                replay_buffer=replay_buffer,
+                champion_replay_buffer=champion_replay_buffer,
+                search_control_archive=search_control_archive,
+                run_identity=candidate_archive.run_identity,
             )
-            obsolete_replay_sidecar_filename = None
-            if should_save_replay_sidecar:
-                new_replay_sidecar_path = _new_rl_replay_sidecar_path(
-                    latest_checkpoint_path,
-                    iteration + 1,
-                )
-                _save_rl_replay_sidecar(
-                    new_replay_sidecar_path,
-                    completed_iteration=iteration + 1,
-                    replay_buffer=replay_buffer,
-                    champion_replay_buffer=champion_replay_buffer,
-                    search_control_archive=search_control_archive,
-                )
-                checkpoint_previous_replay_sidecar_filename = replay_sidecar_filename
-                checkpoint_replay_sidecar_filename = new_replay_sidecar_path.name
-                obsolete_replay_sidecar_filename = previous_replay_sidecar_filename
             save_checkpoint(
                 model,
                 optimizer,
@@ -10025,17 +10745,13 @@ def main(argv=None):
                     'best_model_state_dict': champion_state,
                     'best_iteration': best_iteration,
                     'recent_evaluation_champions': recent_evaluation_champions,
+                    'historical_learner': historical_learner,
                     'il_anchor_state_dict': anchor_state,
-                    'replay_state_file': checkpoint_replay_sidecar_filename,
-                    'replay_state_iteration': (
-                        iteration + 1
-                        if should_save_replay_sidecar
-                        else replay_sidecar_iteration
-                    ),
-                    'replay_state_previous_file': (
-                        checkpoint_previous_replay_sidecar_filename
-                    ),
+                    'replay_state_file': new_replay_sidecar_path.name,
+                    'replay_state_iteration': iteration + 1,
+                    'replay_state_previous_file': replay_sidecar_filename,
                     'replay_positions_ema': replay_positions_ema,
+                    'value_head_warmup_iterations': value_warmup_iterations,
                     'eval_score_rate_ema': eval_score_rate_ema,
                     'eval_true_win_rate_ema': eval_true_win_rate_ema,
                     'elo_coordinator_state': elo_coordinator.state_dict(),
@@ -10067,19 +10783,14 @@ def main(argv=None):
                     ),
                 },
             )
-            if should_save_replay_sidecar:
-                replay_sidecar_migration_pending = False
-                replay_sidecar_iteration = iteration + 1
-                previous_replay_sidecar_filename = (
-                    checkpoint_previous_replay_sidecar_filename
-                )
-                replay_sidecar_filename = checkpoint_replay_sidecar_filename
-                _remove_obsolete_rl_replay_sidecar(
-                    latest_checkpoint_path,
-                    obsolete_replay_sidecar_filename,
-                    current_filename=replay_sidecar_filename,
-                    previous_filename=previous_replay_sidecar_filename,
-                )
+            _remove_obsolete_rl_replay_sidecar(
+                latest_checkpoint_path,
+                previous_replay_sidecar_filename,
+                current_filename=new_replay_sidecar_path.name,
+                previous_filename=replay_sidecar_filename,
+            )
+            previous_replay_sidecar_filename = replay_sidecar_filename
+            replay_sidecar_filename = new_replay_sidecar_path.name
             _finish_stage('checkpoint')
             gc.collect()
             _finish_stage('gc')
@@ -10214,6 +10925,14 @@ def main(argv=None):
                     return float(default)
                 return value if math.isfinite(value) else float(default)
 
+            trained_rows = int(train_metrics.get('trained_correction_rows', 0) or 0)
+            trained_summary = (
+                f"trained corrections ({trained_rows}) top1 "
+                f"{_audit_metric('trained_correction_top1_before'):.1%}->"
+                f"{_audit_metric('trained_correction_top1_after'):.1%}, "
+                f"KL gain {_audit_metric('trained_correction_kl_reduction'):+.3f} | "
+                if trained_rows else "trained corrections n/a | "
+            )
             train_summary = (
                 f"{total_train_steps} x {base_batch_size:,} | replay rows/games "
                 f"{replay_coverage:.0%}/{float(replay_quality_stats.get('train_game_coverage', 0.0) or 0.0):.0%}, "
@@ -10222,7 +10941,7 @@ def main(argv=None):
                 f"loss {avg_loss:.3f} (P {avg_policy:.3f}, V {avg_value:.3f}) | "
                 f"policy top1/top3 {float(train_metrics.get('policy_top1_acc', 0.0) or 0.0):.1%}/"
                 f"{float(train_metrics.get('policy_top3_acc', 0.0) or 0.0):.1%} | "
-                f"correction audit top1 "
+                f"{trained_summary}held-out corrections top1 "
                 f"{_audit_metric('correction_audit_top1_before'):.1%}->"
                 f"{_audit_metric('correction_audit_top1_after'):.1%}, "
                 f"KL {_audit_metric('correction_audit_target_kl_reduction'):+.3f}, "
@@ -10254,6 +10973,20 @@ def main(argv=None):
                 f"opening std ratio {float(train_metrics.get('value_std_ratio_opening', value_std_ratio) or value_std_ratio):.2f} | "
                 f"replay age {age_summary}"
             )
+            if brier_change is not None:
+                value_summary += (
+                    f" | holdout Brier gain {brier_change['reduction']:+.4f} "
+                    f"(SE {brier_change['game_cluster_se']:.4f}, {brier_change['games']} games)"
+                )
+            if optimizer_brier_change is not None:
+                value_summary += (
+                    f" | optimizer alone {optimizer_brier_change['reduction']:+.4f} "
+                    f"(SE {optimizer_brier_change['game_cluster_se']:.4f})"
+                )
+            if general_holdout_after is not None and general_holdout_after.wdl_calibration:
+                wdl_all = general_holdout_after.wdl_calibration['all']
+                if 'score_bias' in wdl_all:
+                    value_summary += f" | holdout W-L bias {wdl_all['score_bias']:+.3f}"
             if eval_infrastructure_failed:
                 eval_summary = (
                     "MCTS skipped after transient inference failure; "
@@ -10263,9 +10996,13 @@ def main(argv=None):
                 arena_status = (paired_arena_result or {}).get('status', 'unavailable')
                 eval_parts = [
                     f"paired arena {arena_status}: {score_rate:.1%} "
-                    f"(W/D/L {eval_wins}/{eval_draws}/{eval_losses}, {int(eval_games_total or 0)} games)"
+                    f"(W/D/L {eval_wins}/{eval_draws}/{eval_losses}, {eval_unresolved} unresolved, "
+                    f"{int(eval_games_total or 0)} scored)"
                     if score_rate is not None else f"paired arena {arena_status}, no paired score recorded"
                 ]
+                played = (paired_arena_result or {}).get('dispatched_games')
+                if played and played != eval_games_total:
+                    eval_parts.append(f"{played} played including lookahead")
                 if no_mcts_score_rate is not None:
                     eval_parts.append(f"periodic raw-NN {no_mcts_score_rate:.1%}")
                 if anchor_score_rate is not None:
@@ -10287,22 +11024,21 @@ def main(argv=None):
                     eval_parts.append(
                         f"fixed IL {anchor_score_rate:.1%} (LB {float(anchor_score_lower_bound or 0.0):.1%})"
                     )
-                historical_score = train_metrics.get('historical_eval_score_rate')
-                if historical_score is not None:
-                    eval_parts.append(
-                        f"champion {train_metrics['historical_eval_iteration']} "
-                        f"{historical_score:.1%} (LB {train_metrics['historical_eval_score_lower_bound']:.1%})"
-                    )
                 eval_summary = " | ".join(eval_parts)
             elif no_mcts_score_rate is not None:
-                until_mcts_eval = eval_every - (iteration_number % eval_every)
                 eval_summary = (
                     f"NN-only {no_mcts_score_rate:.1%} (W/D/L {no_mcts_wins}/{no_mcts_draws}/{no_mcts_losses}) "
                     f"| MCTS eval in {until_mcts_eval} iter"
                 )
             else:
-                until_mcts_eval = eval_every - (iteration_number % eval_every)
                 eval_summary = f"not scheduled; MCTS eval in {until_mcts_eval} iter"
+
+            historical_score = train_metrics.get('historical_eval_score_rate')
+            if historical_score is not None:
+                eval_summary += (
+                    f" | vs {train_metrics['historical_eval_reference']} {train_metrics['historical_eval_iteration']} "
+                    f"{historical_score:.1%} ({train_metrics['historical_eval_games']} games)"
+                )
 
             bottleneck, bottleneck_share = dominant_stage(iteration_stage_times)
             stage_summary = _format_iteration_stage_summary(iteration_stage_times)
@@ -10319,6 +11055,8 @@ def main(argv=None):
                     ),
                     ("search", search_summary),
                     ("learning", train_summary),
+                    ("transfer", _format_holdout_transfer(iteration_policy_transfer)),
+                    ("replay", version_stats.format_mix()),
                     ("value", value_summary),
                     ("evaluation", eval_summary),
                     ("decision", promotion_status),

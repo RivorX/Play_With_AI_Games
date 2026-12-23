@@ -83,17 +83,60 @@ Najważniejsze artefakty:
 
 ### RL — Reinforcement Learning
 
-Po uruchomieniu `python .\chess\scripts\train_rl.py` wybierz `NEW → SELECT`, aby rozpocząć trening z wybranego checkpointa IL. Trener odczytuje z niego architekturę i dobiera profil przed uruchomieniem workerów. Do kontynuacji treningu RL służy `RESUME`. W menu wyboru wag pliki powyżej 128 MiB pokazują ścieżkę, rozmiar i datę. Trener wczytuje ich metadane dopiero po wyborze pliku.
+V9 i V10 korzystają z jednego trenera RL84. Parametry uczenia, replayu i ważenia próbek ustawia się wspólnie w `chess/config/default.yaml`, a wyszukiwanie w `chess/config/search.yaml`. Profil modelu określa m.in. kodowanie planszy i dostępne głowice. Każda architektura zachowuje własne checkpointy oraz stan replayu.
+
+Uruchom `python chess/scripts/train_rl.py` bez argumentów. Przy pierwszym starcie trener preferuje najlepszy checkpoint IL V10 i zaczyna z pustym buforem replay. Dla V10 checkpointy trafią do `chess/models/RL/nested_cnn_v10/RL84/`. Aby trenować V9 tym samym algorytmem, uruchom `python chess/scripts/train_rl.py --architecture se_cnn_v9`. Jeśli seria ma już zapisane dane, pojawi się menu. Wybierz `RESUME`, aby kontynuować trening.
+
+Opcja `--menu` otwiera menu również przy pierwszym starcie. Wybierz `NEW → SELECT`, aby wskazać inny checkpoint IL. Trener odczytuje z niego architekturę i dobiera profil przed uruchomieniem workerów.
+
+Domyślny optymalizator RL to AdamW. V10 obsługuje także `reinforcement_learning.optimizer: normuon` z niezależnym ustawieniem `reinforcement_learning.normuon_axis` (`row` lub `column`). Brak ustawienia oznacza `row`, tak jak we wcześniejszych przebiegach RL. Oś używana w IL nie przechodzi automatycznie do RL. RESUME wymaga zgodności optymalizatora i osi z checkpointem. Aby porównać inną konfigurację od tych samych wag, użyj TRANSFER w oddzielnej serii. Rozpocznie ona nowy harmonogram z pustym replayem i stanem optymalizatora.
 
 `NEW → DEFAULT` preferuje najlepszy checkpoint IL V10, a w razie jego braku szuka V9. Parametr `--architecture` pozwala ograniczyć start do wskazanej architektury. Nowe bufory replay zapisują pola binarne planszy po jednym bicie. Przy wznowieniu starszego treningu bufor zachowuje dotychczasowy format zapisu.
+
+Przy nowym starcie z IL pierwsze trzy iteracje uczą głowice value i ich zadania pomocnicze. Policy i wspólny korpus zachowują wtedy wagi IL. W V9 zamrożone są również statystyki BatchNorm. V10 może dodatkowo trenować swoją gałąź One-BN. Pierwsza iteracja dopasowuje WDL na zakończonych partiach treningowych. Log pokazuje osobno wpływ optymalizatora na błąd Brier. Po rozgrzewce trener sprawdza model na arenie MCTS i od kolejnej iteracji uczy całą sieć. Długość rozgrzewki ustawia `reinforcement_learning.training.value_head_warmup_iterations`. Wartość 0 pozwala od początku uczyć całą sieć. RESUME kontynuuje harmonogram z checkpointu. Starsze serie bez tego pola pomijają rozgrzewkę.
+
+Przy wczytaniu replayu sprzed wersji 12 trener odrzuca błędne priorytety trudnych pozycji i odbudowuje ich archiwum z nowych partii. Wyniki, ruchy i oceny Q zachowują dotychczasowe znaczenie. [Wyniki porównań z IL i opis prób](docs/experiments.md#czy-po-kalibracji-wdl-sieć-uczy-się-dalej) znajdują się w dzienniku eksperymentów.
 
 W każdej iteracji jeden model gra oboma kolorami. Zwykle jest nim learner. Jeśli w dwóch kolejnych ocenach MCTS nawet górna granica wyniku (wynik + 1,28 × błąd standardowy dla par otwarć) pozostaje poniżej 50%, champion generuje partie i odświeża targety replayu przez jedną iterację. Learner nadal trenuje i gra na arenie. Potem wraca do self-play. Kolejne przełączenie wymaga dwóch nowych regresji. Samo odrzucenie promocji ani wynik bez MCTS nie przełączają modelu.
 
 Adaptacyjny Gumbel MCTS dostarcza targetów Policy dla replayu. Zakończone partie uczą WDL, a pozycje z partii uciętych zachowują sygnał Policy i dostępne targety z searchu. Champion rehearsal korzysta z zachowanych pozycji w replayu.
 
-V10 domyślnie mierzy rozrzut ocen WDL na stałych pozycjach self-play i dopasowuje minimalny zakres Q w Gumbel MCTS. Jest to ustawienie eksperymentalne. Aby porównać je ze stałym zakresem, ustaw `reinforcement_learning.search.gumbel_calibrate_q_range` na `false`. Przy wczytywaniu replayu sprzed wersji 9 starsze średnie Q z eksploracji są pomijane do czasu odświeżenia pozycji. Wyniki partii i targety Policy pozostają dostępne.
+Od wersji 13 replay zapisuje przy każdej pozycji wersję aktora, wersję nauczyciela MCTS oraz najlepszy legalny ruch sieci i jego prawdopodobieństwo przed eksploracją. Wersja oznacza numer ostatniej zakończonej iteracji danego modelu w tej serii. Odświeżenie targetu zmienia tylko wersję nauczyciela. Cztery pola zajmują łącznie 12 bajtów na miejsce w buforze.
+
+Opcja `reinforcement_learning.replay.version_weight` reguluje udział nowszych celów w stracie policy. Przy wartości 0 każda próbka zachowuje wagę wynikającą z wyszukiwania. Przy wartości 0,5 mnożniki dla celu aktualnego oraz starszego o 1, 2, 3 i co najmniej 4 aktualizacje wynoszą kolejno 1,00, 0,85, 0,75, 0,68 i 0,625. Trener normalizuje wagi tych próbek do pierwotnej sumy w batchu. Nadal wykorzystuje wcześniejsze partie i zachowuje ich wagi WDL. Pomija próbki bez wersji nauczyciela, dowody solvera oraz osobny bufor championa. Podczas rozgrzewki value i awaryjnego self-play championem wyłącza ważenie po wersji.
+
+Wiersz `replay` w podsumowaniu iteracji zestawia udział pobrań z udziałem w sumie wag policy po korektach. Nauczyciel oznacza wersję sieci użytej w ostatnim wyszukiwaniu dla danej pozycji. W `train_exposures_json.versions` trener zapisuje te dane z podziałem na aktora, nauczyciela i bufor oraz średnią ważoną KL między targetem a siecią przed krokiem optymalizatora. KL dotyczy treningu, więc do sprawdzania generalizacji służą osobne partie odłożone przed treningiem. Nowe pliki replayu zawierają też identyfikator serii, który trener porównuje z checkpointem przy wznawianiu.
+
+W sekcji `reinforcement_learning.losses` ustawienie `policy_retention_weight` zwiększa wagę pozycji, gdy sieć traci pewność co do ruchu potwierdzonego przez MCTS, a target nadal przypisuje mu większe prawdopodobieństwo. Wzmocnienie rośnie liniowo między spadkiem o 0,5 a 6,5 punktu procentowego. Przy domyślnej wadze 0,75 mnożnik rośnie od 1 do 1,75. Oddzielny parametr `policy_stale_discount` obniża wagę słabych zmian ruchu ze starszej wersji przy zmianie prawdopodobieństwa od 2 do 20 punktów procentowych. Obie wagi konfiguracyjne mieszczą się w zakresie 0–1. Pomiar dotyczy zmiany prawdopodobieństwa jednego ruchu w bieżącym forwardzie treningowym. Pomija pozycje lustrzane, dowody solvera, targety innej wersji nauczyciela oraz próbki bez danych aktora. Nie wymaga drugiego forwardu.
+
+Dwa opcjonalne mechanizmy pozwalają sprawdzić, czy ograniczenie zapominania pomaga konkretnej architekturze. Oba są domyślnie wyłączone.
+
+- `reinforcement_learning.losses.adaptive_policy_protection` reguluje dodatkową ochronę przy bliskim wyniku dwóch legalnych ruchów. Przy 0 działa dotychczasowa reguła. Przy 1 trener bierze większą z dwóch wartości wzmocnienia. Nowa reguła osiąga pełną siłę przy spadku prawdopodobieństwa potwierdzonego ruchu o 2 p.p. i braku przewagi nad rywalem. Wygasa przy przewadze 10 p.p. Wartości pośrednie interpolują między dotychczasową regułą i silniejszą ochroną. Maksymalne wzmocnienie nadal ustala `policy_retention_weight`.
+- `reinforcement_learning.training.dynamic_backbone_lr: true` włącza w AdamW mnożnik 0,75–1,00 dla części wspólnej. Głowice zachowują LR z harmonogramu. Decyzja dotyczy następnej iteracji i wymaga co najmniej 20 partii walidacyjnych, 256 wcześniejszych trafień zgodnych z MCTS i 64 korekt. Gdy straty netto na potwierdzonych ruchach przewyższają zysk na korektach o więcej niż jeden błąd standardowy top‑1, a ogólne top‑1 lub KL potwierdza regresję, mnożnik spada. Przy niepogorszonym top‑1 i KL wraca o 0,125 w stronę 1. Brak danych pozostawia dotychczasową wartość. RESUME odtwarza mnożnik ze stanu AdamW. Starszy checkpoint zaczyna od 1.
+
+W głównym CSV oraz `*_progress.csv` można porównać `adaptive_policy_protection`, `backbone_lr_factor` i `next_backbone_lr_factor` z wynikami policy. Po włączeniu regulatora odłożone partie self-play służą do walidacji. Osobna arena pozostaje niezależną oceną siły gry.
+
+Kolumny `corrections_rank2_to_top1_pct` i `corrections_rank3plus_to_top1_pct` w `*_progress.csv` pokazują przejęcia korekt z drugiego miejsca oraz z trzeciego lub dalszego. Każda grupa ma osobny licznik pozycji. W `train_exposures_json` pod `holdout_policy_transfer.corrections.by_initial_rank` są też liczby awansów i spadków oraz średnia zmiana prawdopodobieństwa ruchu docelowego.
+
+W sekcji `reinforcement_learning.losses` parametr `correction_rank_weight` ustala wagę dodatkowej straty rankingowej w zakresie 0–1. Domyślna wartość wynosi 0,75. Zero pomija obliczenia rankingu obu głowic policy i zachowuje uczenie z całego rozkładu MCTS. `correction_rank_curve` wybiera ogranicznik dodatniej części błędu marginesu. Domyślne `tanh` szybko wygasza gradient przy dużej różnicy logitów. Eksperymentalne `atan` zachowuje wówczas większy gradient. `correction_confidence_weight` reguluje dodatkowe ważenie według różnicy prawdopodobieństw dwóch najlepszych ruchów w rozkładzie docelowym i zgodności ocen Q.
+
+W `*_progress.csv` porównuj `trained_correction_kl_reduction` z `heldout_correction_kl_reduction`. Wartość dodatnia oznacza zbliżenie policy do celu. `rechecked_same_move_pct` pokazuje, ile z `rechecked_corrections` zachowało pierwszy ruch przy ponownym wyszukiwaniu przed filtrem akceptacji. Wynik może zależeć od zmiany wag aktora i budżetu. `train_draws_per_replay_position` dzieli liczbę zastosowanych próbek, w tym z bufora championa, przez rozmiar głównego replay. `train_draws_per_new_position` używa w mianowniku tylko nowych pozycji.
+
+W pliku `*_data_quality.csv` pole `train_exposures_json` zawiera statystyki wag w `policy_drift` i bilans uzyskanych oraz utraconych trafień w `holdout_policy_transfer`. Trener sprawdza ten bilans na odłożonych partiach w każdej iteracji. Ostrzeżenie o spadku top-1 pojawia się przy co najmniej 20 partiach, gdy spadek przekracza dwa błędy standardowe obliczone z grupowaniem według partii. To sygnał diagnostyczny. O promocji nadal decyduje arena.
+
+Podczas liniowej rozgrzewki LR z zamrożonym trunkiem opcja `reinforcement_learning.training.value_warmup_min_lr_ratio` ustala minimalną część bazowego LR. Przy domyślnej rozgrzewce value po IL kolejne trzy iteracje używają ⅔, ⅔ i 1 bazowego LR. Wartość 0 przywraca zwykłą rozgrzewkę liniową. Wspólny trening policy i value zachowuje swój harmonogram. Wznowienie kontynuuje bieżącą iterację harmonogramu.
+
+Opcja `reinforcement_learning.training.tail_weight_averaging` ogranicza wpływ pojedynczych batchy na parametry sieci. Przy ponad 48 krokach trener włącza do średniej każdy krok od 75% aktualizacji do jej końca. Przy 144 krokach są to kroki od 108 do 144 włącznie. W krótkich aktualizacjach od 12 do 48 kroków trener uśrednia pięć równomiernie rozłożonych punktów z ostatniej jednej trzeciej aktualizacji. W pamięci utrzymuje jedną bieżącą średnią. Końcowy model trafia do audytu, areny, checkpointu i kolejnej iteracji. AdamW zachowuje momenty, a BatchNorm statystyki z treningu.
+
+Kolumna `averaged_snapshots` podaje liczbę stanów wag wykorzystanych do obliczenia średniej. Dla 144 kroków będzie to 37, a dla 138 kroków 35. W starszych przebiegach trener wykorzystywał cztery stany. Wartość 0 oznacza zachowanie wag z ostatniego wykonanego kroku. Dzieje się tak przy wyłączonej opcji, rozgrzewce value, zerowej wadze policy lub value, mniej niż 12 zaplanowanych krokach albo pominięciu kroku przez zabezpieczenia. Parametry bez gradientu w którymkolwiek pomiarze zachowują ostatnią wartość.
+
+Po każdej ukończonej iteracji trener zapisuje replay, a następnie aktualizuje `latest.pt`. Przy przenoszeniu treningu zachowaj także plik `latest.replay.iter-*.pt` wskazany przez pole `replay_state_file` checkpointu. Przy wznowieniu starszej serii trener ostrzeże, jeśli zapis replayu pochodzi z wcześniejszej iteracji.
+
+Gumbel MCTS domyślnie mierzy rozrzut ocen WDL na stałych pozycjach self-play zakodowanych dla wybranego modelu i dopasowuje minimalny zakres Q. Jest to ustawienie eksperymentalne. Aby porównać je ze stałym zakresem, ustaw `reinforcement_learning.search.gumbel_calibrate_q_range` na `false`. Przy wczytywaniu replayu sprzed wersji 9 starsze średnie Q z eksploracji są pomijane do czasu odświeżenia pozycji. Wyniki partii i targety Policy pozostają dostępne.
 
 Learner kontynuuje uczenie niezależnie od promocji championa. Domyślnie co cztery iteracje jedna arena SPRT porównuje modele na otwarciach ze zmianą kolorów. Brak rozstrzygnięcia pozostawia championa. Wariant `legacy_funnel` zachowuje selekcję i osobną arenę confirmation. Porównania learnera z zamrożonym IL i poprzednim championem mierzą postęp na stałym budżecie MCTS. Szczegóły pomiarów i konfiguracji opisuje [audyt RL83](docs/rl83-audit.md).
+
+Sekcja „Siła gry i awanse modelu” jest widoczna od pierwszej iteracji. Przed pierwszym meczem pokazuje status areny. W razie braku otwarć do promocji wynik pozostaje pusty. Gdy w podstawowej puli zostaje mniej niż dwie dostępne pozycje, arena `paired_sprt` przygotowuje kolejną pulę z lokalnych plików `chess/data/lichess_elite_*.pgn`. Każda dodatkowa pula zawiera 1536 pozycji z 24 rodzin otwarć. Przygotowanie może wydłużyć pierwszy start. Zachowaj pliki `chess/logs/promotion_paired_*.json` i rejestr rezerwacji `promotion_holdout_allocations.sqlite3`, żeby kolejne przebiegi korzystały ze wspólnej historii.
 
 Stockfish nie jest uczestnikiem treningu: służy wyłącznie do niezależnego raportowania Elo. Self-play, targety i promotion pozostają całkowicie wewnętrzne dla modelu i MCTS.
 
@@ -103,7 +146,45 @@ Najważniejsze artefakty:
 - `chess/models/RL/` — latest/best checkpointy i stan wznowienia,
 - `chess/logs/csv/RL_*.csv` — główne metryki treningu,
 - `chess/logs/csv/*_data_quality.csv` — replay, targety i zachowanie MCTS,
-- `chess/logs/csv/*_performance.csv` — throughput, czasy i batching.
+- `chess/logs/csv/*_performance.csv` — throughput, czasy i batching,
+- `chess/logs/csv/*_progress.csv` — skrót z jednym wierszem na zakończoną iterację, bez zagnieżdżonego JSON.
+
+### Jak czytać bieżący trening RL
+
+Zacznij od `*_progress.csv`. Każdy wiersz opisuje jedną iterację. W głównym CSV od wersji 82 znajdziesz także szczegóły pomiarów, w tym liczebności grup, wyniki przed aktualizacją i po niej oraz przebieg testu promocji. Przy odczycie starszych logów część liczb można odzyskać z `train_exposures_json`. Brak pomiaru pozostawia puste pole.
+
+| Pytanie | Co sprawdzić w `*_progress.csv` |
+|---|---|
+| Czy model gra lepiej? | Zestaw `arena_pct` z `arena_se_pp`, liczbą partii i różnych otwarć oraz budżetem wyszukiwania. `best_iteration_before` identyfikuje rywala, a `best_iteration` uwzględnia decyzję o promocji. Porównuj Elo przy tym samym budżecie i sprawdzaj przedziały 95%. |
+| Co się uczyło? | `training_phase`, `policy_update_steps` i `value_update_steps` opisują aktywne cele w wykonanych krokach. Wspólny krok liczy się raz dla każdego celu. `grad_skipped_steps` dotyczy niestabilnych gradientów, a `grad_no_active_objective_steps` braku aktywnego celu. |
+| Czy policy przyswaja korekty? | Porównaj `trained_correction_gain_pp` z `heldout_correction_gain_pp`. Sprawdź też `prior_agreement_net`, żeby wykryć utratę wcześniejszych trafień. `holdout_top3_gain_pp` i `holdout_mrr_gain` wykryją zmianę rankingu ruchu MCTS nawet przy stałym top‑1. MRR to średnia z odwrotności miejsca ruchu. |
+| Ile nowych ruchów sieć przyswaja, a ile zapomina? | `corrections_learned_pct` to odsetek wcześniej nietrafionych korekt MCTS, które sieć po aktualizacji wskazała jako pierwsze. `prior_agreement_forgotten_pct` to odsetek utraconych trafień wśród wcześniej trafionych ruchów zgodnych z wyborem aktora i MCTS. Grupy mają różne rozmiary, więc do bilansu służą liczby `corrections_net` i `prior_agreement_net`. |
+| Skąd pochodzi poprawa WDL? | `holdout_calibration_brier_reduction` mierzy efekt kalibracji po IL, a `holdout_optimizer_brier_reduction` zmianę po treningu. Dodatnia liczba oznacza poprawę. Porównaj ją z `holdout_optimizer_brier_se`. Błędy standardowe zmian Brier, KL i top‑1 uwzględniają grupowanie pozycji według partii. |
+| Które próbki trafiają do treningu? | `selfplay_actor` i `actor_version` wskazują źródło bieżących partii. Porównaj `policy_drift_pp` z `older_policy_drift_pp`. `fresh_corrections_drawn_pct` mierzy odsetek unikalnych świeżych korekt w wykonanych krokach. Skuteczność uczenia tych ruchów oceniaj osobno na odłożonych partiach. |
+
+`mcts_eval_scheduled` opisuje plan na bieżącą iterację. `mcts_eval_in_iterations` podaje odstęp do następnego zaplanowanego testu. Wynik rozegranej areny i decyzja o promocji są w osobnych polach `arena_status` oraz `promotion_status`.
+
+### Kiedy learner zostaje nowym best
+
+W protokole `paired_sprt` każdy kandydat gra własny mecz przeciwko aktualnemu best. Jedną obserwacją jest średnia z dwóch partii z tego samego otwarcia po zamianie kolorów. Wyniki innych iteracji, testu bez MCTS i meczu ze stałym modelem IL służą do diagnostyki. Każda wersja wag rozpoczyna osobny test.
+
+Domyślnie arena bada hipotezy o wyniku do 50% i od 55%. Co 32 partie sprawdza dwa wskaźniki E. Osiągnięcie przez `arena_promote_e` progu 20 przemawia za awansem, a przez `arena_reject_e` progu 10 za odrzuceniem. Progi wynikają z odwrotności `arena_alpha` i `arena_beta`. Gdy po 256 partiach żadna granica nie została przekroczona, wynik pozostaje nierozstrzygnięty. Przy wyczerpaniu dostępnej puli otwarć obowiązują też warunki matematycznej niemożliwości hipotezy. Szczegóły decyzji zawiera `arena_reason`.
+
+W metodzie `finite_population_horizon_bets_v2` siła kolejnego zakładu na awans zależy od dotychczasowych wyników par, ich rozrzutu, wielkości puli i ustalonego przed meczem limitu. Dzięki temu test lepiej wykorzystuje końcówkę budżetu przy niewielkiej przewadze. Wynik powyżej 50% sam w sobie nie wystarcza do awansu. Poziom ryzyka 5% dotyczy jednego meczu przy losowaniu otwarć bez zwracania. W całej serii testującej wielu kandydatów ryzyko choć jednego błędnego awansu może być większe.
+
+Przy centralnej inferencji pracownicy dostają po dwie serie w jednym uruchomieniu. Arena sprawdza wyniki w kolejności wylosowanych otwarć, niezależnie od kolejności zakończenia partii. Do wyniku wchodzi tylko pierwsza część meczu potrzebna do rozstrzygnięcia. `arena_dispatched_games` obejmuje także partie rozegrane z wyprzedzeniem, a `eval_games` obejmuje wyłącznie partie ocenione. Liczbę uruchomień podaje `arena_dispatches`. Pole `pair_quarters` w `promotion_arena_json` zapisuje kolejne wyniki par w ćwiartkach punktu, co pozwala odtworzyć test według wersji zapisanej w `test_method`.
+
+Główny wykres `chess/logs/RL_*.png` powstaje od pierwszej zakończonej iteracji. Pokazuje wyniki areny, self-play i dopływ próbek, optymalizację oraz generalizację. Straty są pokazane jako zmiana procentowa względem pierwszego pomiaru każdej serii. Legenda podaje ostatnie wartości bez przeliczenia. Zestaw je z trafnością na treningu, tempem uczenia i normą gradientów.
+
+Jeśli policy stoi w miejscu, sprawdź liczbę kroków z aktywnym celem policy. Podczas rozgrzewki value może ona wynosić zero. Przy ocenie WDL porównaj łączny spadek błędu Brier z efektem samego treningu. Pierwsza iteracja może obejmować także jednorazową kalibrację po IL. Wykresy korzystają z zapisanych pomiarów, więc starsze przebiegi mogą mieć mniej paneli.
+
+Na arenie 50% punktów oznacza równowagę, a kreski pokazują jeden błąd standardowy (SE) tam, gdzie go zapisano. Sprawdź również liczbę partii, budżet MCTS i numer modelu best. Rywal może się zmienić po promocji. Każdy budżet MCTS ma osobny trend Elo od drugiego pomiaru. Linia trendu obejmuje do pięciu pomiarów, a pionowe odcinki pokazują dostępne przedziały 95%.
+
+Na odłożonych partiach porównujemy tę samą sieć przed aktualizacją i po niej. Dodatni spadek KL oznacza lepszą zgodność z rozkładem MCTS, a dodatni spadek błędu Brier oznacza lepszą prognozę WDL. Bilans top‑1 w CSV to liczba zyskanych trafień pomniejszona o utracone. Wykres przelicza ten wynik na punkty procentowe w obrębie każdej grupy. Korekty i wcześniejsza zgodność obejmują tylko pozycje z odpowiednimi danymi z wyszukiwania. Kolejne iteracje mają różne próbki, więc tych zmian nie należy sumować jako przyrostu siły gry.
+
+W `chess/logs/details/` wykres `*_data_quality.png` pokazuje selekcję replayu, budżet MCTS, wagi próbek, wykorzystanie świeżych korekt, pamięć korekt i reanalizę. Grupy budżetów mogą różnić się trudnością pozycji. Porównując skuteczność korekt, sprawdzaj liczebność grup w ostatniej iteracji. Na wykresie kalibracji WDL dodatni wynik oznacza, że sieć przypisuje danemu wynikowi partii zbyt wysokie prawdopodobieństwo.
+
+Wykres `*_performance.png` rozdziela czas gry, treningu i ewaluacji. Pokazuje też kolejkę, transfery, pracę na drzewie i rozkład pracy między procesami. Wypełnienie batcha opisuje rozmiar paczki względem limitu. Sumy czasu wszystkich pracowników mogą przekroczyć czas rzeczywisty iteracji. W skróconym CSV pola bez pomiaru pozostają puste, a iteracja 0 służy wyłącznie jako punkt odniesienia dla Elo.
 
 ## Statystyki treningu
 

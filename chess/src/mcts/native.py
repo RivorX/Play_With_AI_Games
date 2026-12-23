@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 from filelock import FileLock
 
-_API_VERSION = 30
+_API_VERSION = 34
 _INSTANCE = None
 _INSTANCE_LOCK = threading.Lock()
 
@@ -260,6 +260,8 @@ class NativeMCTSKernels:
         lib.mcts_decode_replay_planes_f32.restype = ctypes.c_int32
         lib.mcts_decode_replay_planes_f16.argtypes = replay_decode_args
         lib.mcts_decode_replay_planes_f16.restype = ctypes.c_int32
+        lib.mcts_encode_move_hash.argtypes = [ctypes.c_int64, ctypes.c_int32]
+        lib.mcts_encode_move_hash.restype = ctypes.c_int32
         lib.mcts_encode_move_hashes.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -278,7 +280,7 @@ class NativeMCTSKernels:
         lib.mcts_completed_q.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
             ctypes.c_double, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
-            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
         ]
         lib.mcts_completed_q.restype = ctypes.c_int32
         lib.mcts_improved_policy.argtypes = [
@@ -351,10 +353,14 @@ class NativeMCTSKernels:
             ctypes.c_int32, ctypes.c_double, ctypes.c_int32,
         ]
         lib.mcts_forest_reroot.restype = ctypes.c_int32
+        lib.mcts_schedule_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ]
+        lib.mcts_schedule_batch.restype = ctypes.c_int32
         lib.mcts_forest_select_batch.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         lib.mcts_forest_select_batch.restype = ctypes.c_int32
         lib.mcts_forest_expand.argtypes = [
@@ -371,6 +377,14 @@ class NativeMCTSKernels:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
         ]
         lib.mcts_forest_backup_batch.restype = ctypes.c_int32
+        lib.mcts_forest_mark_terminal_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
+        ]
+        lib.mcts_forest_mark_terminal_batch.restype = ctypes.c_int32
+        lib.mcts_forest_export_action_proofs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32,
+        ]
+        lib.mcts_forest_export_action_proofs.restype = ctypes.c_int32
         lib.mcts_forest_export_node.argtypes = [
             ctypes.c_void_p, ctypes.c_int32,
             ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_double),
@@ -405,10 +419,16 @@ class NativeMCTSKernels:
     ) -> None:
         if boards.ndim < 2 or not boards.flags.c_contiguous:
             raise ValueError("boards must be a contiguous batched array")
-        if legal_indices.ndim != 2 or not legal_indices.flags.c_contiguous:
-            raise ValueError("legal_indices must be a contiguous matrix")
-        if legal_counts.dtype != np.int16 or not legal_counts.flags.c_contiguous:
-            raise ValueError("legal_counts must be contiguous int16")
+        rows = boards.shape[0]
+        if (legal_indices.ndim != 2 or legal_indices.shape[0] != rows
+                or legal_indices.dtype != np.int16 or not legal_indices.flags.c_contiguous):
+            raise ValueError("legal_indices must be a contiguous int16 matrix with one row per board")
+        if (legal_counts.dtype != np.int16 or legal_counts.shape != (rows,)
+                or not legal_counts.flags.c_contiguous):
+            raise ValueError("legal_counts must contain one contiguous int16 count per board")
+        if (output.shape != (rows, 2) or output.dtype != np.uint64
+                or not output.flags.c_contiguous or not output.flags.writeable):
+            raise ValueError("hash output must be writable contiguous uint64 with shape (rows, 2)")
         board_bytes = int(np.prod(boards.shape[1:], dtype=np.int64)) * int(boards.dtype.itemsize)
         status = self._library.mcts_hash_positions(
             _pointer(boards), int(boards.strides[0]), board_bytes,
@@ -994,6 +1014,12 @@ class NativeMCTSKernels:
         if status != 0:
             raise RuntimeError(f"mcts_v10_current_frame_pair failed with status {status}")
 
+    def encode_move_hash(self, move_hash: int, black: bool) -> int:
+        index = self._library.mcts_encode_move_hash(move_hash, int(black))
+        if index < 0:
+            raise ValueError(f"Invalid native policy move hash {move_hash}, black={black}")
+        return index
+
     def encode_move_hashes(
         self,
         move_hashes: np.ndarray,
@@ -1043,6 +1069,8 @@ class NativeMCTSKernels:
         output: np.ndarray,
         q_confidence_visits: float = 0.0,
         evidence: np.ndarray | None = None,
+        *,
+        normalize: bool = True,
     ) -> None:
         if evidence is not None and (
             evidence.dtype != np.float64 or evidence.shape != (visits.size, 4)
@@ -1056,6 +1084,7 @@ class NativeMCTSKernels:
             _pointer(visits), _pointer(value_sums), _pointer(priors), visits.size,
             raw_value, int(use_mixed_value), q_range_floor, q_confidence_visits,
             _pointer(output), None if evidence is None else _pointer(evidence),
+            int(normalize),
         )
         if status != 0:
             raise RuntimeError(f"mcts_completed_q failed with status {status}")
@@ -1227,6 +1256,7 @@ class NativeMCTSForest:
         self._next_tree_id = 1
         self._prepare_calls = 0
         self._released_since_compact = 0
+        self._nodes_after_compact = 0
         # Compaction only removes nodes made unreachable by changing or
         # releasing roots. Searches that keep the same roots can grow their
         # reachable trees, but a periodic compaction cannot reclaim anything.
@@ -1351,7 +1381,7 @@ class NativeMCTSForest:
                 continue
             edges = node.edges
             child_ids = np.full(len(edges.moves), -1, dtype=np.int32)
-            for edge_index, child in enumerate(edges.nodes):
+            for edge_index, child in enumerate(edges._nodes or ()):
                 if child is None:
                     continue
                 child_id = self._add_python_node(child, node_id, edge_index)
@@ -1387,7 +1417,8 @@ class NativeMCTSForest:
             node_id = self._node_ids.get(id(root))
             if node_id is None:
                 node_id = self._import_roots([root])[0]
-                roots_changed = True
+                # Adding a new game does not orphan any previous branches.
+                roots_changed = roots_changed or previous is not None
             elif previous is None or int(previous[1]) != int(node_id):
                 roots_changed = True
                 root_visits = int(getattr(root, "visit_count", 0) or 0)
@@ -1428,10 +1459,15 @@ class NativeMCTSForest:
             self._roots_changed_since_compact or roots_changed
         )
         self._prepare_calls += 1
+        # A full self-play batch can create 12k+ nodes per ply. Bound the
+        # discarded branches retained between sweeps by growth, not just plies.
+        # Amortize rebuilding the mapping if most of a large forest survives.
+        growth_limit = max(8192, self._nodes_after_compact // 2)
         if (
             self._roots_changed_since_compact
             and (
                 self._released_since_compact >= 8
+                or len(self.nodes) - self._nodes_after_compact >= growth_limit
                 or self._prepare_calls % 16 == 0
             )
         ):
@@ -1473,6 +1509,7 @@ class NativeMCTSForest:
         old_count = self.node_count
         if old_count <= 0:
             self.root_ids = []
+            self._nodes_after_compact = 0
             self._released_since_compact = 0
             self._roots_changed_since_compact = False
             return
@@ -1500,7 +1537,7 @@ class NativeMCTSForest:
         new_count = int(status)
         # Read the native int32 buffer directly so each loop gets a Python int
         # without allocating a NumPy scalar or a second Python list the size of
-        # the whole forest. Compaction runs at a fixed cadence in self-play.
+        # the whole forest.
         old_to_new_ids = memoryview(old_to_new).cast("B").cast("i")
         new_nodes = [None] * new_count
         for old_id, new_id in enumerate(old_to_new_ids):
@@ -1512,6 +1549,7 @@ class NativeMCTSForest:
             raise error
 
         self.nodes = new_nodes
+        self._nodes_after_compact = new_count
         self._node_ids = {id(node): node_id for node_id, node in enumerate(new_nodes)}
         self._native_expanded = {
             old_to_new_ids[old_id]
@@ -1617,18 +1655,42 @@ class NativeMCTSForest:
         self._node_ids[id(child)] = leaf_id
         return child
 
-    def select_batch(self, game_indices):
-        game_indices = np.ascontiguousarray(game_indices, dtype=np.int32)
-        root_ids = np.ascontiguousarray(
-            [self.root_ids[int(index)] for index in game_indices],
-            dtype=np.int32,
+    def schedule_batch(self, remaining, windows, roots, capacity, cursor):
+        """Schedule one pass, respecting expansion barriers and feedback windows."""
+        games = len(remaining)
+        if not (games == len(roots) == len(windows) == len(self.root_ids)):
+            raise ValueError("MCTS scheduler requires one budget, window and ID per root")
+        if not (0 <= cursor < games and 0 < capacity <= 0x7fffffff):
+            raise ValueError("Invalid MCTS schedule cursor or capacity")
+        for i, root in enumerate(roots):
+            if root is not None and not root.expanded:
+                windows[i] = 1
+        state = np.asarray((remaining, windows, self.root_ids), dtype=np.int32)
+        offset = 2 * games
+        output = np.empty(offset + 2 * capacity, dtype=np.int32)
+        count = self._lib.mcts_schedule_batch(
+            _pointer(state), _pointer(output), games, capacity, cursor,
         )
+        if count <= 0 or count > capacity:
+            raise RuntimeError(f"Native MCTS scheduler made no progress (count={count})")
+        remaining[:] = state[0].tolist()
+        indices = output[offset:offset + count].tolist()
+        ids = output[offset + capacity:offset + capacity + count]
+        return indices, ids, output[:games].tolist(), (indices[-1] + 1) % games
+
+    def select_batch(self, game_indices, *, return_proofs=False):
+        root_ids = np.asarray([self.root_ids[int(i)] for i in game_indices], dtype=np.int32)
+        return self.select_root_ids(root_ids, return_proofs=return_proofs)
+
+    def select_root_ids(self, root_ids, *, return_proofs=False):
+        root_ids = np.ascontiguousarray(root_ids, dtype=np.int32)
         count = int(root_ids.size)
         selection_ids = np.empty(count, dtype=np.int32)
         leaf_ids = np.empty(count, dtype=np.int32)
         parent_ids = np.empty(count, dtype=np.int32)
         parent_edges = np.empty(count, dtype=np.int32)
         depths = np.empty(count, dtype=np.int32)
+        solved_values = np.empty(count, dtype=np.int8)
         try:
             status = self._lib.mcts_forest_select_batch(
                 self._context,
@@ -1639,11 +1701,12 @@ class NativeMCTSForest:
                 _pointer(parent_ids),
                 _pointer(parent_edges),
                 _pointer(depths),
+                _pointer(solved_values),
             )
         except OSError as error:
             self._poison_and_discard(error)
             raise
-        if status != 0:
+        if status not in (0, 1):
             self._raise_native_failure("mcts_forest_select_batch", status)
         try:
             leaves = [
@@ -1656,6 +1719,9 @@ class NativeMCTSForest:
             # or compacting this context.
             self._poison_and_discard(error)
             raise
+        if return_proofs:
+            known = solved_values if status else None
+            return leaves, selection_ids, depths, known
         return leaves, selection_ids, depths
 
     def sync_expansions(self, nodes) -> None:
@@ -1720,6 +1786,67 @@ class NativeMCTSForest:
             raise
         if status != 0:
             self._raise_native_failure("mcts_forest_backup_batch", status)
+
+    def mark_terminal(self, selection_ids, exact_values) -> None:
+        """Record exact leaf WDL values and propagate proofs without backing up.
+
+        Values are from each selected leaf's side-to-move perspective and must
+        be -1 (loss), 0 (draw), or +1 (win). The caller still backs up every
+        selected path together through :meth:`backup_batch`.
+        """
+        selection_ids = np.ascontiguousarray(selection_ids, dtype=np.int32)
+        raw_values = np.asarray(exact_values)
+        try:
+            numeric_values = np.asarray(raw_values, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("native terminal values must be numeric WDL values") from error
+        if not np.all(np.isfinite(numeric_values)) or np.any(
+            (numeric_values != -1.0)
+            & (numeric_values != 0.0)
+            & (numeric_values != 1.0)
+        ):
+            raise ValueError("native terminal values must be in {-1, 0, +1}")
+        exact_values = np.ascontiguousarray(numeric_values, dtype=np.int8)
+        if selection_ids.size != exact_values.size:
+            raise ValueError("native terminal proof batch size mismatch")
+        if not selection_ids.size:
+            return
+        try:
+            status = self._lib.mcts_forest_mark_terminal_batch(
+                self._context,
+                _pointer(selection_ids),
+                _pointer(exact_values),
+                int(selection_ids.size),
+            )
+        except OSError as error:
+            self._poison_and_discard(error)
+            raise
+        if status != 0:
+            self._raise_native_failure("mcts_forest_mark_terminal_batch", status)
+
+    def root_action_proofs(self):
+        """Return None for roots without proofs, otherwise WDL with 2 for unknown."""
+        proofs = []
+        for root_id in self.root_ids:
+            count = len(self.nodes[root_id].edges.moves)
+            values = np.empty(count, dtype=np.int8)
+            try:
+                status = int(self._lib.mcts_forest_export_action_proofs(
+                    self._context,
+                    int(root_id),
+                    _pointer(values),
+                    int(count),
+                ))
+            except OSError as error:
+                self._poison_and_discard(error)
+                raise
+            if status == 0:
+                proofs.append(None)
+                continue
+            if status != count:
+                self._raise_native_failure("mcts_forest_export_action_proofs", status)
+            proofs.append(values)
+        return proofs
 
     def sync_node(self, node, sync_root_stats=True) -> None:
         node_id = self._node_ids[id(node)]

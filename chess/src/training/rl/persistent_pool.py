@@ -443,6 +443,7 @@ class _PersistentSelfPlayPool:
                 }
                 inference_process = self.mp_ctx.Process(
                     target=central_inference_server,
+                    kwargs={"selfplay": True},
                     args=(
                         self.config,
                         server_idx % gpu_count,

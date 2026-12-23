@@ -90,6 +90,19 @@ def undo_move(board: Board) -> Move | None:
     return board.undo()
 
 
+def is_legal_successor(previous: Board, current: Board) -> bool:
+    """Verify one archived transition, including clocks and castling rights."""
+    expected = board_fen(current)
+    for move in legal_moves(previous):
+        apply_move(previous, move)
+        try:
+            if board_fen(previous) == expected:
+                return True
+        finally:
+            undo_move(previous)
+    return False
+
+
 def move_history(board: Board) -> list[Move]:
     return board.history
 

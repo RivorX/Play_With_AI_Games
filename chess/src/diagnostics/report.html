@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Diagnostyka sieci szachowych</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#142235;font:14px system-ui}
+main{max-width:1480px;margin:auto;padding:3vw}h1{font-size:clamp(23px,3vw,40px);margin:8px 0 24px;letter-spacing:-.04em}
+small{font-weight:700;color:#087766;letter-spacing:.13em}section,article{background:white;border:1px solid #dce3eb;border-radius:12px;padding:18px;margin:12px 0;overflow:auto}
+#cards,.controls{display:flex;flex-wrap:wrap;gap:12px}article{flex:1;min-width:min(100%,320px);margin:0;overflow-wrap:anywhere;border-top:4px solid var(--ink)}
+summary{cursor:pointer;color:#546475;margin-top:12px}b{font-size:16px}p{line-height:1.55;color:#536578}
+.controls{align-items:end;margin:20px 0}label[hidden]{display:none}label{display:grid;gap:6px;color:#516074;max-width:100%}
+select,input,button{font:inherit;background:white;padding:9px;border-radius:7px;border:1px solid #c8d1de;color:#17283f;max-width:100%}
+button{cursor:pointer}table{border-collapse:collapse;font:13px system-ui;font-variant-numeric:tabular-nums;width:100%}
+td,th{padding:9px;border-bottom:1px solid #e8ecf1;text-align:right;white-space:nowrap}th{position:sticky;top:0;background:#eaf0f6;cursor:pointer}
+td:first-child,th:first-child{text-align:left}tr:hover{background:#effaf8}#grid{max-height:68vh;padding:0}
+.bar{display:grid;grid-template-columns:minmax(90px,28%) 1fr 85px;gap:10px;align-items:center;font-size:12px;margin:5px 0}
+.bar span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bar i{height:10px;border-radius:2px}.bar strong{text-align:right}
+#charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:12px}#charts section{max-height:440px}
+</style>
+<main><small>CHESS / ANALIZA CHECKPOINTÓW</small><h1>Diagnostyka sieci szachowych</h1>
+<div id="cards"></div><p id="notice"></p>
+<div class="controls"><label>Pomiar<select id="table"></select></label><label>Model<select id="run"></select></label>
+<label id="historyControl" hidden>Historia<select id="history"></select></label><label>Filtr wierszy<input id="filter" type="search" placeholder="np. block.4"></label><label>Metryka<select id="metric"></select></label></div>
+<p id="guide"></p><div id="charts"></div><p id="count"></p><section id="grid"></section><button id="more">Pokaż więcej</button>
+<p>Wartości zerowe i stałe dotyczą tylko badanej próbki. Ranga i podobieństwo cech nie rozstrzygają o przydatności bloku.
+Wyniki ablacji mierzą zmianę predykcji. Nie są pomiarem Elo. Brak etykiety oznaczono kreską.</p></main>
+<script id="data" type="application/json"><!--DATA--></script>
+<script>
+const $=id=>document.getElementById(id), runs=JSON.parse($('data').textContent);
+const palette=['#087e73','#4262b3','#ae5b1d','#884fa4'];
+const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=v=>typeof v==='number'?Number(v.toPrecision(5)).toString():esc(v);
+const options=(id,names)=>$(id).replaceChildren(...names.map(n=>new Option(n,n)));
+const names=[...new Set(runs.flatMap(r=>Object.keys(r.tables).filter(k=>r.tables[k].length)))];
+options('table',names);options('run',['Wszystkie',...runs.map((r,i)=>(i+1)+' · '+r.name)]);
+$('cards').innerHTML=runs.map(({name,metadata:m,tables:t},i)=>{
+ const a=t.activations||[],sum=k=>a.reduce((s,r)=>s+r[k],0);
+ return '<article style="--ink:'+palette[i%4]+'"><b>'+(i+1)+' · '+esc(name.split(/[\\/]/).pop())+'</b><p>'+esc(m.architecture)+' · '+fmt(m.positions)+' pozycji · '+fmt(m.seconds)+' s</p>'+
+ (a.length?'Kanały po aktywacji: '+sum('channels')+' · zerowe: '+sum('zero')+' · ciche: '+sum('ciche')+' · NaN/Inf: '+sum('NaN/Inf'):'')+
+ '<details><summary>Parametry pomiaru</summary>'+Object.entries(m).map(([k,v])=>'<p>'+esc(k)+' · '+esc(v)+'</p>').join('')+'</details></article>'
+}).join('');
+if(new Set(runs.map(r=>r.metadata.positions_sha256)).size>1)$('notice').textContent='Uwaga: modele oceniono na różnych próbkach.';
+let sort='',dir=1,limit=150;
+function render(reset=false){
+ const key=$('table').value,q=$('filter').value.toLowerCase(),selected=$('run').selectedIndex;
+ let rows=runs.flatMap((r,i)=>selected&&selected!==i+1?[]:(r.tables[key]||[]).map(row=>({model:i+1,...row})));
+ const inputTest=key?.startsWith('input_');
+ $('historyControl').hidden=!inputTest;
+ $('guide').textContent=inputTest?'Historia oznacza liczbę dostępnych wcześniejszych pozycji. Efekt maski liczymy tylko tam, gdzie zmieniła wejście (changed). Gradienty dotyczą oryginalnych wejść. RMS dotyczy ostatniego bloku. Zerowanie cech to sztuczna próba wrażliwości.':'';
+ if(reset){options('history',['Wszystkie',...new Set(rows.map(r=>r.history).filter(Boolean))])}
+ if(inputTest&&$('history').selectedIndex>0)rows=rows.filter(r=>r.history===$('history').value);
+ const cols=[...new Set(rows.flatMap(Object.keys))],nums=cols.filter(k=>k!=='model'&&rows.some(r=>typeof r[k]==='number'));
+ if(reset){options('metric',nums);sort='';dir=1;limit=150;
+ const preferred=nums.find(k=>/linear_cka|cosine|effective_rank|^zero$|^policy_kl/.test(k));if(preferred)$('metric').value=preferred;
+ if(key==='input_history'&&nums.includes('rms_after'))$('metric').value='rms_after'}
+ const metric=$('metric').value;
+ if(q)rows=rows.filter(r=>Object.values(r).join(' ').toLowerCase().includes(q));
+ if(sort)rows.sort((a,b)=>dir*(typeof a[sort]==='number'?a[sort]-b[sort]:String(a[sort]).localeCompare(String(b[sort]),'pl',{numeric:true})));
+ const max=rows.reduce((m,r)=>Math.max(m,Math.abs(r[metric]||0)),0)||1;
+ $('charts').innerHTML=runs.map((run,i)=>{
+ const data=rows.filter(r=>r.model===i+1&&typeof r[metric]==='number');if(!data.length)return '';
+ let view='<section><b>'+(i+1)+' · '+esc(metric)+'</b><p></p>';
+ const pair=[['left','right'],['objective_a','objective_b']].find(([a,b])=>cols.includes(a)&&cols.includes(b));
+ if(pair&&/cka|cosine/.test(metric)){
+ const [a,b]=pair,labels=[...new Set(data.flatMap(r=>[r[a],r[b]]))],cells=new Map();
+ for(const r of data){const k=JSON.stringify([r[a],r[b]].sort()),v=cells.get(k)||[0,0];v[0]+=r[metric];v[1]++;cells.set(k,v)}
+ view+='<p>Średnia dla pary po uwzględnieniu filtra</p><table><tr><th></th>'+labels.map(l=>'<th>'+esc(l)+'</th>').join('')+'</tr>';
+ for(const l of labels){view+='<tr><td>'+esc(l)+'</td>';for(const c of labels){
+ const v=cells.get(JSON.stringify([l,c].sort()));if(!v){view+='<td>—</td>';continue}
+ const s=v[0]/v[1];view+='<td style="background:rgba('+(s<0?'223,96,55,':'12,183,153,')+Math.min(.8,Math.abs(s)*.8)+')">'+s.toFixed(3)+'</td>'}
+ view+='</tr>'}view+='</table>'
+ }else{
+ view+=data.slice(0,60).map((r,j)=>{const label=esc((r.layer??r.module??r.scope??r.phase??r.head??j+1)+(r.history?' · '+r.history:''));
+ return '<div class="bar"><span title="'+label+'">'+label+'</span><i style="background:'+(r[metric]<0?'#d55830':palette[i%4])+';width:'+Math.abs(r[metric])*100/max+'%"></i><strong>'+fmt(r[metric])+'</strong></div>'}).join('');
+ if(data.length>60)view+='<p>Pierwszych 60 wierszy po sortowaniu</p>'}
+ return view+'</section>'}).join('');
+ $('count').textContent=rows.length+' wierszy · kliknij nagłówek, aby posortować';
+ $('grid').innerHTML='<table><thead><tr>'+cols.map(k=>'<th>'+esc(k)+(sort===k?(dir===1?' ↑':' ↓'):'')+'</th>').join('')+'</tr></thead><tbody>'+
+ rows.slice(0,limit).map(r=>'<tr>'+cols.map(k=>'<td>'+fmt(r[k])+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+ $('grid').querySelectorAll('th').forEach((el,i)=>el.onclick=()=>{dir=sort===cols[i]?-dir:1;sort=cols[i];render()});
+ $('more').hidden=rows.length<=limit
+}
+$('more').onclick=()=>{limit+=300;render()};$('table').onchange=$('run').onchange=()=>render(true);
+$('history').onchange=$('filter').oninput=$('metric').onchange=()=>render();render(true)
+</script></html>

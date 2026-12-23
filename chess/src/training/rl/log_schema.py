@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 
+from .telemetry import ITERATION_COLUMNS
+
 
 # Version 63 is already present in historical dirty RL81 CSVs with a
 # different column layout. Version 64 added independent promotion confirmation.
@@ -16,7 +18,21 @@ import csv
 # Version 76 adds promotion arena details, compact gradient diagnostics, and
 # replay-draw/reanalysis telemetry.
 # Version 77 exposes finite pre-clip peaks and discarded optimizer steps.
-RL_LOG_SCHEMA_VERSION = 77
+# Version 78 reports incomplete exact repetition-history rejections.
+# Version 79 distinguishes batches without active objectives from unstable gradients.
+# Version 80 separates fitting sampled corrections from transfer to held-out games.
+# Version 81 records paired one-iteration retention probability, KL and top1 changes.
+# Version 82 includes applied objectives, actor/reference identity and paired
+# holdout metrics, plus the evidence used by the sequential promotion test.
+# Version 83 records how many learner snapshots were actually averaged.
+# Version 84 tracks policy protection and the current and next backbone LR factors.
+RL_LOG_SCHEMA_VERSION = 84
+
+TRAINED_CORRECTION_COLUMNS = (
+    "trained_correction_rows", "trained_correction_top1_before",
+    "trained_correction_top1_after", "trained_correction_top1_gain",
+    "trained_correction_probability_gain", "trained_correction_kl_reduction",
+)
 
 
 # One row per training iteration. This is the promotion/strength dashboard source,
@@ -44,6 +60,7 @@ RL_MAIN_COLUMNS = (
     "policy_correction_fraction", "policy_correction_weight_share",
     "policy_positive_weight_fraction",
     "policy_correction_positive_weight_fraction",
+    *TRAINED_CORRECTION_COLUMNS,
     "correction_audit_rows", "correction_audit_candidate_rows",
     "correction_audit_eligible_rows", "correction_audit_correction_fraction",
     "correction_audit_coverage", "correction_audit_q_delta_mean",
@@ -65,6 +82,9 @@ RL_MAIN_COLUMNS = (
     "correction_audit_bn_target_kl_reduction",
     "correction_audit_bn_target_kl_closed_fraction",
     "correction_audit_retention", "correction_audit_retention_rows",
+    "correction_audit_retention_target_probability_delta",
+    "correction_audit_retention_target_kl_delta",
+    "correction_audit_retention_top1_gained", "correction_audit_retention_top1_lost",
     "holdout_rows",
     "holdout_policy_kl_before", "holdout_policy_kl_after",
     "holdout_policy_kl_reduction", "holdout_noncorrection_rows", "holdout_noncorrection_kl_reduction",
@@ -87,11 +107,11 @@ RL_MAIN_COLUMNS = (
     "holdout_root_q_mae_bn_before", "holdout_root_q_mae_bn_after",
     "holdout_root_q_mae_bn_reduction",
     "holdout_root_q_mae_middlegame_reduction", "holdout_root_q_mae_endgame_reduction",
-    "grad_total_norm", "grad_total_norm_max", "grad_skipped_steps",
+    "grad_total_norm", "grad_total_norm_max", "grad_skipped_steps", "grad_no_active_objective_steps",
     "grad_clip_fraction", "grad_clip_scale_mean",
     "grad_backbone_norm", "grad_policy_head_norm", "grad_value_head_norm",
     "grad_backbone_rms", "grad_policy_head_rms", "grad_value_head_rms",
-    "historical_eval_iteration", "historical_eval_games",
+    "historical_eval_reference", "historical_eval_iteration", "historical_eval_games",
     "historical_eval_score_rate", "historical_eval_score_lower_bound",
     "historical_eval_simulations",
     "grad_policy_probe_norm", "grad_value_probe_norm", "grad_policy_value_cosine",
@@ -137,6 +157,7 @@ RL_MAIN_COLUMNS = (
     "estimated_elo_nn_ci95_high", "estimated_elo_mcts", "estimated_elo_mcts_se",
     "estimated_elo_mcts_ci95_low", "estimated_elo_mcts_ci95_high",
     "estimated_elo_mcts_simulations", "estimated_elo_mcts_by_simulations",
+    *ITERATION_COLUMNS,
 )
 
 
@@ -148,6 +169,8 @@ RL_DATA_QUALITY_COLUMNS = (
     "replay_candidate_positions", "played_positions",
     "replay_cap_dropped_positions", "replay_overwritten_positions",
     "replay_resize_dropped_positions", "replay_evicted_positions_total",
+    "selfplay_history_invalid_dropped_positions", "replay_history_ingress_dropped_positions",
+    "replay_history_integrity_dropped_positions_total",
     "replay_size", "replay_capacity", "replay_fill_rate",
     "replay_search_budget_provenance_rows",
     "replay_search_budget_provenance_coverage",
@@ -192,6 +215,7 @@ RL_DATA_QUALITY_COLUMNS = (
     "policy_target_challenge_delta_intervention_rate",
     "replay_policy_correction_fraction", "replay_policy_correction_q_delta_mean",
     "replay_policy_correction_weight_share",
+    *TRAINED_CORRECTION_COLUMNS,
     "correction_audit_rows", "correction_audit_candidate_rows",
     "correction_audit_eligible_rows", "correction_audit_correction_fraction",
     "correction_audit_coverage", "correction_audit_q_delta_mean",
@@ -205,6 +229,9 @@ RL_DATA_QUALITY_COLUMNS = (
     "correction_audit_target_kl_reduction",
     "correction_audit_target_kl_closed_fraction",
     "correction_audit_retention", "correction_audit_retention_rows",
+    "correction_audit_retention_target_probability_delta",
+    "correction_audit_retention_target_kl_delta",
+    "correction_audit_retention_top1_gained", "correction_audit_retention_top1_lost",
     "holdout_rows",
     "holdout_policy_kl_before", "holdout_policy_kl_after",
     "holdout_policy_kl_reduction", "holdout_noncorrection_rows", "holdout_noncorrection_kl_reduction",

@@ -272,11 +272,6 @@ def _collect_transfer_checkpoints(
     return candidates
 
 
-def _normalize_rl_run_version(value):
-    value = str(value or "").strip().casefold()
-    return value if value.startswith("rl") else f"rl{value}"
-
-
 _RESUME_ARCHIVE_IDENTITY_REQUIRED_FIELDS = (
     "run_manifest_path",
     "run_manifest_sha256_at_start",
@@ -332,52 +327,8 @@ def _resume_archive_forkable_changes(saved_identity, current_identity):
     return ()
 
 
-def _suggest_start_mode_default(
-    best_model_rl_path,
-    rl_dir,
-    fallback_best_paths=(),
-    *,
-    preferred_rl_version=None,
-    preferred_architecture_id=None,
-):
-    """Prefer the current run's newest RL checkpoint with an optimizer."""
-    rl_candidates = _collect_rl_checkpoints(
-        Path(best_model_rl_path).parent,
-        best_model_rl_path,
-        rl_dir,
-        fallback_best_paths,
-    )
-    expected_version = (
-        _normalize_rl_run_version(preferred_rl_version)
-        if preferred_rl_version else None
-    )
-    for checkpoint_path in rl_candidates:
-        entry = load_checkpoint_metadata(checkpoint_path)
-        if entry.get("error"):
-            continue
-
-        if (
-            expected_version is not None
-            and _normalize_rl_run_version(entry.get("rl_run_version")) != expected_version
-        ):
-            continue
-        checkpoint_architecture = entry.get("architecture_id") or "se_cnn_v9"
-        if (
-            preferred_architecture_id
-            and str(checkpoint_architecture) != str(preferred_architecture_id)
-        ):
-            continue
-        optimizer_present = bool(entry.get("optimizer", False))
-
-        if not optimizer_present:
-            continue
-        return "2", f"defaulting to resume: current RL run checkpoint has optimizer state ({checkpoint_path.name})"
-
-    return "1", "defaulting to new: no compatible checkpoint for this RL run has optimizer state"
-
-
-def _choose_start_mode(has_checkpoints, default_choice="2", default_hint=None):
-    if not has_checkpoints:
+def _choose_start_mode(has_checkpoints, *, existing_run=False):
+    if not has_checkpoints and not existing_run:
         _print_block_title("RL Startup")
         print("No checkpoints found. Starting new RL training.")
         return "new"
@@ -388,8 +339,8 @@ def _choose_start_mode(has_checkpoints, default_choice="2", default_hint=None):
     print("               restore replay/champion state from checkpoint sidecar when available")
     print(" [3] TRANSFER  copy compatible weights; reset optimizer and schedule")
 
-    if default_hint:
-        print(f"\n Recommended: [{default_choice}]  {default_hint}")
+    if existing_run:
+        print("\n Saved RL data found. Choose [2] RESUME to continue that run.")
 
     mapping = {
         "1": "new",
@@ -402,16 +353,19 @@ def _choose_start_mode(has_checkpoints, default_choice="2", default_hint=None):
 
     while True:
         try:
-            choice = input(f"\n Start mode [1/2/3, Enter={default_choice}]: ").strip().lower()
+            choice = input("\n Start mode [1/2/3, Enter=1]: ").strip().lower()
         except EOFError:
-            choice = default_choice
-        if not choice:
-            choice = default_choice
+            if existing_run:
+                raise RuntimeError(
+                    "RL output already exists. Select a startup mode interactively "
+                    "or specify --resume-checkpoint."
+                ) from None
+            return "new"
 
-        selected = mapping.get(choice)
+        selected = mapping.get(choice or "1")
         if selected is not None:
             return selected
-        print("Invalid choice. Enter 1, 2, 3, or press Enter for default.")
+        print("Choose 1, 2 or 3.")
 
 
 def _choose_new_init_mode(has_default_init, has_checkpoints):
@@ -419,9 +373,10 @@ def _choose_new_init_mode(has_default_init, has_checkpoints):
         return "default" if has_default_init else "scratch"
 
     print("\n Initialization source")
-    print(" [1] DEFAULT   best IL checkpoint selected by the project")
-    if not has_default_init:
-        print("               no default checkpoint found; falls back to scratch")
+    if has_default_init:
+        print(" [1] DEFAULT   best IL checkpoint selected by the project")
+    else:
+        print(" [1] DEFAULT   unavailable (no IL checkpoint for this architecture)")
     print(" [2] SELECT    choose another checkpoint manually")
     print(" [3] SCRATCH   random model weights")
 
@@ -442,6 +397,9 @@ def _choose_new_init_mode(has_default_init, has_checkpoints):
         if not choice:
             choice = default_choice
         selected = mapping.get(choice)
+        if selected == "default" and not has_default_init:
+            print("Choose SELECT for a checkpoint or SCRATCH for random weights.")
+            continue
         if selected is not None:
             return selected
         print("Invalid choice. Enter 1, 2, 3, or press Enter for default.")
@@ -558,10 +516,8 @@ def plan_rl_startup(
     rl_dir,
     default_new_checkpoint=None,
     initial_plan=None,
-    prefer_fresh_il=False,
     fallback_best_paths=(),
-    preferred_rl_version=None,
-    preferred_architecture_id=None,
+    existing_run=False,
 ):
     """Select a checkpoint before model construction, then validate it once."""
     initial_plan = dict(initial_plan or {})
@@ -577,22 +533,7 @@ def plan_rl_startup(
     new_init_mode = initial_plan.get("new_init_mode", "default")
 
     if start_mode is None:
-        if prefer_fresh_il:
-            default_choice = "1"
-            default_hint = "RL quality experiment: NEW from canonical IL with empty replay"
-        else:
-            default_choice, default_hint = _suggest_start_mode_default(
-                best_model_rl_path,
-                rl_dir,
-                fallback_best_paths,
-                preferred_rl_version=preferred_rl_version,
-                preferred_architecture_id=preferred_architecture_id,
-            )
-        start_mode = _choose_start_mode(
-            has_checkpoints=(len(available_checkpoints) > 0),
-            default_choice=default_choice,
-            default_hint=default_hint,
-        )
+        start_mode = _choose_start_mode(bool(available_checkpoints), existing_run=existing_run)
         if start_mode == "new":
             available_checkpoints = _collect_transfer_checkpoints(
                 models_dir,
@@ -759,6 +700,7 @@ def apply_rl_startup_plan(
     selected_compatibility_ratio = selected_entry.get("compatibility_ratio")
     transfer_match_ratio = None
     compatible_init_upgrade = False
+    initialized_from_il = False
     start_iteration = 0
     best_win_rate = 0.0
 
@@ -885,6 +827,17 @@ def apply_rl_startup_plan(
                         "Loaded initialization checkpoint with compatible optional-head "
                         f"upgrade: initialized {', '.join(missing)} from the model seed."
                     )
+            # Older IL checkpoints predate the dataset identifier. Require
+            # both validation heads and an epoch instead of guessing by filename.
+            legacy_il = all(checkpoint.get(key) is not None for key in (
+                "epoch", "val_policy_loss", "val_value_loss",
+            ))
+            initialized_from_il = bool(
+                transfer_match_ratio is None
+                and (checkpoint.get("il_dataset_id") or legacy_il)
+                and not checkpoint.get("rl_run_version")
+                and checkpoint.get("iteration") is None
+            )
         else:
             if require_compatible_new_init:
                 raise FileNotFoundError(
@@ -901,5 +854,6 @@ def apply_rl_startup_plan(
         "selected_compatibility_ratio": selected_compatibility_ratio,
         "transfer_match_ratio": transfer_match_ratio,
         "compatible_init_upgrade": compatible_init_upgrade,
+        "initialized_from_il": initialized_from_il,
         "new_init_mode": new_init_mode,
     }

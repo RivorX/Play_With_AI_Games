@@ -197,16 +197,9 @@ def _central_eval_cache_key(
     board_row,
     legal_row,
     legal_count,
-    native_hash_pair=None,
+    native_hash_pair,
 ):
-    """Build a compact cache key with a second independent input fingerprint.
-
-    The native 128-bit hash is the fast primary index when available. A
-    second 128 bits of an independent BLAKE2b-256 fingerprint make a native
-    hash collision a cache miss; without the native backend, the same digest
-    supplies both key halves. This remains probabilistic, but avoids storing a
-    full 10 KiB V9 input tensor per LRU entry.
-    """
+    """Use the native full-input key plus an independent collision check."""
     board = np.asarray(board_row)
     legal_count = int(legal_count)
     legal = np.asarray(legal_row, dtype=np.int16).reshape(-1)[:legal_count]
@@ -218,17 +211,8 @@ def _central_eval_cache_key(
     if legal_count > 0:
         fingerprint.update(memoryview(legal).cast('B'))
     fingerprint = fingerprint.digest()
-    if native_hash_pair is not None:
-        primary = (
-            str(model_label),
-            int(native_hash_pair[0]),
-            int(native_hash_pair[1]),
-        )
-        verifier = fingerprint[16:]
-    else:
-        primary = (str(model_label), fingerprint[:16])
-        verifier = fingerprint[16:]
-    return primary, verifier
+    primary = (str(model_label), int(native_hash_pair[0]), int(native_hash_pair[1]))
+    return primary, fingerprint[16:]
 
 
 class _SharedInputReservation:
@@ -1281,7 +1265,7 @@ def _prioritize_central_inference_process():
         return False
 
 
-def _central_compile_batch_buckets(max_batch):
+def _central_compile_batch_buckets(max_batch, *, v10_selfplay=False):
     """Return the production fixed shape set for compiled central inference."""
     max_batch = max(1, int(max_batch))
     if max_batch <= 64:
@@ -1290,6 +1274,16 @@ def _central_compile_batch_buckets(max_batch):
         candidates = (1, 8, 16, 32, 48, max_batch)
     elif max_batch <= 128:
         candidates = (1, 8, 16, 32, 64, 96, max_batch)
+    elif max_batch == 256:
+        # The 256 server has two spare dynamic graph slots. Fill the gaps
+        # most common as self-play games finish. Both sizes stay below the
+        # controller's calibration floor, so its targets are unchanged.
+        candidates = (1, 8, 16, 32, 64, 96, 128, 192, 256)
+    elif v10_selfplay and max_batch == 384:
+        # A typical single RL worker supplies 65-96 leaves. Keep the eight
+        # dynamic shapes and all calibration targets. The small B=8 graph
+        # remains available to interactive and evaluation servers.
+        candidates = (1, 32, 64, 96, 128, 192, 256, 320, 384)
     else:
         # Preserve small requests at their real shape even when this server
         # also handles large batches. Padding B=1/8 to 32 adds unnecessary
@@ -1448,6 +1442,7 @@ def central_inference_server(
     shared_buffers=None,
     *,
     _compile_batch_buckets_override=None,
+    selfplay=False,
 ):
     """Own GPU inference and batch requests coming from self-play workers."""
     rl_cfg = config.get('reinforcement_learning', {})
@@ -1471,7 +1466,13 @@ def central_inference_server(
     )
     if central_use_compile:
         if _compile_batch_buckets_override is None:
-            compile_batch_buckets = _central_compile_batch_buckets(max_batch)
+            compile_batch_buckets = _central_compile_batch_buckets(
+                max_batch,
+                v10_selfplay=(
+                    selfplay
+                    and (config.get('model') or {}).get('architecture_id') == 'nested_cnn_v10'
+                ),
+            )
         else:
             compile_batch_buckets = tuple(sorted({
                 int(batch_size)
@@ -1533,13 +1534,11 @@ def central_inference_server(
     )
     server_incarnation = uuid.uuid4().hex
     evaluation_generation_publisher.initialize(server_incarnation)
+    worker_count = len(shared_arrays_by_rank) or (len(response_queues) if response_queues else 1)
     batch_controller = _AdaptiveBatchController(
         max_batch=max_batch,
         compile_buckets=compile_batch_buckets,
-        worker_count=(
-            len(shared_arrays_by_rank)
-            or (len(response_queues) if response_queues is not None else 1)
-        ),
+        worker_count=worker_count,
         enabled=auto_batch_enabled,
     )
     cache_enabled, cache_max_entries = _resolve_inference_cache_settings(config)
@@ -1643,6 +1642,9 @@ def central_inference_server(
                     'cpu_packed': torch.empty(
                         (rows, packed_width_bytes), dtype=torch.uint8, pin_memory=True
                     ),
+                    # The slot is not reused until its copy completes, so its
+                    # compute-to-copy fence can safely be recorded again.
+                    'compute_done': torch.cuda.Event(),
                     'copy_done': torch.cuda.Event(),
                     'pending': False,
                 }
@@ -1805,8 +1807,10 @@ def central_inference_server(
                             f"Central inference label '{label}' changed model_spec while its "
                             "compiled runtime was resident"
                         )
+                    # The resident wrapper stays in eval mode. V10 refreshes
+                    # fused filters in place on load. Re-entering eval() here
+                    # would disable their compiled path and trigger recompilation.
                     _load_worker_model_state(base_model, state, rank=-1)
-                    base_model.eval()
                     model = compiled_wrappers[label]
                     load_info["reused"] = True
                     if debug_enabled:
@@ -1818,7 +1822,6 @@ def central_inference_server(
                         model_spec=model_spec,
                     )
                     _load_worker_model_state(base_model, state, rank=-1)
-                    base_model.eval()
                     model = _maybe_compile_selfplay_model(
                         base_model,
                         model_config,
@@ -2131,7 +2134,7 @@ def central_inference_server(
                 torch.cuda.Event,
             )
 
-        def _prepare_group_inputs(requests, compute_hashes=False):
+        def _prepare_group_inputs(requests, compute_hashes=False, staging_slot=0):
             """Assemble one server batch without touching the model or cache."""
             prepare_t0 = time.perf_counter()
             staging_copy_time = 0.0
@@ -2143,7 +2146,7 @@ def central_inference_server(
             input_planes = int(board_batches[0].shape[1])
 
             board_staging = _get_pinned(
-                'boards', input_np_dtype, total_n, (input_planes, 8, 8)
+                f'boards_{staging_slot}', input_np_dtype, total_n, (input_planes, 8, 8)
             )
             if board_staging is not None:
                 staging_t0 = time.perf_counter()
@@ -2217,21 +2220,8 @@ def central_inference_server(
                 legal_counts = None
 
             native_hashes = None
-            requested_label = str(
-                requests[0].get('model_label', 'learner')
-                if requests
-                else 'learner'
-            )
-            requested_model = models.get(requested_label)
-            path_dependent_input = str(
-                getattr(requested_model, 'input_encoder_id', '')
-            ) == 'planes_history_v2'
-            if (
-                compute_hashes
-                and cache_gate.enabled
-                and compact_policy
-                and not path_dependent_input
-            ):
+            # Hash every input byte, including V10 repetition and history.
+            if compute_hashes and cache_gate.enabled and compact_policy:
                 native_hashes = np.empty((total_n, 2), dtype=np.uint64)
                 native_server_kernels.hash_positions(
                     boards,
@@ -2549,14 +2539,11 @@ def central_inference_server(
                 miss_indices = []
                 pending_representatives = {}
                 native_hashes = prepared.get('native_hashes')
-                path_dependent_input = str(
-                    getattr(model, 'input_encoder_id', '')
-                ) == 'planes_history_v2'
-                if (
-                    native_hashes is None
-                    and not path_dependent_input
-                ):
-                    native_hashes = native_hash_scratch[:total_n]
+                if native_hashes is None:
+                    native_hashes = (
+                        native_hash_scratch[:total_n] if total_n <= len(native_hash_scratch)
+                        else np.empty((total_n, 2), dtype=np.uint64)
+                    )
                     native_server_kernels.hash_positions(
                         boards,
                         legal_indices,
@@ -2565,15 +2552,12 @@ def central_inference_server(
                     )
                 for idx in range(total_n):
                     legal_count = int(legal_counts[idx])
-                    native_hash_pair = None
-                    if native_hashes is not None and not path_dependent_input:
-                        native_hash_pair = native_hashes[idx]
                     key = _central_eval_cache_key(
                         model_label,
                         boards[idx],
                         legal_indices[idx],
                         legal_count,
-                        native_hash_pair=native_hash_pair,
+                        native_hash_pair=native_hashes[idx],
                     )
                     cache_keys[idx] = key
                     cached = cache.get(key)
@@ -2783,7 +2767,7 @@ def central_inference_server(
                             fused_output_used = True
                             if use_async_output:
                                 async_output = packed_output
-                                compute_done = torch.cuda.Event()
+                                compute_done = async_output['compute_done']
                                 compute_done.record(torch.cuda.current_stream(device))
                                 with torch.cuda.stream(output_copy_stream):
                                     output_copy_stream.wait_event(compute_done)
@@ -2833,7 +2817,7 @@ def central_inference_server(
                             )
                             policy_view.copy_(policy_fp16)
                             value_view.copy_(value_logits)
-                            compute_done = torch.cuda.Event()
+                            compute_done = async_output['compute_done']
                             compute_done.record(torch.cuda.current_stream(device))
                             with torch.cuda.stream(output_copy_stream):
                                 output_copy_stream.wait_event(compute_done)
@@ -2938,14 +2922,14 @@ def central_inference_server(
         # NumPy concatenation/legal packing for batch N+1 can run while CUDA is
         # evaluating batch N.  A single preparation thread is intentional: it
         # preserves request order and avoids turning memory copies into a new CPU
-        # contention point. The current pinned buffer is single-buffered, so do
-        # not pipeline that optional mode until it has independent staging slots.
-        if not pinned_staging_enabled:
-            prepare_executor = ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix='central-inference-prep',
-            )
-        pipeline_depth = 2 if prepare_executor is not None else 1
+        # contention point. Alternate pinned slots so preparation cannot
+        # overwrite N before its H2D copy is submitted. The per-storage event
+        # also fences any unfinished DMA when N+2 reuses the same slot.
+        prepare_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix='central-inference-prep',
+        )
+        pipeline_depth = 2
 
         def _request_positions(req):
             if bool(req.get("shared_memory", False)):
@@ -3148,7 +3132,14 @@ def central_inference_server(
                 )
                 item["_central_server_incarnation"] = server_incarnation
                 if pending_started_at is None:
-                    pending_started_at = time.perf_counter()
+                    # The client stamps the descriptor after packing. Time
+                    # already spent waiting for a busy server counts towards
+                    # the coalescing deadline. Still drain queued work below.
+                    now = item["server_dequeued_at_perf"]
+                    pending_started_at = (
+                        min(now, float(item.get("queued_at_perf") or now))
+                        if selfplay else now
+                    )
                 item_positions = _request_positions(item)
                 if debug_enabled and not first_infer_seen:
                     first_infer_seen = True
@@ -3251,7 +3242,8 @@ def central_inference_server(
             should_flush = (
                 pending
                 and (
-                    any(
+                    (selfplay and len(pending) >= worker_count)
+                    or any(
                         int(model_positions) >= batch_target
                         for model_positions in pending_positions_by_model.values()
                     )
@@ -3337,7 +3329,7 @@ def central_inference_server(
                 )
 
             prepared_future = None
-            if prepare_executor is not None and len(inference_tasks) > 1:
+            if len(inference_tasks) > 1:
                 prepared_future = prepare_executor.submit(
                     _prepare_group_inputs,
                     inference_tasks[0][1],
@@ -3371,12 +3363,14 @@ def central_inference_server(
                         prepared_inputs = _prepare_group_inputs(
                             request_batch,
                             compute_hashes=bool(cache_gate.active),
+                            staging_slot=task_idx % pipeline_depth,
                         )
-                    if prepare_executor is not None and task_idx + 1 < len(inference_tasks):
+                    if task_idx + 1 < len(inference_tasks):
                         next_future = prepare_executor.submit(
                             _prepare_group_inputs,
                             inference_tasks[task_idx + 1][1],
                             bool(cache_gate.active),
+                            (task_idx + 1) % pipeline_depth,
                         )
                     # If the previous D2H copy already finished while this
                     # batch was being prepared, publish it before submitting
@@ -3463,6 +3457,8 @@ def central_inference_server(
                     "Central inference could not finalize a deferred output "
                     f"during shutdown: {deferred_error}"
                 )
+        if prepare_executor is not None:
+            prepare_executor.shutdown(wait=True, cancel_futures=True)
         try:
             pinned_input_lease.synchronize_all()
         except Exception as pinned_error:
@@ -3499,5 +3495,3 @@ def central_inference_server(
                     "histogram": histogram,
                     "cuda_graph_stats": graph_stats if profile_cuda_graphs else {},
                 })
-        if prepare_executor is not None:
-            prepare_executor.shutdown(wait=True, cancel_futures=True)

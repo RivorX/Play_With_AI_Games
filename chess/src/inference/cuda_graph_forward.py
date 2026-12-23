@@ -52,12 +52,10 @@ class _GraphEntry:
     batch_size: int
     static_input: torch.Tensor
     graph: torch.cuda.CUDAGraph
-    replay_stream: torch.cuda.Stream
     static_policy: torch.Tensor
     static_value: torch.Tensor
-    input_ready: torch.cuda.Event
-    output_ready: torch.cuda.Event
-    last_use: torch.cuda.Event | None = None
+    last_use: torch.cuda.Event
+    last_stream: torch.cuda.Stream | None = None
     estimated_bytes: int = 0
 
 
@@ -130,6 +128,8 @@ class CUDAGraphForwardRunner:
         self._lock = threading.RLock()
         self._entries: dict[tuple[Any, ...], _GraphEntry] = {}
         self._estimated_graph_bytes = 0
+        self._graph_budget_bytes: int | None = None
+        self._exact_batch_lookup = frozenset(self.exact_batch_sizes)
         self._stats: dict[str, Any] = {
             "captures": 0,
             "replays": 0,
@@ -173,8 +173,7 @@ class CUDAGraphForwardRunner:
                 # Static buffers and private graph pools must outlive queued
                 # replay/clone work. This is a lifecycle operation, not a hot
                 # path, so waiting here is intentional.
-                entry.replay_stream.synchronize()
-                if entry.last_use is not None:
+                if entry.last_stream is not None:
                     entry.last_use.synchronize()
             self._entries.clear()
             self._estimated_graph_bytes = 0
@@ -187,7 +186,7 @@ class CUDAGraphForwardRunner:
         with self._lock:
             actual_batch = int(inputs.shape[0]) if inputs.ndim else 0
             fallback_reason = self._fallback_reason(inputs)
-            if fallback_reason is None and actual_batch not in self.exact_batch_sizes:
+            if fallback_reason is None and actual_batch not in self._exact_batch_lookup:
                 fallback_reason = "unconfigured_exact_batch_size"
 
             if fallback_reason is not None:
@@ -224,6 +223,8 @@ class CUDAGraphForwardRunner:
                 # Remove it, then verify the ordinary eager forward; a real
                 # model error is deliberately allowed to propagate there.
                 self._stats["replay_failures"] += 1
+                # Replay or cloning may have failed before recording last_use.
+                torch.cuda.current_stream(self.device).synchronize()
                 self._drop_entry(key)
                 return self._fallback(inputs, "replay_failed")
 
@@ -274,19 +275,23 @@ class CUDAGraphForwardRunner:
     def _memory_guard(self, batch_size: int, planes: int, item_size: int) -> bool:
         if self.max_entries == 0 or self.max_graph_memory_fraction <= 0:
             return False
+        estimated_bytes = max(
+            64 * 1024 * 1024,
+            int(batch_size * planes * 8 * 8 * item_size * 16),
+        )
+        # A full graph pool cannot admit another shape, regardless of free
+        # VRAM. Avoid a driver query on every uncaptured batch in that case.
+        required = self._estimated_graph_bytes + estimated_bytes
+        if self._graph_budget_bytes is not None and required > self._graph_budget_bytes:
+            self._stats["last_fallback_reason"] = "graph_memory_budget"
+            return False
         try:
             free_bytes, total_bytes = torch.cuda.mem_get_info(self.device)
         except Exception:
             self._stats["last_fallback_reason"] = "memory_info_unavailable"
             return False
-        budget_bytes = int(total_bytes * self.max_graph_memory_fraction)
-        # Reserve a conservative activation estimate before capture. The real
-        # allocator delta is measured afterward and replaces this estimate.
-        estimated_bytes = max(
-            64 * 1024 * 1024,
-            int(batch_size * planes * 8 * 8 * item_size * 16),
-        )
-        if self._estimated_graph_bytes + estimated_bytes > budget_bytes:
+        self._graph_budget_bytes = int(total_bytes * self.max_graph_memory_fraction)
+        if required > self._graph_budget_bytes:
             self._stats["last_fallback_reason"] = "graph_memory_budget"
             return False
         if free_bytes - estimated_bytes < self.min_free_memory_bytes:
@@ -308,32 +313,27 @@ class CUDAGraphForwardRunner:
             dtype=sample_inputs.dtype,
             memory_format=torch.channels_last,
         )
-        replay_stream = torch.cuda.Stream(device=self.device)
-        input_ready = torch.cuda.Event(blocking=False)
-        output_ready = torch.cuda.Event(blocking=False)
+        capture_stream = torch.cuda.Stream(device=self.device)
         graph = torch.cuda.CUDAGraph()
         current_stream = torch.cuda.current_stream(self.device)
 
         try:
             # The capture stream owns all captured work. Warmups establish
             # cuDNN/BLAS choices and allocator state outside capture.
-            replay_stream.wait_stream(current_stream)
-            with torch.cuda.stream(replay_stream):
+            capture_stream.wait_stream(current_stream)
+            with torch.cuda.stream(capture_stream):
                 static_input.zero_()
                 self._forward(static_input)
                 for _ in range(self.warmup_iterations - 1):
                     self._forward(static_input)
-            current_stream.wait_stream(replay_stream)
-
             # Confirm the eager path works before classifying a capture-only
             # exception as a compatibility fallback.
-            with torch.cuda.stream(replay_stream):
+            with torch.cuda.stream(capture_stream):
                 self._forward(static_input)
-            current_stream.wait_stream(replay_stream)
-            replay_stream.synchronize()
+            capture_stream.synchronize()
             free_before, _ = torch.cuda.mem_get_info(self.device)
 
-            with torch.cuda.graph(graph, stream=replay_stream):
+            with torch.cuda.graph(graph, stream=capture_stream):
                 static_policy, static_value = predict_raw(
                     self.model,
                     static_input,
@@ -358,7 +358,7 @@ class CUDAGraphForwardRunner:
             budget_bytes = int(total_after * self.max_graph_memory_fraction)
             if self._estimated_graph_bytes + estimated_bytes > budget_bytes:
                 del graph, static_policy, static_value, static_input
-                replay_stream.synchronize()
+                capture_stream.synchronize()
                 self._stats["capture_failures"] += 1
                 self._stats["last_fallback_reason"] = "captured_graph_exceeds_memory_budget"
                 return None
@@ -370,18 +370,16 @@ class CUDAGraphForwardRunner:
                 batch_size=batch_size,
                 static_input=static_input,
                 graph=graph,
-                replay_stream=replay_stream,
                 static_policy=static_policy,
                 static_value=static_value,
-                input_ready=input_ready,
-                output_ready=output_ready,
+                last_use=torch.cuda.Event(blocking=False),
                 estimated_bytes=estimated_bytes,
             )
         except Exception as exc:
             # Capture incompatibility is permitted to fall back, but forward
             # correctness is checked by _fallback() before a result is returned.
             try:
-                replay_stream.synchronize()
+                capture_stream.synchronize()
             except Exception:
                 pass
             self._stats["capture_failures"] += 1
@@ -396,27 +394,21 @@ class CUDAGraphForwardRunner:
         if int(inputs.shape[0]) != entry.batch_size:
             raise ValueError("CUDA graph input batch does not match its captured shape")
         current_stream = torch.cuda.current_stream(self.device)
-        if entry.last_use is not None:
+        # Capture needs a side stream, replay can stay on the caller's
+        # stream. Only a change of caller stream needs an explicit wait.
+        if entry.last_stream is not None and entry.last_stream != current_stream:
             current_stream.wait_event(entry.last_use)
 
         entry.static_input.copy_(inputs, non_blocking=True)
-        entry.input_ready.record(current_stream)
-
-        entry.replay_stream.wait_event(entry.input_ready)
-        with torch.cuda.stream(entry.replay_stream):
-            entry.graph.replay()
-            entry.output_ready.record(entry.replay_stream)
-
-        current_stream.wait_event(entry.output_ready)
+        entry.graph.replay()
         # These clones are essential: callers may collect several chunk
         # results and only gather legal moves after run_forward returns.
         policy = entry.static_policy.clone()
         value = entry.static_value.clone()
         if policy.shape[0] != entry.batch_size or value.shape[0] != entry.batch_size:
             raise RuntimeError("CUDA graph returned an unexpected output batch")
-        if entry.last_use is None:
-            entry.last_use = torch.cuda.Event(blocking=False)
         entry.last_use.record(current_stream)
+        entry.last_stream = current_stream
         self._stats["replays"] += 1
         return policy, value
 
@@ -425,8 +417,7 @@ class CUDAGraphForwardRunner:
         if entry is None:
             return
         try:
-            entry.replay_stream.synchronize()
-            if entry.last_use is not None:
+            if entry.last_stream is not None:
                 entry.last_use.synchronize()
         finally:
             self._estimated_graph_bytes = max(

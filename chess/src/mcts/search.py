@@ -5,6 +5,7 @@ used below the root and for replay targets.
 """
 
 import errno
+import heapq
 import hashlib
 import logging
 import math
@@ -38,13 +39,13 @@ from src.common.torch_cache import configure_torch_compile_cache, torch_compile_
 from src.models.data.se_cnn_v9.helpers import (
     ACTION_SIZE,
     MAX_LEGAL_MOVES,
-    _move_to_index_cached,
     board_to_tensor,
     board_to_tensor_pair,
     move_to_index,
 )
 from src.models.data.registry import get_input_encoder
 from src.mcts.native import get_native_mcts
+from src.mcts.policy_budget import search_count
 from src.mcts.result import SearchResult
 from src.mcts.gumbel_scaling import gumbel_q_scale
 from src.mcts.q_delta import USEFUL_SEARCH_Q_DELTA_MIN
@@ -143,6 +144,7 @@ for _empty_array in (
 ):
     _empty_array.setflags(write=False)
 del _empty_array
+_EMPTY_EDGE_COUNTERS = (_EMPTY_INT32, _EMPTY_FLOAT32, _EMPTY_FLOAT32, _EMPTY_INT16)
 _PIECE_VALUES = {
     chess.PAWN: 1.0,
     chess.KNIGHT: 3.0,
@@ -154,10 +156,6 @@ _PIECE_VALUES = {
 
 _SYZYGY_ORACLE_CACHE = {}
 _SELFPLAY_COMPILE_LOCKFILE = "selfplay_torch_compile.lock"
-# bulletchess Move objects are immutable and hash by move geometry.  Policy
-# indices therefore need to be derived from origin/destination/promotion only
-# once per colour and worker process, rather than once for every expanded leaf.
-_MOVE_POLICY_INDEX_CACHE = ({}, {})
 _DEFAULT_REPLAY_MAX_POLICY_TARGETS = 256
 _REPLAY_SOURCE_UNKNOWN = 0
 _REPLAY_SOURCE_LEARNER = 1
@@ -165,6 +163,10 @@ _REPLAY_SOURCE_FROZEN_BEST = 2
 _REPLAY_SOURCE_FROZEN_HISTORY = 3
 _DEFAULT_LOCAL_CUDA_GRAPH_BATCH_SIZES = (1, 2, 3, 4, 5, 6, 8, 16)
 _FEEDBACK_MULTIROOT_LOCAL_CUDA_GRAPH_BATCH_SIZES = (1, 2, 4, 6, 8, 12, 14, 16)
+# Fixed-budget arena searches often evaluate 14/15 of 16 roots or 28/30
+# of 32 leaves. Admit the shapes that recur, without padding BF16 inputs.
+_FIXED_V10_LOCAL_CUDA_GRAPH_BATCH_SIZES = tuple(range(1, 193))
+_FIXED_V10_LOCAL_CUDA_GRAPH_MAX_ENTRIES = 13
 
 # Gumbel search is the policy-improvement operator. Target confidence controls
 # the regular policy CE weight, while useful top-move changes are handled by the
@@ -322,19 +324,20 @@ def _build_challenge_delta_policy_target(
         (
             value / target_total
             for move, value in target_values.items()
-            if move != target_top_move
+            if move is not target_top_move
         ),
         default=0.0,
     )
     if target_top_probability <= target_runner_up + 1e-12:
         return policy_target, fallback
     target_top_probability = normalized.get(target_top_move, 0.0)
+    # Prior and policy may use different objects for the same action.
+    # Compare probabilities and exclude the exact key from this dictionary.
+    transformed_top_move = max(normalized, key=normalized.get)
+    if target_top_probability < normalized[transformed_top_move]:
+        return policy_target, fallback
     transformed_runner_up = max(
-        (
-            probability
-            for move, probability in normalized.items()
-            if move != target_top_move
-        ),
+        (p for move, p in normalized.items() if move is not transformed_top_move),
         default=0.0,
     )
     if target_top_probability <= transformed_runner_up + 1e-12:
@@ -601,18 +604,24 @@ def _allocate_dynamic_simulation_budgets(
     target_chunks = max(0, min(max_chunks * len(scores), target_extra // chunk))
 
     priorities = [max(0.02, score) ** 2 for score in scores]
-    marginal_chunks = []
-    for root_idx, score in enumerate(scores):
-        for chunk_idx in range(max_chunks):
-            marginal_score = priorities[root_idx] / (
-                1.0 + _DYNAMIC_BUDGET_MARGINAL_PENALTY * float(chunk_idx)
-            )
-            marginal_chunks.append((marginal_score, -root_idx, chunk_idx, root_idx))
-    marginal_chunks.sort(reverse=True)
-
+    # Each root's marginal utilities are strictly decreasing, so only its
+    # next available chunk can be selected. A max heap avoids materializing
+    # and sorting every root/chunk pair for large batched searches.
+    marginal_heap = [(-priority, i, 0) for i, priority in enumerate(priorities)] if target_chunks else []
+    heapq.heapify(marginal_heap)
     allocated_chunks = [0] * len(scores)
-    for _, _, _, root_idx in marginal_chunks[:target_chunks]:
+    for _ in range(target_chunks):
+        _, root_idx, chunk_idx = heapq.heappop(marginal_heap)
         allocated_chunks[root_idx] += 1
+        next_chunk_idx = chunk_idx + 1
+        if next_chunk_idx < max_chunks:
+            marginal_score = priorities[root_idx] / (
+                1.0 + _DYNAMIC_BUDGET_MARGINAL_PENALTY * float(next_chunk_idx)
+            )
+            heapq.heappush(
+                marginal_heap,
+                (-marginal_score, root_idx, next_chunk_idx),
+            )
     budgets = [minimum + chunk * count for count in allocated_chunks]
 
     remaining = max(0, target_extra - sum(budget - minimum for budget in budgets))
@@ -669,6 +678,28 @@ def _allocate_eval_easy_cut_simulation_budgets(
         quantized = int(round(raw_budget / chunk)) * chunk
         budgets.append(max(minimum, min(target, quantized)))
     return budgets
+
+
+def _same_chess_move(left, right):
+    # bulletchess compares the squares alone for promotions.
+    return left is right or (
+        left == right and getattr(left, 'promotion', None) == getattr(right, 'promotion', None)
+    )
+
+
+def _restrict_search_policy(metadata, visits, allowed):
+    """Keep the original relative mass on admissible moves without adding visits."""
+    policy = (
+        metadata.get('policy_target_probs_override')
+        or metadata.get('policy_visit_counts_override') or visits
+    )
+    total = sum(policy.get(move, 0.0) for move in allowed)
+    target = (
+        {move: policy[move] / total for move in allowed if policy.get(move, 0.0) > 0}
+        if total > 0.0 else dict.fromkeys(allowed, 1.0 / len(allowed))
+    )
+    metadata.update(policy_target_by_move=target, policy_target_probs_override=target)
+    return target
 
 
 def _gumbel_policy_target_telemetry(target_probs, prior_probs, visit_counts, value_sums):
@@ -848,6 +879,8 @@ def _resolve_gumbel_considered_actions(
     max_num_considered_actions,
     legal_action_count,
     num_simulations,
+    prior_difficulty=None,
+    adaptive_width=False,
 ):
     """Resolve root width from the fresh Sequential-Halving budget.
 
@@ -860,9 +893,21 @@ def _resolve_gumbel_considered_actions(
     limit = min(
         max(1, int(max_num_considered_actions)),
         max(1, int(legal_action_count)),
-        max(1, simulation_count),
     )
     if limit <= 1 or simulation_count <= 0:
+        return 1
+
+    limit = min(limit, max(1, simulation_count))
+    if adaptive_width and limit > 8 and prior_difficulty is not None:
+        # Do not prune short legal lists or narrow low-budget searches twice.
+        # For a concentrated prior, trade one halving stage for more visits
+        # per survivor until the full shortlist can fund four initial layers.
+        difficulty = float(prior_difficulty)
+        rounds = int(math.ceil(math.log2(limit)))
+        if math.isfinite(difficulty) and difficulty < 0.35 and simulation_count < 4 * limit * rounds:
+            limit = max(8, 1 << (rounds - 1))
+
+    if limit <= 1:
         return 1
 
     rounds = int(math.ceil(math.log2(limit)))
@@ -1131,18 +1176,20 @@ def _allocate_search_efficiency_pass_grants(
         if not eligible:
             break
         remaining_pool = available - used
-        cheapest_cost = min(parsed_costs[index] for index in eligible)
-        round_units = remaining_pool // cheapest_cost
-        if round_units <= 0:
-            break
         weights = {
             index: 1.0 + parsed_utilities[index]
             / (1.0 + 0.5 * assigned_units[index])
             for index in eligible
         }
         total_weight = sum(weights.values())
+        # Share simulations, then convert each share to whole passes at
+        # that root's actual width. Pricing every pass at the cheapest root
+        # overbooks mixed batches and requires repeated grant revocations.
+        first_cost = parsed_costs[eligible[0]]
+        equal_cost = all(parsed_costs[i] == first_cost for i in eligible)
+        spendable = remaining_pool - remaining_pool % first_cost if equal_cost else remaining_pool
         quotas = {
-            index: float(round_units) * weights[index] / total_weight
+            index: (spendable / parsed_costs[index]) * weights[index] / total_weight
             for index in eligible
         }
         fractional = {
@@ -1161,22 +1208,6 @@ def _allocate_search_efficiency_pass_grants(
             round_grants[index] * parsed_costs[index]
             for index in eligible
         )
-        while round_cost > remaining_pool:
-            removable = [index for index in eligible if round_grants[index] > 0]
-            if not removable:
-                break
-            remove_index = min(
-                removable,
-                key=lambda index: (
-                    fractional[index],
-                    weights[index],
-                    -legacy_rank.get(candidates[index], index),
-                ),
-            )
-            round_grants[remove_index] -= 1
-            round_cost -= parsed_costs[remove_index]
-
-        remaining_slots = max(0, int(round_units) - sum(round_grants.values()))
         remainder_order = sorted(
             eligible,
             key=lambda index: (
@@ -1186,7 +1217,7 @@ def _allocate_search_efficiency_pass_grants(
             ),
         )
         for index in remainder_order:
-            if remaining_slots <= 0:
+            if round_cost >= remaining_pool:
                 break
             unit_capacity = max(
                 0,
@@ -1201,7 +1232,6 @@ def _allocate_search_efficiency_pass_grants(
                 continue
             round_grants[index] += 1
             round_cost += parsed_costs[index]
-            remaining_slots -= 1
 
         if round_cost <= 0:
             break
@@ -1901,7 +1931,17 @@ def _maybe_compile_selfplay_model(
             target_model, "prepare_for_compiled_inference", None
         )
         if callable(prepare_compiled_inference):
-            prepare_compiled_inference()
+            # Only the central server specifies a fixed autocast dtype for
+            # both warmup and every subsequent request, including reloads.
+            if (
+                use_amp
+                and warmup_amp_dtype == torch.bfloat16
+                and (getattr(target_model, "model_spec", None) or {}).get("architecture_id")
+                == "nested_cnn_v10"
+            ):
+                prepare_compiled_inference(fused_weight_dtype=warmup_amp_dtype)
+            else:
+                prepare_compiled_inference()
         compiled_model = torch.compile(
             target_model,
             mode="reduce-overhead",
@@ -2159,15 +2199,29 @@ def _position_counts_from_board(board):
     return counts
 
 
-def _repetition_count_before_node(node, root_position_counts, provenance_known=True):
+def _repetition_count_before_node(
+    node, root_position_counts, provenance_known=True, cache=None
+):
     """Return exact prior occurrences for a node, or None when history is partial."""
     if not provenance_known:
         return None
+    # No reversible four-ply cycle can fit here. Do not populate the
+    # per-batch cache for a result cheaper to recompute than to look up.
+    if node._board is not None and node._board.halfmove_clock < 4:
+        return 0
+    if cache is not None:
+        cache_key = (node, id(root_position_counts))
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
     key = node.get_position_key()
     occurrences = int((root_position_counts or {}).get(key, 0))
     cursor = node.parent
     if cursor is None:
-        return max(0, min(2, occurrences - 1))
+        result = max(0, min(2, occurrences - 1))
+        if cache is not None:
+            cache[cache_key] = result
+        return result
     if occurrences >= 2:
         return 2
 
@@ -2179,9 +2233,14 @@ def _repetition_count_before_node(node, root_position_counts, provenance_known=T
             # The encoder clamps exact repetition to two. Once reached, older
             # ancestors cannot change the encoded value, so stop walking.
             if occurrences >= 2:
+                if cache is not None:
+                    cache[cache_key] = 2
                 return 2
         cursor = parent
-    return max(0, min(2, occurrences))
+    result = max(0, min(2, occurrences))
+    if cache is not None:
+        cache[cache_key] = result
+    return result
 
 
 def _record_position_count(position_counts, board):
@@ -2189,25 +2248,55 @@ def _record_position_count(position_counts, board):
     position_counts[key] = int(position_counts.get(key, 0)) + 1
 
 
-def _is_threefold_repetition_on_path(node, root_position_counts):
+def _is_threefold_repetition_on_path(
+    node, root_position_counts, cache=None
+):
     """Check whether this simulated descendant is the third path occurrence."""
     if node is None or node.parent is None:
         # Real-game draw claiming owns the root. This helper only detects a
         # repetition created by moves selected inside the current search tree.
         return False
-    target_key = node.get_position_key()
-    occurrences = int((root_position_counts or {}).get(target_key, 0))
-    cursor = node
-    while cursor.parent is not None:
-        if cursor.get_position_key() == target_key:
-            occurrences += 1
-            if occurrences >= 3:
-                return True
-        cursor = cursor.parent
-    return False
+    # Even a partial game record can prove a draw from its known suffix.
+    return _repetition_count_before_node(node, root_position_counts, True, cache) >= 2
 
 
-def _is_search_path_draw_candidate(node, board, root_position_counts):
+def _forced_mate_after_first_move(board, position_counts, *, max_replies):
+    """Prove mate on the next turn against every legal reply, or abstain.
+
+    The private native board already contains the candidate first move. Neither
+    of the next two positions can repeat a *new* position on this short line,
+    so only occurrences from the real game can make a threefold claim possible.
+    """
+    def claimable():
+        clock = int(board.halfmove_clock)
+        return clock >= 100 or (
+            clock >= 8 and position_counts.get(_board_position_key(board), 0) >= 2
+        )
+
+    replies = chess.legal_moves(board)
+    if not replies or len(replies) > max_replies or claimable():
+        return False
+    for reply in replies:
+        board.apply(reply)
+        try:
+            if claimable():
+                return False
+            for finish in chess.legal_moves(board):
+                board.apply(finish)
+                mate = board in chess.CHECKMATE
+                board.undo()
+                if mate:
+                    break
+            else:
+                return False
+        finally:
+            board.undo()
+    return True
+
+
+def _is_search_path_draw_candidate(
+    node, board, root_position_counts, repetition_cache=None
+):
     """Detect history-aware draws before the relatively costly legal-move scan."""
     if int(board.halfmove_clock) >= 150:
         return True
@@ -2221,7 +2310,9 @@ def _is_search_path_draw_candidate(node, board, root_position_counts):
     # the last pawn move/capture. Most tactical leaves can skip the path walk.
     return bool(
         int(board.halfmove_clock) >= 8
-        and _is_threefold_repetition_on_path(node, root_position_counts)
+        and _is_threefold_repetition_on_path(
+            node, root_position_counts, repetition_cache
+        )
     )
 
 
@@ -2317,16 +2408,16 @@ _SELFPLAY_SELFPLAY_OPENING_LINES = _SELFPLAY_OPENING_LINES + _SELFPLAY_SHARP_OPE
 
 
 @lru_cache(maxsize=2)
-def _wdl_scale_inputs(history_positions, exact_repetition):
+def _wdl_scale_inputs(encoder_id, history_positions, exact_repetition):
     """Unlabeled self-play prefixes, fixed regardless of the current search batch."""
-    encoder = get_input_encoder('planes_history_v2')
+    encoder = get_input_encoder(encoder_id)
     samples = []
 
     def append_position(board, history):
-        samples.append(encoder.encode_history(
-            board, history, history_positions,
-            repetition_counts=([0] * (len(history) + 1) if exact_repetition else None),
-        ))
+        kwargs = {}
+        if exact_repetition:
+            kwargs["repetition_counts"] = [0] * (len(history) + 1)
+        samples.append(encoder.encode_history(board, history, history_positions, **kwargs))
 
     for line in _SELFPLAY_SELFPLAY_OPENING_LINES:
         board = chess.new_board()
@@ -2421,13 +2512,10 @@ class MCTSEdgeStats:
 
     __slots__ = (
         "moves",
-        "nodes",
+        "_nodes",
         "base_priors",
         "log_base_priors",
-        "visit_counts",
-        "total_counts",
-        "value_sums",
-        "virtual_losses",
+        "_counters",
         "total_count_sum",
         "stats_version",
         "completed_q_cache_version",
@@ -2443,13 +2531,10 @@ class MCTSEdgeStats:
 
     def __init__(self):
         self.moves = ()
-        self.nodes = []
+        self._nodes = None
         self.base_priors = _EMPTY_FLOAT32
         self.log_base_priors = _EMPTY_FLOAT64
-        self.visit_counts = _EMPTY_INT32
-        self.total_counts = _EMPTY_FLOAT32
-        self.value_sums = _EMPTY_FLOAT32
-        self.virtual_losses = _EMPTY_INT16
+        self._counters = _EMPTY_EDGE_COUNTERS
         self.total_count_sum = 0.0
         self.stats_version = 0
         self.completed_q_cache_version = -1
@@ -2465,20 +2550,13 @@ class MCTSEdgeStats:
     def reset(self, legal_moves, legal_priors):
         legal_moves = tuple(legal_moves)
         legal_priors = np.asarray(legal_priors, dtype=np.float32)
-        child_count = len(legal_moves)
-
         self.moves = legal_moves
-        self.nodes = [None] * child_count
+        self._nodes = None
         self.base_priors = legal_priors.copy()
-        # Persistent C++ traversal only needs the compact edge statistics.
-        # Gumbel scratch/cache arrays are used by root bookkeeping and by the
-        # Python correctness fallback, so allocating them eagerly for every
-        # expanded interior node wastes memory without helping the native path.
+        # Interior visits and Q live in C++. Materialize Python arrays only
+        # for root export, explicit snapshots or direct counter access.
         self.log_base_priors = _EMPTY_FLOAT64
-        self.visit_counts = np.zeros(child_count, dtype=np.int32)
-        self.total_counts = np.zeros(child_count, dtype=np.float32)
-        self.value_sums = np.zeros(child_count, dtype=np.float32)
-        self.virtual_losses = np.zeros(child_count, dtype=np.int16)
+        self._counters = None
         self.total_count_sum = 0.0
         self.stats_version = 0
         self.completed_q_cache_version = -1
@@ -2490,6 +2568,33 @@ class MCTSEdgeStats:
         self.fresh_count_scratch = _EMPTY_FLOAT64
         self.eligibility_scratch = _EMPTY_BOOL
         self._move_to_child = None
+
+    def _edge_counters(self):
+        if self._counters is None:
+            count = len(self.moves)
+            self._counters = (
+                np.zeros(count, dtype=np.int32),
+                np.zeros(count, dtype=np.float32),
+                np.zeros(count, dtype=np.float32),
+                np.zeros(count, dtype=np.int16),
+            )
+        return self._counters
+
+    @property
+    def visit_counts(self):
+        return self._edge_counters()[0]
+
+    @property
+    def total_counts(self):
+        return self._edge_counters()[1]
+
+    @property
+    def value_sums(self):
+        return self._edge_counters()[2]
+
+    @property
+    def virtual_losses(self):
+        return self._edge_counters()[3]
 
     def ensure_gumbel_workspace(self):
         """Materialize optional Gumbel arrays only for nodes that use them."""
@@ -2515,9 +2620,18 @@ class MCTSEdgeStats:
         """Invalidate completed-Q policy only after real visit/value updates."""
         self.stats_version += 1
 
+    @property
+    def nodes(self):
+        # Most expanded leaves are never traversed again before rerooting.
+        if self._nodes is None:
+            self._nodes = [None] * len(self.moves)
+        return self._nodes
+
     def iter_nodes(self):
+        if self._nodes is None:
+            return
         for idx, move in enumerate(self.moves):
-            child = self.nodes[idx]
+            child = self._nodes[idx]
             if child is not None:
                 yield move, child
 
@@ -2530,7 +2644,8 @@ class MCTSEdgeStats:
 
     def get_or_create_child(self, parent, idx):
         idx = int(idx)
-        child = self.nodes[idx]
+        children = self.nodes
+        child = children[idx]
         if child is not None:
             return child
 
@@ -2541,7 +2656,7 @@ class MCTSEdgeStats:
             copy_board=False,
         )
         child.parent_edge_index = idx
-        self.nodes[idx] = child
+        children[idx] = child
         return child
 
     def get_child_for_move(self, parent, move):
@@ -2770,74 +2885,10 @@ class MCTSNode:
             self._legal_moves = tuple(chess.legal_moves(self.board))
         return self._legal_moves
 
-    def get_legal_indices(self):
-        if self._legal_indices is None:
-            legal_moves = self.get_legal_moves()
-            is_black_turn = self.board.turn == chess.BLACK
-            legal_indices = np.empty(len(legal_moves), dtype=np.int32)
-            move_index_cache = _MOVE_POLICY_INDEX_CACHE[int(is_black_turn)]
-            move_to_idx = _move_to_index_cached
-            for idx, move in enumerate(legal_moves):
-                policy_index = move_index_cache.get(move)
-                if policy_index is None:
-                    policy_index = move_to_idx(
-                        chess.move_origin_index(move),
-                        chess.move_destination_index(move),
-                        move.promotion or 0,
-                        is_black_turn,
-                    )
-                    move_index_cache[move] = policy_index
-                legal_indices[idx] = policy_index
-            self._legal_indices = legal_indices
-        return self._legal_indices
-
-    def get_legal_moves_and_indices(self):
-        return self.get_legal_moves(), self.get_legal_indices()
-
-
-def _build_sparse_policy_target_from_visits(visit_counts, board):
-    """
-    Convert MCTS visit counts into sparse policy targets.
-
-    Returns:
-        (indices, probs)
-        indices: int16 tensor of action indices
-        probs: float32 tensor of normalized visit probabilities
-    """
-    if not visit_counts:
-        return (
-            torch.empty(0, dtype=torch.int16),
-            torch.empty(0, dtype=torch.float32),
-        )
-
-    moves = list(visit_counts.keys())
-    indices = np.empty(len(moves), dtype=np.int16)
-    visits = np.empty(len(moves), dtype=np.float32)
-
-    for i, move in enumerate(moves):
-        indices[i] = move_to_index(move, board)
-        visits[i] = float(visit_counts[move])
-
-    total_visits = float(visits.sum())
-    if total_visits > 0:
-        probs = visits / total_visits
-    else:
-        probs = np.full(len(moves), 1.0 / len(moves), dtype=np.float32)
-
-    return (
-        torch.from_numpy(indices),
-        torch.from_numpy(probs.astype(np.float32, copy=False)),
-    )
-
 
 def _optional_int32_search_count(value):
-    if value is None:
-        return -1
-    try:
-        count = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return -1
-    return count if 0 <= count <= (1 << 31) - 1 else -1
+    count = search_count(value)
+    return -1 if count is None else count
 
 
 def _pack_positions_for_transfer(positions, max_policy_targets=None, *, board_dtype=None):
@@ -2894,6 +2945,8 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None, *, board_dt
     reply_action_indices = np.full((batch_size,), -1, dtype=np.int16)
     reply_targets = np.full((batch_size,), -1, dtype=np.int16)
     policy_target_proven = np.zeros(batch_size, dtype=np.bool_)
+    actor_top_indices = np.full((batch_size,), -1, dtype=np.int16)
+    actor_top_probs = np.full((batch_size,), np.nan, dtype=np.float16)
     fens = []
     history_fens = []
 
@@ -2965,6 +3018,10 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None, *, board_dt
             reply_targets[row_idx] = int(pos[29])
         if len(pos) > 30:
             policy_target_proven[row_idx] = bool(pos[30])
+        if len(pos) > 31 and pos[31] is not None:
+            actor_top_indices[row_idx] = int(pos[31])
+        if len(pos) > 32 and pos[32] is not None:
+            actor_top_probs[row_idx] = float(pos[32])
         if count <= 0:
             continue
         policy_indices[row_idx, :count] = _tensor_to_numpy(
@@ -3013,6 +3070,8 @@ def _pack_positions_for_transfer(positions, max_policy_targets=None, *, board_dt
         'reply_action_indices': torch.from_numpy(reply_action_indices),
         'reply_targets': torch.from_numpy(reply_targets),
         'policy_target_proven': torch.from_numpy(policy_target_proven),
+        'actor_top_indices': torch.from_numpy(actor_top_indices),
+        'actor_top_probs': torch.from_numpy(actor_top_probs),
         'num_positions': batch_size,
     }
 
@@ -3213,6 +3272,9 @@ class MultiGameBatchMCTS:
             1,
             int(rl_cfg.get('mcts_gumbel_max_considered_actions', 16)),
         )
+        self.gumbel_adaptive_width = bool(
+            rl_cfg.get('mcts_gumbel_adaptive_width', False)
+        )
         self.gumbel_root_schedule = str(
             rl_cfg.get('mcts_gumbel_root_schedule', 'standard')
         ).strip().lower()
@@ -3256,13 +3318,11 @@ class MultiGameBatchMCTS:
             float(rl_cfg.get('mcts_gumbel_q_range_floor', 0.25)),
         )
         self._base_q_range_floor = self.gumbel_q_range_floor
-        self._calibrate_q_range = (
-            self.input_encoder_id == 'planes_history_v2'
-            and rl_cfg.get('mcts_gumbel_calibrate_q_range', False)
-        )
+        self._calibrate_q_range = bool(rl_cfg.get('mcts_gumbel_calibrate_q_range', False))
         self._q_scale_generation = None
         self._wdl_scale_std = None
         self.root_mate_check = bool(rl_cfg.get('mcts_root_mate_check', True))
+        self.solver_enabled = bool(rl_cfg.get('mcts_solver_enabled', False))
         self.gumbel_target_temperature = max(
             0.05,
             float(rl_cfg.get('mcts_gumbel_target_temperature', 0.95)),
@@ -3638,7 +3698,9 @@ class MultiGameBatchMCTS:
         """Match Q normalization to WDL spread without changing backed-up values."""
         if not self._calibrate_q_range or generation is None or generation == self._q_scale_generation:
             return
-        inputs = _wdl_scale_inputs(self.history_positions, self._encode_exact_repetition)
+        inputs = _wdl_scale_inputs(
+            self.input_encoder_id, self.history_positions, self._encode_exact_repetition,
+        )
         values = []
         for batch in inputs.split(64):
             _, logits = predict_raw(
@@ -3666,6 +3728,7 @@ class MultiGameBatchMCTS:
         *,
         feedback_active=False,
         all_roots_adaptive=False,
+        fixed_simulations=False,
     ):
         """Limit automatic graphs to measured native revisiting contracts."""
         if (
@@ -3682,6 +3745,8 @@ class MultiGameBatchMCTS:
         # still opt in explicitly, but never enter automatic graph capture.
         if original_game_count == 1:
             return type(self.model) in (SECNNV9, NestedCNNV10)
+        if fixed_simulations and all_roots_adaptive:
+            return type(self.model) is NestedCNNV10
         return bool(
             original_game_count > 1
             and feedback_active
@@ -3689,13 +3754,15 @@ class MultiGameBatchMCTS:
             and type(self.model) in (SECNNV9, NestedCNNV10)
         )
 
-    def _local_cuda_graph_batch_sizes_for_call(self, *, auto_eligible, game_count):
+    def _local_cuda_graph_batch_sizes_for_call(self, *, auto_eligible, game_count, fixed_simulations=False):
         if (
             auto_eligible
             and game_count > 1
             and self._local_cuda_graph_forward_configured is None
             and not self._local_cuda_graph_exact_batch_sizes_custom
         ):
+            if fixed_simulations:
+                return _FIXED_V10_LOCAL_CUDA_GRAPH_BATCH_SIZES
             return _FEEDBACK_MULTIROOT_LOCAL_CUDA_GRAPH_BATCH_SIZES
         return self._local_cuda_graph_exact_batch_sizes
 
@@ -3714,9 +3781,13 @@ class MultiGameBatchMCTS:
         """
         context = self._local_cuda_graph_forward_context
         context.runner = None
+        learn_hot_shapes = (
+            auto_eligible and not self._local_cuda_graph_exact_batch_sizes_custom
+            and exact_batch_sizes == _FIXED_V10_LOCAL_CUDA_GRAPH_BATCH_SIZES
+        )
         if exact_batch_sizes is None:
             exact_batch_sizes = self._local_cuda_graph_exact_batch_sizes
-        else:
+        elif not learn_hot_shapes:
             exact_batch_sizes = tuple(
                 sorted({int(size) for size in exact_batch_sizes if int(size) > 0})
             )
@@ -3760,8 +3831,11 @@ class MultiGameBatchMCTS:
                         use_amp=self.use_amp,
                         amp_dtype=self.amp_dtype,
                         exact_batch_sizes=exact_batch_sizes,
-                        min_capture_observations=2,
-                        max_entries=len(exact_batch_sizes),
+                        min_capture_observations=10 if learn_hot_shapes else 2,
+                        max_entries=(
+                            _FIXED_V10_LOCAL_CUDA_GRAPH_MAX_ENTRIES
+                            if learn_hot_shapes else len(exact_batch_sizes)
+                        ),
                         max_graph_memory_fraction=0.04,
                         min_free_memory_bytes=512 * 1024 * 1024,
                         warmup_iterations=3,
@@ -4182,41 +4256,13 @@ class MultiGameBatchMCTS:
             self._profile_inc('board_to_tensor_calls', int(sample_scale) * 2)
         return (white_tensor, black_tensor)
 
-    def _history_tensor_pair_for_node(self, node, repetition_count=None):
-        if not self.cache_history_tensors:
-            return self._history_tensor_pair_for_board(
-                node.board,
-                repetition_count=repetition_count,
-            )
-
-        # A promoted node can be observed with a different repetition
-        # provenance. Unknown, zero and each known count are distinct frames.
-        cache_key = (id(node), repetition_count) if self._encode_exact_repetition else id(node)
-        cached_entry = self._history_tensor_cache.get(cache_key)
-        if cached_entry is not None:
-            node_ref, cached = cached_entry
-            if node_ref() is node:
-                self._history_tensor_cache.move_to_end(cache_key)
-                return cached
-            del self._history_tensor_cache[cache_key]
-
-        cached = self._history_tensor_pair_for_board(
-            node.board,
-            repetition_count=repetition_count,
-        )
-        self._history_tensor_cache[cache_key] = (weakref.ref(node), cached)
-        self._history_tensor_cache.move_to_end(cache_key)
-        while len(self._history_tensor_cache) > self._history_tensor_cache_capacity:
-            self._history_tensor_cache.popitem(last=False)
-        return cached
-
     def _encode_native_history_pairs(self, pending, *, cache_enabled=True):
         """Encode distinct history frames from one leaf batch natively."""
         if not pending:
             return {}
 
         if not self._path_dependent_repetition:
-            return self._encode_native_v9_history_pairs(pending)
+            return self._encode_native_v9_history_pairs(pending, cache_enabled=cache_enabled)
 
         profile_t0 = time.perf_counter() if self.profile_enabled else None
         pending_items = list(pending.items())
@@ -4258,7 +4304,7 @@ class MultiGameBatchMCTS:
             self._profile_inc('board_to_tensor_calls', pair_count * 2)
         return resolved
 
-    def _encode_native_v9_history_pairs(self, pending):
+    def _encode_native_v9_history_pairs(self, pending, *, cache_enabled):
         """Preserve the established V9 paired-row history packing path."""
         profile_t0 = time.perf_counter() if self.profile_enabled else None
         pending_items = list(pending.items())
@@ -4325,13 +4371,16 @@ class MultiGameBatchMCTS:
         resolved = {}
         cache = self._history_tensor_cache
         for pair_idx, (cache_key, node) in enumerate(pending_items):
-            pair = encoded_pairs[pair_idx * 2:pair_idx * 2 + 2].copy()
+            pair = encoded_pairs[pair_idx * 2:pair_idx * 2 + 2]
+            if cache_enabled:
+                pair = pair.copy()
             cached = (pair[0], pair[1])
-            cache[cache_key] = (weakref.ref(node), cached)
-            cache.move_to_end(cache_key)
+            if cache_enabled:
+                cache[cache_key] = (weakref.ref(node), cached)
+                cache.move_to_end(cache_key)
+                while len(cache) > self._history_tensor_cache_capacity:
+                    cache.popitem(last=False)
             resolved[cache_key] = (node, cached)
-            while len(cache) > self._history_tensor_cache_capacity:
-                cache.popitem(last=False)
 
         if profile_t0 is not None:
             self._profile_add('board_to_tensor_time', time.perf_counter() - profile_t0)
@@ -4347,90 +4396,51 @@ class MultiGameBatchMCTS:
         root_repetition_known,
         destinations,
         *,
-        _allow_prefix_reuse=True,
+        prefix_cache=None,
+        repetition_cache=None,
     ):
-        """Fill a leaf batch's histories while batching newly used MCTS ancestors."""
+        """Pack each distinct parent/game/POV once, including across search batches."""
         if self.history_positions <= 0:
             return
 
-        # Siblings searched in the same game share the same prior-position
-        # history and side to move. Only build the grouping table when there
-        # are at least two rows per game in the batch; sparse batches otherwise
-        # spend more on grouping than they save. Fill one complete prefix per
-        # parent/game/POV, then copy it into siblings. Shared sibling prefixes
-        # have identical board and repetition values even when repetition is
-        # path-dependent; counts are recomputed on the representative path.
-        if (
-            _allow_prefix_reuse
-            and len(nodes) >= 2 * len(board_histories)
-            and len(nodes) >= 2 * len(set(game_indices))
-        ):
-            representatives = {}
-            unique_indices = []
-            row_to_representative = []
-            for row_idx, (node, game_idx) in enumerate(zip(nodes, game_indices)):
-                parent_or_node = node.parent if node.parent is not None else node
-                key = (
-                    parent_or_node,
-                    int(game_idx),
-                    node.board.turn == chess.BLACK,
-                )
-                representative = representatives.get(key)
-                if representative is None:
-                    representative = row_idx
-                    representatives[key] = representative
-                    unique_indices.append(row_idx)
-                row_to_representative.append(representative)
-            if len(unique_indices) < len(nodes):
-                representative_destinations = [
-                    destinations[idx]
-                    for idx in unique_indices
-                ]
-                self._fill_history_prefixes_for_nodes(
-                    [nodes[idx] for idx in unique_indices],
-                    [game_indices[idx] for idx in unique_indices],
-                    board_histories,
-                    root_position_counts,
-                    root_repetition_known,
-                    representative_destinations,
-                    _allow_prefix_reuse=False,
-                )
-                for row_idx, representative in enumerate(row_to_representative):
-                    if row_idx != representative:
-                        np.copyto(
-                            destinations[row_idx],
-                            destinations[representative],
-                        )
-                return
-
         profile_t0 = time.perf_counter() if self.profile_detail_enabled else None
-        native_batch = self._path_dependent_repetition or self.cache_history_tensors
         cache_enabled = self.cache_history_tensors
         cache = self._history_tensor_cache
         pending = {}
         missing_frames = []
-        history_positions = int(self.history_positions)
+        representatives = {}
+        duplicates = []
+        planes = self._board_planes
         for node, gi, destination in zip(nodes, game_indices, destinations):
-            entries = self._collect_node_history_entries(node, board_histories[gi])
             use_black_pov = node.board.turn == chess.BLACK
-            first_slot = max(0, history_positions - len(entries))
-            # The remaining frames are fully overwritten, including cache misses.
-            if first_slot:
-                destination[:first_slot * self._board_planes].fill(0.0)
-                if self._path_dependent_repetition:
-                    destination[12:first_slot * self._board_planes:self._board_planes].fill(-1.0)
-            for slot, entry in enumerate(entries, start=first_slot):
-                begin = slot * self._board_planes
-                frame = destination[begin:begin + self._board_planes]
-                if not native_batch or not isinstance(entry, MCTSNode):
-                    frame[:] = self._history_tensor_for_entry(entry, use_black_pov)
+            ancestor = node.parent
+            key = (gi, ancestor, use_black_pov, destination.dtype)
+            if prefix_cache is not None:
+                prefix = prefix_cache.get(key)
+                if prefix is not None:
+                    destination[:] = prefix
+                    prefix_cache.move_to_end(key)
                     continue
+            first = representatives.get(key)
+            if first is not None:
+                duplicates.append((destination, first))
+                continue
+            representatives[key] = destination
 
+            # Walk backwards directly into the output. The real-game suffix
+            # was encoded once at root setup, even for callers passing Boards.
+            end = self._history_planes
+            while ancestor is not None and end:
+                entry = ancestor
+                ancestor = entry.parent
+                frame = destination[end - planes:end]
+                end -= planes
                 repetition_count = None
                 cache_key = id(entry)
                 if self._encode_exact_repetition:
                     repetition_count = _repetition_count_before_node(
-                        entry, root_position_counts[gi], root_repetition_known[gi]
+                        entry, root_position_counts[gi], root_repetition_known[gi],
+                        repetition_cache,
                     )
                     cache_key = (id(entry), repetition_count)
                 cached_entry = cache.get(cache_key) if cache_enabled else None
@@ -4448,10 +4458,38 @@ class MultiGameBatchMCTS:
                     )
                 missing_frames.append((frame, cache_key, use_black_pov))
 
+            if end:
+                real = board_histories[gi]
+                for pair in reversed(real):
+                    destination[end - planes:end] = pair[use_black_pov]
+                    end -= planes
+                    if not end:
+                        break
+                if end:
+                    destination[:end].fill(0.0)
+                    if self._path_dependent_repetition:
+                        destination[12:end:planes].fill(-1.0)
+
         if pending:
             resolved = self._encode_native_history_pairs(pending, cache_enabled=cache_enabled)
             for frame, cache_key, use_black_pov in missing_frames:
                 frame[:] = resolved[cache_key][1][int(use_black_pov)]
+
+        for destination, first in duplicates:
+            destination[:] = first
+        if prefix_cache is not None:
+            # Never keep a view into a reusable shared-memory input slot.
+            limit = min(2 * self.eval_batch_size, 384)
+            for key, prefix in representatives.items():
+                if key[1] is None:
+                    continue
+                if len(prefix_cache) >= limit:
+                    _, slot = prefix_cache.popitem(last=False)
+                    if slot.dtype == prefix.dtype:
+                        slot[:] = prefix
+                        prefix_cache[key] = slot
+                        continue
+                prefix_cache[key] = prefix.copy()
 
         if profile_t0 is not None:
             self._profile_add('batch_expand_history_time', time.perf_counter() - profile_t0)
@@ -4541,59 +4579,6 @@ class MultiGameBatchMCTS:
 
         return np.concatenate(history_tensors, axis=0)
 
-    def _history_tensor_for_entry(
-        self,
-        entry,
-        use_black_pov,
-        repetition_count=None,
-    ):
-        if self._is_encoded_history_entry(entry):
-            if any(
-                tensor.shape not in {
-                    (self._history_frame_planes, 8, 8),
-                    (self._current_planes, 8, 8),
-                }
-                for tensor in entry
-            ):
-                raise ValueError(
-                    "Cached self-play history tensor does not match the active "
-                    f"encoder {self.input_encoder_id!r} (history/current planes "
-                    f"{self._history_frame_planes}/{self._current_planes})"
-                )
-            tensor = entry[1] if use_black_pov else entry[0]
-            return self._history_frame_for_model(tensor)
-
-        if isinstance(entry, MCTSNode):
-            encoded = self._history_tensor_pair_for_node(
-                entry,
-                repetition_count=repetition_count,
-            )
-            tensor = encoded[1] if use_black_pov else encoded[0]
-            return self._history_frame_for_model(tensor)
-
-        if isinstance(entry, chess.Board):
-            if self._path_dependent_repetition:
-                encoded = self._history_tensor_pair_for_board(
-                    entry,
-                    repetition_count=repetition_count,
-                )
-                tensor = encoded[1] if use_black_pov else encoded[0]
-                return self._history_frame_for_model(tensor)
-            tensor = self._board_to_tensor_profiled(
-                entry,
-                flip_perspective=use_black_pov,
-                storage_dtype=self.history_storage_dtype,
-                repetition_count=repetition_count,
-            )
-            return self._history_frame_for_model(tensor)
-
-        encoded = self._encode_history_entry(
-            entry,
-            repetition_count=repetition_count,
-        )
-        tensor = encoded[1] if use_black_pov else encoded[0]
-        return self._history_frame_for_model(tensor)
-
     def _history_frame_for_model(self, tensor):
         """Return one history frame under the checkpoint's repetition contract."""
         if not self._path_dependent_repetition:
@@ -4606,52 +4591,6 @@ class MultiGameBatchMCTS:
             frame = np.array(frame, copy=True)
             frame[12].fill(-1.0)
         return frame
-
-    def _collect_node_history_entries(self, node, board_history):
-        """
-        Return the last history positions for a search leaf.
-
-        board_history contains real-game positions before the current root.
-        For deeper MCTS leaves, parent nodes represent the simulated positions
-        immediately before the leaf and must be part of the NN history planes.
-        """
-        if self.history_positions <= 0:
-            return []
-
-        simulated_history = []
-        ancestor = node.parent
-        while ancestor is not None and len(simulated_history) < self.history_positions:
-            simulated_history.append(ancestor)
-            ancestor = ancestor.parent
-        if simulated_history:
-            simulated_history.reverse()
-
-        keep_from_game = max(0, int(self.history_positions) - len(simulated_history))
-        real_history = list(board_history[-keep_from_game:]) if board_history and keep_from_game > 0 else []
-        return real_history + simulated_history
-
-    def _fill_history_prefix_for_node(self, node, board_history, destination):
-        """Write history directly into the inference scratch without a temporary."""
-        if self.history_positions <= 0:
-            return
-        destination.fill(0.0)
-        if self._path_dependent_repetition:
-            destination.reshape(
-                int(self.history_positions),
-                self._history_frame_planes,
-                8,
-                8,
-            )[:, 12].fill(-1.0)
-        use_black_pov = (node.board.turn == chess.BLACK)
-        history_entries = self._collect_node_history_entries(node, board_history)
-        first_slot = max(0, int(self.history_positions) - len(history_entries))
-        for slot, entry in enumerate(history_entries, start=first_slot):
-            begin = slot * self._board_planes
-            end = begin + self._board_planes
-            destination[begin:end] = self._history_tensor_for_entry(
-                entry,
-                use_black_pov,
-            )
 
     def _get_native_board_plane_scratch(self, batch_size):
         batch_size = int(batch_size)
@@ -4768,6 +4707,7 @@ class MultiGameBatchMCTS:
         root_position_counts,
         root_repetition_known,
         destination,
+        repetition_cache=None,
     ):
         """Encode a V10 leaf batch, including repetition, in one native call."""
         from src.models.data.nested_cnn_v10.helpers import (
@@ -4799,6 +4739,7 @@ class MultiGameBatchMCTS:
                     node,
                     root_position_counts[int(game_idx)],
                     root_repetition_known[int(game_idx)],
+                    repetition_cache,
                 )
                 if self._encode_exact_repetition
                 else None
@@ -4874,17 +4815,28 @@ class MultiGameBatchMCTS:
             result[row_idx] = node._legal_indices
         return result
 
+    def replay_policy_target(self, weights, board, *, root=None):
+        """Use one legal mapping for the sparse target and the replay mask."""
+        node = root if root is not None else MCTSNode(board, copy_board=False)
+        moves = node.get_legal_moves()
+        legal = self._encode_legal_indices_native([node], [moves])[0]
+        by_move = dict(zip(moves, legal, strict=True))
+        try:
+            indices = np.fromiter((by_move[m] for m in weights), np.int16, count=len(weights))
+        except KeyError as exc:
+            raise ValueError(f"Illegal MCTS policy target move: {exc}") from exc
+        probs = np.fromiter(weights.values(), np.float32, count=len(weights))
+        mass = float(probs.sum())
+        if not math.isfinite(mass) or mass <= 0.0 or (probs < 0.0).any():
+            raise ValueError("MCTS policy target requires finite non-negative weights and positive mass")
+        probs /= mass
+        return (
+            torch.from_numpy(indices), torch.from_numpy(probs),
+            torch.from_numpy(legal.astype(np.int16, copy=False)),
+        )
+
     def encode_move_index(self, move, board, *, root=None):
-        """Encode one self-play action without bypassing the v10 native codec.
-
-        V10's local search already has canonical policy indices from the C++
-        batch encoder. Reuse those at a searched root; for an opening-prefix
-        or other rootless move, send the single move through the same required
-        native codec. Legacy encoders retain their established helper path.
-        """
-        if self.input_encoder_id != "planes_history_v2":
-            return int(move_to_index(move, board))
-
+        """Reuse the root batch mapping or encode a single native move."""
         if root is not None:
             legal_moves = root.get_legal_moves()
             legal_indices = self._encode_legal_indices_native(
@@ -4892,35 +4844,22 @@ class MultiGameBatchMCTS:
                 [legal_moves],
             )[0]
             try:
-                move_offset = legal_moves.index(move)
-            except ValueError as exc:
+                # Move equality in bulletchess ignores the promotion piece.
+                # Preserve the fast list lookup for ordinary moves only.
+                if move.promotion is None:
+                    move_offset = legal_moves.index(move)
+                else:
+                    move_offset = next(
+                        i for i, candidate in enumerate(legal_moves)
+                        if candidate.promotion == move.promotion and candidate == move
+                    )
+            except (ValueError, StopIteration) as exc:
                 raise ValueError(
-                    "Selected v10 self-play action is absent from the cached legal moves"
+                    "Selected self-play action is absent from the cached legal moves"
                 ) from exc
             return int(legal_indices[move_offset])
 
-        temporary_node = MCTSNode(board, copy_board=False)
-        temporary_moves = (move,)
-        return int(
-            self._encode_legal_indices_native(
-                [temporary_node],
-                [temporary_moves],
-            )[0][0]
-        )
-
-    def encode_legal_move_indices(self, board, legal_moves):
-        """Encode a rootless v10 legal list with the required native codec."""
-        if self.input_encoder_id != "planes_history_v2":
-            raise RuntimeError(
-                "encode_legal_move_indices is reserved for the native v10 codec"
-            )
-        temporary_node = MCTSNode(board, copy_board=False)
-        temporary_moves = tuple(legal_moves)
-        temporary_node._legal_moves = temporary_moves
-        return self._encode_legal_indices_native(
-            [temporary_node],
-            [temporary_moves],
-        )[0]
+        return move_to_index(move, board)
 
     def _get_legal_index_scratch(self, batch_size, max_legal_count, dtype=np.int64):
         dtype = np.dtype(dtype)
@@ -5132,26 +5071,13 @@ class MultiGameBatchMCTS:
             raw_value = float(node.value_sum / node_visits) if node_visits > 0 else 0.0
         raw_value = float(max(-1.0, min(1.0, raw_value)))
 
-        visits = edges.visit_counts.astype(np.float64, copy=False)
-        priors = edges.base_priors.astype(np.float64, copy=False)
-        qvalues = np.zeros(child_count, dtype=np.float64)
-        visited = visits > 0.0
-        if visited.any():
-            # Child values use the child side-to-move perspective.
-            qvalues[visited] = -edges.value_sums[visited].astype(np.float64) / visits[visited]
-
-        completion_value = raw_value
-        sum_visits = float(visits.sum())
-        if self.gumbel_use_mixed_value and visited.any() and sum_visits > 0.0:
-            safe_priors = np.maximum(priors, np.finfo(np.float64).tiny)
-            visited_prior_sum = float(safe_priors[visited].sum())
-            if visited_prior_sum > 0.0:
-                weighted_q = float(
-                    np.sum(safe_priors[visited] * qvalues[visited]) / visited_prior_sum
-                )
-                completion_value = (raw_value + sum_visits * weighted_q) / (sum_visits + 1.0)
-
-        return np.where(visited, qvalues, completion_value)
+        completed = np.empty(child_count, dtype=np.float64)
+        self._native_mcts.completed_q(
+            edges.visit_counts, edges.value_sums, edges.base_priors,
+            raw_value, self.gumbel_use_mixed_value, self.gumbel_q_range_floor,
+            completed, normalize=False,
+        )
+        return completed
 
     def _gumbel_normalized_completed_qvalues(self, node, *, target_only=False, evidence=None):
         """Return the cached, normalized completed-Q vector for one node.
@@ -5328,6 +5254,37 @@ class MultiGameBatchMCTS:
         )
         return softened
 
+    def _record_gumbel_move_scores(self, root, gumbel_state, improved, metadata):
+        """Detailed move maps for public SearchResult and diagnostic clients."""
+        completed_q = self._gumbel_raw_completed_qvalues(root)
+        normalized_completed_q = self._gumbel_normalized_completed_qvalues(root)
+        selection_scores = root.edges.log_base_priors.astype(np.float64, copy=True)
+        selection_scores -= float(np.max(selection_scores))
+        selection_scores += np.asarray(gumbel_state['gumbel'], dtype=np.float64)
+        q_scale_visits = self._gumbel_root_q_scale_visit_counts(
+            root,
+            gumbel_state,
+        )
+        selection_scores += normalized_completed_q * self._gumbel_q_visit_scale(
+            float(np.max(q_scale_visits)) if q_scale_visits.size else 0.0
+        )
+        final_visit_counts = _gumbel_final_visit_counts(root, gumbel_state)
+        eligible, _ = _gumbel_final_action_eligibility(final_visit_counts)
+        selection_scores[~eligible] = -np.inf
+        metadata['completed_q_by_move'] = {
+            move: float(value)
+            for move, value in zip(root.edges.moves, completed_q)
+        }
+        metadata['improved_policy_by_move'] = {
+            move: float(value)
+            for move, value in zip(root.edges.moves, improved)
+        }
+        metadata['selection_score_by_move'] = {
+            move: float(value)
+            for move, value in zip(root.edges.moves, selection_scores)
+        }
+        metadata['selection_score_by_move_source'] = 'final_search_statistics'
+
     def _gumbel_final_action_index(self, node, state):
         edges = node.edges
         if not edges.moves:
@@ -5399,6 +5356,7 @@ class MultiGameBatchMCTS:
         initial_root_visits=0,
         initial_child_visits=None,
         inherited_visit_credit=0,
+        has_policy_target=False,
     ):
         budget = max(1, int(simulation_budget))
         total_root_visits = 0 if root is None else int(getattr(root, 'visit_count', 0) or 0)
@@ -5477,6 +5435,14 @@ class MultiGameBatchMCTS:
         if root.raw_value is not None:
             summary['orig_q'] = float(max(-1.0, min(1.0, root.raw_value)))
 
+        if has_policy_target:
+            # Gumbel replaces visit entropy, KL, agreement and Q with metrics
+            # of the actual training distribution. Only visit rank survives.
+            if prior_total > 0.0:
+                order = np.argsort(-all_visits)
+                summary['prior_top_visit_rank'] = int(np.argmax(order == np.argmax(priors))) + 1
+            return summary
+
         visits.sort()
         top = float(visits[-1])
         second = float(visits[-2]) if visits.size > 1 else 0.0
@@ -5536,15 +5502,15 @@ class MultiGameBatchMCTS:
         return summary
 
     @staticmethod
-    def _apply_mate_proof(root, mates, root_result, metadata):
-        """Keep measured visits and raw Gumbel scores, teach only proven wins."""
+    def _apply_winning_proof(root, wins, root_result, metadata, *, source):
+        """Preserve measured visits and train only on certified winning moves."""
         winner = metadata.get('selected_move_override')
-        selected = winner if winner in mates else mates[0]
+        selected = winner if any(_same_chess_move(winner, m) for m in wins) else wins[0]
         root_result.setdefault(selected, 0.0)
-        target = {move: 1.0 / len(mates) for move in mates}
+        target = {move: 1.0 / len(wins) for move in wins}
         metadata.update(
             mcts_selected_move=winner, selected_move_override=selected,
-            selected_move_decision_source='mate_in_one',
+            selected_move_decision_source=source,
             policy_target_proven=True, policy_weight=1.0,
             selection_score_applies_to_selected_move=False,
             root_value=1.0, policy_value=1.0, played_q=1.0, best_q=1.0,
@@ -5552,7 +5518,7 @@ class MultiGameBatchMCTS:
             policy_target_intervention_applied=False,
             policy_target_removed_prior_mass=0.0,
         )
-        metadata.setdefault('completed_q_by_move', {}).update(dict.fromkeys(mates, 1.0))
+        metadata.setdefault('completed_q_by_move', {}).update(dict.fromkeys(wins, 1.0))
         if root.expanded and root.edges is not None:
             edges = root.edges
             probs = np.array([target.get(m, 0.0) for m in edges.moves])
@@ -5562,7 +5528,7 @@ class MultiGameBatchMCTS:
             if telemetry is not None:
                 metadata.update(telemetry)
             prior_idx = int(np.argmax(edges.base_priors))
-            agree = edges.moves[prior_idx] in mates
+            agree = any(_same_chess_move(edges.moves[prior_idx], m) for m in wins)
             n = int(edges.visit_counts[prior_idx])
             delta = 0.0 if agree else (
                 float(np.clip(1.0 + edges.value_sums[prior_idx] / n, 0.0, 2.0))
@@ -5570,10 +5536,100 @@ class MultiGameBatchMCTS:
             )
             metadata.update(
                 best_q=1.0, policy_value=1.0,
-                selected_prior_agree=float(edges.moves[prior_idx] == selected),
+                selected_prior_agree=float(_same_chess_move(edges.moves[prior_idx], selected)),
                 prior_mcts_agree=float(agree), selected_q_delta=delta,
                 mcts_q_delta=delta, mcts_changed_to_lower_q=0.0 if delta is not None else None,
             )
+
+    @staticmethod
+    def _apply_solved_nonwin(root, values, visits, metadata, *, source, selected=None):
+        """Align draw/loss labels with exact root-POV values for every legal move."""
+        outcome = max(values.values())
+        optimal = [move for move, value in values.items() if value == outcome]
+        original = metadata.get('selected_move_override')
+        if selected is None:
+            selected = original if values.get(original) == outcome else max(
+                optimal, key=lambda move: visits.get(move, 0.0),
+            )
+        if not _same_chess_move(original, selected) or source == 'syzygy_root':
+            metadata.update(
+                mcts_selected_move=original, selected_move_override=selected,
+                selected_move_decision_source=source,
+                selection_score_applies_to_selected_move=False,
+            )
+        visits.setdefault(selected, 0.0)
+        metadata.setdefault('completed_q_by_move', {}).update(values)
+        needs_telemetry = 'prior_mcts_agree' in metadata or 'policy_value' in metadata
+        metadata.update(
+            root_value=outcome, policy_value=outcome, best_q=outcome,
+            played_q=outcome, solver_played_q_exact=True,
+        )
+        # WDL does not rank equivalent moves. Keep their relative search
+        # probabilities, but never teach a loss when a draw is available.
+        target = _restrict_search_policy(metadata, visits, optimal)
+        if not needs_telemetry or not root.expanded or root.edges is None:
+            return
+        edges = root.edges
+        telemetry = _gumbel_policy_target_telemetry(
+            [target.get(move, 0.0) for move in edges.moves],
+            edges.base_priors, edges.visit_counts, edges.value_sums,
+        )
+        if telemetry is not None:
+            metadata.update(telemetry)
+        prior = edges.moves[int(np.argmax(edges.base_priors))]
+        # The proof supersedes noisy Q averages, even for an unvisited prior.
+        delta = outcome - values[prior]
+        metadata.update(
+            policy_value=outcome, best_q=outcome,
+            selected_prior_agree=float(_same_chess_move(prior, selected)),
+            selected_q_delta=delta, mcts_q_delta=delta, mcts_changed_to_lower_q=0.0,
+        )
+
+    def _apply_solver_actions(self, root, actions, visits, metadata):
+        """Apply root-POV certificates without changing measured visit counts."""
+        if actions is None or not len(actions) or not np.any(actions != 2):
+            return
+        edges = root.edges
+        moves = edges.moves
+        known = {moves[i]: int(actions[i]) for i in np.flatnonzero(actions != 2)}
+        metadata['solver_proven_actions'] = len(known)
+        wins = [m for m, q in known.items() if q == 1]
+        if not wins and len(known) == len(moves):
+            self._apply_solved_nonwin(root, known, visits, metadata, source='mcts_solver')
+            return
+        metadata.setdefault('completed_q_by_move', {}).update(known)
+        if wins:
+            self._apply_winning_proof(root, wins, visits, metadata, source='mcts_solver')
+            return
+        safe = [m for m in moves if known.get(m) != -1]
+        original = metadata.get('selected_move_override')
+        if known.get(original) == 0:
+            metadata.update(played_q=float(known[original]), solver_played_q_exact=True)
+        if len(safe) == len(moves):
+            return
+        # Rank replacements identically in rich and lightweight search.
+        if original is None or known.get(original) == -1:
+            chosen = max(safe, key=lambda m: visits.get(m, 0.0))
+            visits.setdefault(chosen, 0.0)
+            metadata.update(mcts_selected_move=original, selected_move_override=chosen,
+                            selected_move_decision_source='mcts_solver',
+                            selection_score_applies_to_selected_move=False)
+            i = edges._get_move_index(chosen)
+            metadata['solver_played_q_exact'] = chosen in known
+            n = int(edges.visit_counts[i])
+            metadata['played_q'] = known.get(chosen, -float(edges.value_sums[i]) / n if n else None)
+            metadata['selected_q_delta'] = None
+            metadata['selected_prior_agree'] = float(i == int(np.argmax(edges.base_priors)))
+        target = _restrict_search_policy(metadata, visits, safe)
+        if 'policy_value' in metadata:
+            sums = edges.value_sums.copy()
+            for i in np.flatnonzero(actions != 2):
+                sums[i] = -float(actions[i]) * edges.visit_counts[i]
+            telemetry = _gumbel_policy_target_telemetry(
+                [target.get(m, 0.0) for m in moves], edges.base_priors, edges.visit_counts, sums,
+            )
+            if telemetry:
+                metadata.update(telemetry)
 
     def _root_proof_result(self, root, board, position_counts, repetition_known, *, noisy):
         """Check exact mates before any prior-based pruning or tablebase ranking.
@@ -5606,10 +5662,16 @@ class MultiGameBatchMCTS:
             # checks, castling, en passant and underpromotions.
             probe = _copy_board_fast(board)
             mates = []
+            candidates = []
+            check_mate_in_two = self.solver_enabled and repetition_known and len(legal_moves) > 1
+            small_ending = check_mate_in_two and chess.piece_count(board) <= 4
             for move in legal_moves:
                 probe.apply(move)
-                if probe in chess.CHECKMATE:
+                gives_check = probe in chess.CHECK
+                if gives_check and probe in chess.CHECKMATE:
                     mates.append(move)
+                elif check_mate_in_two and (small_ending or gives_check):
+                    candidates.append(move)
                 probe.undo()
             if mates:
                 return {
@@ -5617,9 +5679,23 @@ class MultiGameBatchMCTS:
                     'legal_moves': legal_moves, 'best_value': 1.0,
                     'stop_reason': 'mate_in_one',
                 }
-        if noisy:
-            return None
-        if len(legal_moves) == 1:
+            # Only forcing checks in crowded positions. Quiet moves can also
+            # force mate in sparse endings. Never infer a win from a subset
+            # of the defender's replies, even when the prior is concentrated.
+            for move in candidates:
+                probe.apply(move)
+                if _forced_mate_after_first_move(
+                    probe, position_counts or {}, max_replies=8 if small_ending else 4,
+                ):
+                    mates.append(move)
+                probe.undo()
+            if mates:
+                return {
+                    'selected_move': mates[0], 'mating_moves': tuple(mates),
+                    'legal_moves': legal_moves, 'best_value': 1.0,
+                    'stop_reason': 'mate_in_two', 'mate_source': 'mate_in_two',
+                }
+        if not noisy and len(legal_moves) == 1:
             return {
                 'selected_move': legal_moves[0],
                 'legal_moves': legal_moves,
@@ -5628,6 +5704,10 @@ class MultiGameBatchMCTS:
                 'stop_reason': 'forced_move',
             }
         if self.syzygy is None or not self.syzygy.enabled or not repetition_known:
+            return None
+        # A legal move removes at most one piece. Do not copy/probe every
+        # child of a middlegame position outside local tablebase coverage.
+        if chess.piece_count(board) > self.syzygy.max_pieces + 1:
             return None
         if any(int(count) > 1 for count in (position_counts or {}).values()):
             return None
@@ -5650,6 +5730,9 @@ class MultiGameBatchMCTS:
                 values.append(1.0)
                 continue
 
+            if noisy and child_clock != 0:
+                # Only a proven zeroing win can override noisy exploration.
+                continue
             if (
                 child_clock >= 100
                 or child_repetitions >= 2
@@ -5681,28 +5764,27 @@ class MultiGameBatchMCTS:
                 'stop_reason': 'checkmate_in_one',
             }
         if proven_zeroing_wins:
-            if len(proven_zeroing_wins) == 1:
-                selected_move = proven_zeroing_wins[0][0]
-            elif all(dtz is not None and dtz < 0 for _, dtz in proven_zeroing_wins):
+            if all(dtz is not None and dtz < 0 for _, dtz in proven_zeroing_wins):
                 # A losing child has negative DTZ. The shortest safe zeroing
                 # line is the closest-to-zero losing DTZ among winning moves.
                 selected_move = min(
                     proven_zeroing_wins,
                     key=lambda item: abs(int(item[1])),
                 )[0]
+                winners = (selected_move,)
             else:
-                # Several exact winning moves but incomplete DTZ coverage: let
-                # normal Gumbel search compare them instead of cycling through
-                # an arbitrary legal-order tie.
-                return None
+                # Every such move resets the clock and preserves the win.
+                # Missing DTZ only prevents ranking them by speed.
+                winners = tuple(move for move, _ in proven_zeroing_wins)
             return {
-                'selected_move': selected_move,
+                'selected_move': winners[0],
+                'winning_moves': winners,
                 'legal_moves': legal_moves,
                 'root_values': None,
                 'best_value': 1.0,
                 'stop_reason': 'syzygy_proven_root_win',
             }
-        if uncovered_child:
+        if noisy or uncovered_child:
             return None
 
         best_value = max(values)
@@ -5763,6 +5845,7 @@ class MultiGameBatchMCTS:
         time_limit_seconds=None,
         budget_mode=None,
         include_diagnostics=True,
+        include_move_scores=True,
         simulation_deadline=None,
     ):
         """
@@ -5892,7 +5975,18 @@ class MultiGameBatchMCTS:
 
             boards[idx] = board
             incoming_root_present[idx] = root is not None
-            board_histories[idx] = board_history
+            if self.history_positions and board_history:
+                prepared_history = []
+                for entry in board_history[-self.history_positions:]:
+                    pair = self._encode_history_entry(entry)
+                    if any(frame.shape not in {
+                        (self._history_frame_planes, 8, 8), (self._current_planes, 8, 8)
+                    } for frame in pair):
+                        raise ValueError(f"History frame does not match {self.input_encoder_id}")
+                    prepared_history.append(tuple(self._history_frame_for_model(frame) for frame in pair))
+                board_histories[idx] = prepared_history
+            else:
+                board_histories[idx] = ()
             root_position_counts[idx] = (
                 position_counts
                 if isinstance(position_counts, dict)
@@ -5918,10 +6012,9 @@ class MultiGameBatchMCTS:
             )
             native_tree_keys[idx] = native_tree_key
 
-            observed_context = None
             observed_context = self._build_root_reuse_context(
                 board,
-                board_history,
+                board_histories[idx],
                 root_position_counts[idx],
                 root_repetition_known[idx],
                 evaluation_generation,
@@ -5987,7 +6080,7 @@ class MultiGameBatchMCTS:
         # real search statistics and receive exact mate labels separately.
         root_shortcuts = [None] * game_count
         root_proofs = [None] * game_count
-        if return_search_metadata and (self.root_mate_check or not add_root_noise):
+        if return_search_metadata and (self.root_mate_check or self.syzygy is not None or not add_root_noise):
             for idx, board in enumerate(boards):
                 root_result = self._root_proof_result(
                     roots[idx],
@@ -6023,8 +6116,17 @@ class MultiGameBatchMCTS:
             search_efficiency_feedback_requested
             and (dynamic_budget_feedback_active or time_budget_active)
         )
+        track_q_evidence = bool(
+            include_diagnostics and return_search_metadata
+            and self.gumbel_target_q_evidence
+            and self.gumbel_target_q_confidence_visits > 0
+            and (time_budget_active or dynamic_budget_feedback_active
+                 or self.gumbel_root_schedule == 'revisiting')
+        )
         feedback_tracking_active = bool(
-            dynamic_budget_feedback_active or search_efficiency_feedback_active
+            dynamic_budget_feedback_active
+            or search_efficiency_feedback_active
+            or track_q_evidence
         )
         if search_efficiency_feedback_active:
             search_efficiency_feedback_reason = 'active'
@@ -6089,12 +6191,23 @@ class MultiGameBatchMCTS:
                 'native_tree_import_time',
                 perf_counter() - native_import_t0,
             )
+        no_overrides = all(value is None for value in budget_overrides)
+        eval_easy_cut_active = bool(
+            not time_budget_active
+            and not dynamic_budget_feedback_active
+            and self.eval_easy_cut_enabled
+            and not add_root_noise
+            and game_count > 1
+            and no_overrides
+        )
         if self._local_cuda_graph_forward_enabled or self._local_cuda_graph_forward_runner is not None:
+            fixed_simulations = not (dynamic_budget_active or time_budget_active or eval_easy_cut_active)
             graph_auto_eligible = self._local_cuda_graph_auto_eligible(
                 game_count,
                 native_forest,
                 feedback_active=feedback_tracking_active,
-                all_roots_adaptive=all(value is None for value in budget_overrides),
+                all_roots_adaptive=no_overrides,
+                fixed_simulations=fixed_simulations,
             )
             self._prepare_local_cuda_graph_forward(
                 evaluation_generation,
@@ -6102,6 +6215,7 @@ class MultiGameBatchMCTS:
                 exact_batch_sizes=self._local_cuda_graph_batch_sizes_for_call(
                     auto_eligible=graph_auto_eligible,
                     game_count=game_count,
+                    fixed_simulations=fixed_simulations,
                 ),
             )
         feedback_eval_stats = (
@@ -6116,7 +6230,7 @@ class MultiGameBatchMCTS:
                     'inherited_leaf_evaluations': 0,
                     'exact_leaf_evaluations': 0,
                 }
-                if budget_overrides[idx] is None else None
+                if track_q_evidence or budget_overrides[idx] is None else None
                 for idx in range(game_count)
             ]
             if feedback_tracking_active
@@ -6158,14 +6272,6 @@ class MultiGameBatchMCTS:
                     perf_counter() - sync_t0,
                 )
 
-        eval_easy_cut_active = bool(
-            not time_budget_active
-            and not dynamic_budget_feedback_active
-            and self.eval_easy_cut_enabled
-            and not add_root_noise
-            and game_count > 1
-            and all(value is None for value in budget_overrides)
-        )
         simulation_budgets = [fixed_simulation_budget] * game_count
         gumbel_root_states = [None] * game_count
         game_ptr = 0
@@ -6176,6 +6282,10 @@ class MultiGameBatchMCTS:
                 maximum_multiplier=self.dynamic_budget_maximum_multiplier,
             )
         )
+
+        # Search-local: real-game history and root-relative repetitions are
+        # fixed only until the next search/reroot.
+        prefix_cache = OrderedDict() if self.cache_history_tensors and self.history_positions else None
 
         def _run_simulation_phase(
             remaining,
@@ -6225,11 +6335,6 @@ class MultiGameBatchMCTS:
                     total_remaining,
                     slots_per_game * max(1, active_count),
                 )
-                leaf_nodes = []
-                selection_ids = None
-                leaf_game_indices = []
-                scheduled_game_indices = []
-                selected_this_batch = [0] * game_count
                 feedback_windows = [0] * game_count
                 if root_selection_states is not None:
                     for state_idx, root_state in enumerate(root_selection_states):
@@ -6255,57 +6360,25 @@ class MultiGameBatchMCTS:
                                 1,
                                 int(boundaries[boundary_index]) - progress,
                             )
-                selection_node_traversals_this_batch = 0
-
                 selection_t0 = perf_counter() if profile_timing else None
-                for _ in range(batch_size):
-                    found = False
-                    for _ in range(game_count):
-                        if (
-                            feedback_windows[game_ptr] > 0
-                            and selected_this_batch[game_ptr]
-                            >= feedback_windows[game_ptr]
-                        ):
-                            game_ptr = (game_ptr + 1) % game_count
-                            continue
-                        current_root = roots[game_ptr]
-                        if (
-                            remaining[game_ptr] > 0
-                            and not (
-                                selected_this_batch[game_ptr] > 0
-                                and current_root is not None
-                                and not current_root.expanded
-                            )
-                        ):
-                            found = True
-                            break
-                        game_ptr = (game_ptr + 1) % game_count
-
-                    if not found:
-                        break
-
-                    gs_idx = game_ptr
-                    scheduled_game_indices.append(gs_idx)
-                    selected_this_batch[gs_idx] += 1
-
-                    remaining[gs_idx] -= 1
-                    total_remaining -= 1
-                    game_ptr = (game_ptr + 1) % game_count
-
-                if scheduled_game_indices:
-                    leaf_nodes, selection_ids, depths = native_forest.select_batch(
-                        scheduled_game_indices
+                leaf_game_indices, root_ids, selected_this_batch, game_ptr = (
+                    native_forest.schedule_batch(
+                        remaining, feedback_windows, roots, batch_size, game_ptr,
                     )
-                    native_dirty_root_indices.update(scheduled_game_indices)
-                    leaf_game_indices.extend(scheduled_game_indices)
-                    selection_node_traversals_this_batch = int(
-                        depths.sum(dtype=np.int64)
+                )
+                scheduled_count = len(leaf_game_indices)
+                total_remaining -= scheduled_count
+                if self.solver_enabled:
+                    leaf_nodes, selection_ids, depths, known = native_forest.select_root_ids(
+                        root_ids, return_proofs=True,
                     )
-                    self._profile_inc('native_tree_selection_batches')
-                    self._profile_inc(
-                        'native_tree_selected_leaves',
-                        len(scheduled_game_indices),
-                    )
+                else:
+                    leaf_nodes, selection_ids, depths = native_forest.select_root_ids(root_ids)
+                    known = None
+                native_dirty_root_indices.update(leaf_game_indices)
+                selection_node_traversals_this_batch = int(depths.sum(dtype=np.int64))
+                self._profile_inc('native_tree_selection_batches')
+                self._profile_inc('native_tree_selected_leaves', scheduled_count)
                 if profile_timing:
                     self._profile_add('search_selection_time', perf_counter() - selection_t0)
                 self._profile_inc(
@@ -6330,6 +6403,7 @@ class MultiGameBatchMCTS:
                             seen_adaptive_candidates.add(node_id)
                             adaptive_leaf_candidates.append((node, gs_idx))
                 evaluation_trace = {} if feedback_tracking_active else None
+                proofs = {} if self.solver_enabled else None
                 values = self._batch_expand_and_evaluate(
                     leaf_nodes,
                     leaf_game_indices,
@@ -6338,6 +6412,9 @@ class MultiGameBatchMCTS:
                     root_repetition_known,
                     adaptive_stats=feedback_eval_stats,
                     evaluation_trace=evaluation_trace,
+                    solved_values=known,
+                    terminal_proofs=proofs,
+                    prefix_cache=prefix_cache,
                 )
                 if adaptive_leaf_candidates:
                     # Count one new-leaf identity per attributed NN/cache row;
@@ -6420,6 +6497,20 @@ class MultiGameBatchMCTS:
                         perf_counter() - expand_sync_t0,
                     )
                 backup_t0 = perf_counter() if profile_timing else None
+                if proofs:
+                    # The evaluator deduplicates identical leaves. One certificate
+                    # per node suffices, but every reservation still gets a backup.
+                    terminal_ids = []
+                    exact_values = []
+                    for selection_id, leaf in zip(selection_ids, leaf_nodes):
+                        exact = proofs.pop(id(leaf), None)
+                        if exact is not None:
+                            terminal_ids.append(selection_id)
+                            exact_values.append(exact)
+                            if not proofs:
+                                break
+                    if terminal_ids:
+                        native_forest.mark_terminal(terminal_ids, exact_values)
                 native_forest.backup_batch(
                     selection_ids,
                     values,
@@ -6469,6 +6560,14 @@ class MultiGameBatchMCTS:
                     total_remaining = max(0, total_remaining - removed)
             if native_dirty_root_indices:
                 _sync_native_roots(tuple(native_dirty_root_indices))
+            if track_q_evidence and root_selection_states is not None:
+                # Fixed revisiting has no adaptive callback. Sample the first
+                # completed pass here while native statistics are synchronized.
+                for root, state in zip(roots, root_selection_states):
+                    if (state and state.get('_pass_scheduled', 0) > 0
+                            and '_target_prefix_visits' not in state):
+                        state['_target_prefix_visits'] = root.edges.visit_counts.copy()
+                        state['_target_prefix_sums'] = root.edges.value_sums.copy()
 
         scout_difficulties = [0.0] * game_count
         # Evaluate every unexpanded root exactly once so priors/raw values exist
@@ -6499,7 +6598,8 @@ class MultiGameBatchMCTS:
                 if feedback_tracking_active:
                     initial_child_value_sums[idx] = root.edges.value_sums.copy()
 
-        if dynamic_budget_active or eval_easy_cut_active:
+        # Feedback still uses prior difficulty to break uncertainty ties.
+        if dynamic_budget_active or eval_easy_cut_active or self.gumbel_adaptive_width:
             scout_difficulties = [_gumbel_prior_difficulty(root) for root in roots]
         adaptive_indices = [
             idx for idx, value in enumerate(budget_overrides) if value is None
@@ -6628,6 +6728,8 @@ class MultiGameBatchMCTS:
                         self.gumbel_max_considered_actions,
                         len(root.edges.moves),
                         pre_credit_budget,
+                        prior_difficulty=scout_difficulties[idx],
+                        adaptive_width=self.gumbel_adaptive_width,
                     ),
                 )
         inherited_visit_credits = [0] * game_count
@@ -6711,6 +6813,8 @@ class MultiGameBatchMCTS:
                 self.gumbel_max_considered_actions,
                 len(root.edges.moves),
                 width_budget,
+                prior_difficulty=scout_difficulties[idx],
+                adaptive_width=self.gumbel_adaptive_width,
             )
             pass_budgets = (
                 (
@@ -7072,8 +7176,7 @@ class MultiGameBatchMCTS:
                         - np.asarray(state['initial_visits'], dtype=np.float64),
                     )
 
-                if (self.gumbel_target_q_evidence and include_diagnostics
-                        and '_target_prefix_visits' not in state):
+                if track_q_evidence and '_target_prefix_visits' not in state:
                     state['_target_prefix_visits'] = root.edges.visit_counts.copy()
                     state['_target_prefix_sums'] = root.edges.value_sums.copy()
                 final_counts = _gumbel_final_visit_counts(root, state)
@@ -7244,6 +7347,7 @@ class MultiGameBatchMCTS:
 
         def _run_adaptive_extension_passes():
             """Spend the fixed feedback pool in uncertainty-ranked SH passes."""
+            nonlocal search_efficiency_feedback_reason
             if not dynamic_budget_feedback_active or time_budget_active:
                 return
 
@@ -8138,6 +8242,7 @@ class MultiGameBatchMCTS:
                     root_result = {move: 0.0 for move in shortcut['legal_moves']}
                 if not root_result:
                     root_result = {move: 0.0 for move in shortcut['legal_moves']}
+                root_result.setdefault(selected_move, 0.0)
                 basic_metadata['selected_move_override'] = selected_move
                 basic_metadata['budget_stop_reason'] = shortcut['stop_reason']
                 basic_metadata['root_shortcut'] = shortcut['stop_reason']
@@ -8145,8 +8250,9 @@ class MultiGameBatchMCTS:
                     'syzygy_root' if shortcut['best_value'] is not None else 'forced_move'
                 )
                 if shortcut.get('mating_moves'):
-                    self._apply_mate_proof(
+                    self._apply_winning_proof(
                         root, shortcut['mating_moves'], root_result, basic_metadata,
+                        source=shortcut.get('mate_source', 'mate_in_one'),
                     )
                     basic_metadata.pop('mcts_selected_move', None)
                 elif shortcut['best_value'] is not None:
@@ -8215,6 +8321,7 @@ class MultiGameBatchMCTS:
                 initial_root_visits=initial_root_visits[idx],
                 initial_child_visits=initial_child_visits[idx],
                 inherited_visit_credit=inherited_visit_credits[idx],
+                has_policy_target=gumbel_root_states[idx] is not None,
             )
             metadata.update(basic_metadata)
             metadata['mcts_algorithm'] = self.mcts_algorithm
@@ -8291,32 +8398,25 @@ class MultiGameBatchMCTS:
                 else int(fixed_simulation_budget)
             )
             fresh_visits = self._fresh_child_visit_dict(root, initial_child_visits[idx])
-            root_result = root.child_visit_dict() if root is not None else {}
             gumbel_state = gumbel_root_states[idx]
             if root is not None and gumbel_state is not None and root.edges.moves:
-                fresh_count_vector = np.maximum(
-                    0.0,
-                    root.edges.visit_counts.astype(np.float64)
-                    - np.asarray(gumbel_state['initial_visits'], dtype=np.float64),
-                )
-                improved = self._gumbel_improved_policy(
-                    root,
-                    scale_visit_counts=self._gumbel_root_q_scale_visit_counts(
-                        root,
-                        gumbel_state,
-                    ),
-                )
-                target_policy = improved
+                scale_counts = self._gumbel_root_q_scale_visit_counts(root, gumbel_state)
                 evidence = None
-                if (self.gumbel_target_q_evidence and self.gumbel_target_q_confidence_visits > 0
-                        and dynamic_budget_feedback_active and metadata.get('nn_provenance_complete')):
+                if track_q_evidence and metadata.get('nn_provenance_complete', True):
                     evidence = self._target_q_evidence(gumbel_state)
                 metadata['gumbel_target_q_evidence_applied'] = evidence is not None
-                if evidence is not None or self.gumbel_target_q_confidence_visits != self.gumbel_q_confidence_visits:
+                separate_target = (
+                    evidence is not None
+                    or self.gumbel_target_q_confidence_visits != self.gumbel_q_confidence_visits
+                )
+                if include_move_scores or not separate_target:
+                    improved = self._gumbel_improved_policy(root, scale_visit_counts=scale_counts)
+                if separate_target:
                     target_policy = self._gumbel_improved_policy(
-                        root, scale_visit_counts=self._gumbel_root_q_scale_visit_counts(root, gumbel_state),
-                        target_only=True, evidence=evidence,
+                        root, scale_visit_counts=scale_counts, target_only=True, evidence=evidence,
                     )
+                else:
+                    target_policy = improved
                 policy_target_probs = self._gumbel_policy_target(target_policy)
                 stable_idx = gumbel_state.get('_stable_selected_idx')
                 use_stable = bool(
@@ -8343,21 +8443,8 @@ class MultiGameBatchMCTS:
                     metadata['budget_decision_score_source'] = (
                         'checkpoint_statistics; per_move_scores_are_final_statistics'
                     )
-                completed_q = self._gumbel_raw_completed_qvalues(root)
-                normalized_completed_q = self._gumbel_normalized_completed_qvalues(root)
-                selection_scores = root.edges.log_base_priors.astype(np.float64, copy=True)
-                selection_scores -= float(np.max(selection_scores))
-                selection_scores += np.asarray(gumbel_state['gumbel'], dtype=np.float64)
-                q_scale_visits = self._gumbel_root_q_scale_visit_counts(
-                    root,
-                    gumbel_state,
-                )
-                selection_scores += normalized_completed_q * self._gumbel_q_visit_scale(
-                    float(np.max(q_scale_visits)) if q_scale_visits.size else 0.0
-                )
-                final_visit_counts = _gumbel_final_visit_counts(root, gumbel_state)
-                eligible, _ = _gumbel_final_action_eligibility(final_visit_counts)
-                selection_scores[~eligible] = -np.inf
+                if include_move_scores:
+                    self._record_gumbel_move_scores(root, gumbel_state, improved, metadata)
                 policy_target = {
                     move: float(probability)
                     for move, probability in zip(root.edges.moves, policy_target_probs)
@@ -8436,20 +8523,6 @@ class MultiGameBatchMCTS:
                 metadata['gumbel_target_temperature'] = float(self.gumbel_target_temperature)
                 if selected_move is not None:
                     metadata['selected_move_override'] = selected_move
-                metadata['completed_q_by_move'] = {
-                    move: float(value)
-                    for move, value in zip(root.edges.moves, completed_q)
-                }
-                metadata['improved_policy_by_move'] = {
-                    move: float(value)
-                    for move, value in zip(root.edges.moves, improved)
-                }
-                metadata['selection_score_by_move'] = {
-                    move: float(value)
-                    for move, value in zip(root.edges.moves, selection_scores)
-                }
-                metadata['selection_score_by_move_source'] = 'final_search_statistics'
-
                 # Full Gumbel trains against the temperature-scaled completed-Q
                 # target; target telemetry and Q labels must use that exact map.
                 priors = root.edges.base_priors.astype(np.float64, copy=False)
@@ -8532,22 +8605,35 @@ class MultiGameBatchMCTS:
                     for move, count in fresh_visits.items()
                     if float(count) > 0.0
                 }
-            elif fresh_visits:
-                metadata['policy_visit_counts_override'] = fresh_visits
+            else:
+                root_result = root.child_visit_dict() if root is not None else {}
+                if fresh_visits:
+                    metadata['policy_visit_counts_override'] = fresh_visits
             proof = root_proofs[idx]
             if proof is not None and proof.get('mating_moves'):
-                self._apply_mate_proof(root, proof['mating_moves'], root_result, metadata)
-            elif proof is not None:
-                metadata['mcts_selected_move'] = metadata.get(
-                    'selected_move_override'
+                self._apply_winning_proof(
+                    root, proof['mating_moves'], root_result, metadata,
+                    source=proof.get('mate_source', 'mate_in_one'),
                 )
-                metadata['selected_move_override'] = proof['selected_move']
-                metadata['selected_move_decision_source'] = 'syzygy_root'
-                metadata['selection_score_applies_to_selected_move'] = False
+            elif proof is not None:
+                if proof['best_value'] == 1.0:
+                    self._apply_winning_proof(
+                        root, proof.get('winning_moves', (proof['selected_move'],)),
+                        root_result, metadata, source='syzygy_root',
+                    )
+                else:
+                    self._apply_solved_nonwin(
+                        root, dict(zip(proof['legal_moves'], proof['root_values'], strict=True)),
+                        root_result, metadata, source='syzygy_root', selected=proof['selected_move'],
+                    )
                 metadata['syzygy_root_value'] = proof['best_value']
                 metadata['syzygy_root_decision_reason'] = proof['stop_reason']
             result.append(root_result)
             search_metadata.append(metadata)
+        if self.solver_enabled:
+            for idx, actions in enumerate(native_forest.root_action_proofs()):
+                if root_shortcuts[idx] is None and root_proofs[idx] is None:
+                    self._apply_solver_actions(roots[idx], actions, result[idx], search_metadata[idx])
         if profile_timing:
             self._profile_add('search_metadata_time', perf_counter() - metadata_t0)
         self._verify_search_generation(
@@ -8636,6 +8722,9 @@ class MultiGameBatchMCTS:
         root_repetition_known,
         adaptive_stats=None,
         evaluation_trace=None,
+        solved_values=None,
+        terminal_proofs=None,
+        prefix_cache=None,
     ):
         """
         Batch expansion + evaluation for leaf nodes across games.
@@ -8671,6 +8760,15 @@ class MultiGameBatchMCTS:
             self._profile_add('batch_expand_dedup_terminal_time', perf_counter() - dedup_t0)
 
         terminal_values = {}
+        # Draw checks and V10 current-frame encoding both need the same
+        # root-relative ancestor count for each leaf. Keep this cache local to
+        # one batch so rerooting or partial provenance cannot make it stale.
+        repetition_cache = {} if self._encode_exact_repetition else None
+        if solved_values is not None:
+            terminal_values.update(
+                (id(node), float(value)) for node, value in zip(nodes, solved_values)
+                if value != 2 and node.parent is not None
+            )
         non_terminal_nodes = []
         non_terminal_game_indices = []
         legal_moves_per_node = []
@@ -8678,6 +8776,8 @@ class MultiGameBatchMCTS:
         legal_counts = []
         max_legal_count = 0
         for node, gi in unique_entries:
+            if solved_values is not None and id(node) in terminal_values:
+                continue
             if adaptive_stats is not None and (node.raw_value is not None or node.expanded):
                 stats = adaptive_stats[int(gi)]
                 if stats is not None:
@@ -8689,6 +8789,8 @@ class MultiGameBatchMCTS:
             # simulated descendant.
             if node.parent is not None and node.terminal_value is not None:
                 terminal_values[id(node)] = float(node.terminal_value)
+                if terminal_proofs is not None:
+                    terminal_proofs[id(node)] = node.terminal_value
                 continue
             board_t0, board_scale = self._profile_sample_begin('board_materialize')
             board = node.board
@@ -8698,8 +8800,20 @@ class MultiGameBatchMCTS:
                 node,
                 board,
                 root_position_counts[gi],
+                repetition_cache,
             )
             self._profile_sample_finish('terminal_checks', terminal_t0, terminal_scale)
+            # Insufficient material is intrinsic to the board. A repetition
+            # or claimable draw depends on the path and must not be cached
+            # as an unconditional solver certificate.
+            if (
+                is_path_draw and terminal_proofs is not None and node.parent is not None
+                and chess.is_insufficient_material(board)
+            ):
+                node.terminal_value = 0.0
+                terminal_values[id(node)] = 0.0
+                terminal_proofs[id(node)] = 0.0
+                continue
             # A non-check draw cannot be checkmate, so avoid generating and
             # encoding legal moves for a leaf whose value is already known.
             if is_path_draw and not chess.is_check(board):
@@ -8715,6 +8829,8 @@ class MultiGameBatchMCTS:
             if legal_count <= 0:
                 node.terminal_value = -1.0 if is_path_draw or chess.is_check(board) else 0.0
                 terminal_values[id(node)] = node.terminal_value
+                if terminal_proofs is not None and node.parent is not None:
+                    terminal_proofs[id(node)] = node.terminal_value
                 continue
             if is_path_draw:
                 terminal_values[id(node)] = 0.0
@@ -8731,6 +8847,8 @@ class MultiGameBatchMCTS:
             if syzygy_value is not None:
                 node.terminal_value = float(syzygy_value)
                 terminal_values[id(node)] = node.terminal_value
+                if terminal_proofs is not None:
+                    terminal_proofs[id(node)] = node.terminal_value
                 continue
             non_terminal_nodes.append(node)
             non_terminal_game_indices.append(gi)
@@ -8810,6 +8928,7 @@ class MultiGameBatchMCTS:
                         root_position_counts,
                         root_repetition_known,
                         boards_np[:, self._history_planes:, :, :],
+                        repetition_cache,
                     )
                 else:
                     self._pack_current_tensors_native(
@@ -8824,6 +8943,8 @@ class MultiGameBatchMCTS:
                         root_position_counts,
                         root_repetition_known,
                         boards_np[:, :self._history_planes, :, :],
+                        prefix_cache=prefix_cache,
+                        repetition_cache=repetition_cache,
                     )
                 if profile_timing:
                     self._profile_add(

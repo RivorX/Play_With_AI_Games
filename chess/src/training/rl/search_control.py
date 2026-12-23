@@ -6,8 +6,10 @@ import math
 
 import numpy as np
 
+from src.game import backend as chess
 
-SEARCH_CONTROL_STATE_VERSION = 2
+
+SEARCH_CONTROL_STATE_VERSION = 3
 MIN_REGRET_SUFFIX_SAMPLES = 8
 
 
@@ -38,11 +40,12 @@ def suffix_regret_targets(
     valid_count = 0
     for idx in range(len(game_history) - 1, -1, -1):
         entry = game_history[idx]
-        turn = bool(entry[3]) if len(entry) > 3 else True
         played_q = float(entry[14]) if len(entry) > 14 else float("nan")
         visits = int(entry[17]) if len(entry) > 17 else 0
         if math.isfinite(played_q) and visits > 0:
-            target = float(outcome) if turn else -float(outcome)
+            # Both bulletchess.Color objects are truthy. Match the replay
+            # outcome convention explicitly, including black-to-move starts.
+            target = float(outcome) if entry[3] == chess.WHITE else -float(outcome)
             error_sum += (max(-1.0, min(1.0, played_q)) - target) ** 2
             valid_count += 1
         # A terminal one-row suffix can hit the mathematical ceiling of 4.0
@@ -239,15 +242,26 @@ class RegretOpeningArchive:
             "entries": [dict(entry) for entry in self._entries.values()],
         }
 
-    def load_state_dict(self, state):
+    def load_state_dict(self, state, *, restore_history=None):
         if not state:
             return 0
         version = int(state.get("format_version", 0) or 0)
-        if version not in (1, SEARCH_CONTROL_STATE_VERSION):
+        if not 1 <= version <= SEARCH_CONTROL_STATE_VERSION:
             raise ValueError("Unsupported search-control archive state version.")
         self._entries = {}
         self._key_to_id = {}
         raw_entries = list(state.get("entries", ()) or ())
+        if version < 3:
+            # Old priorities used White's result for Black too. The full
+            # trajectories are absent, so their suffix means cannot be repaired.
+            self._next_id = max(
+                int(state.get("next_id", 1) or 1),
+                max((int(row["id"]) for row in raw_entries), default=0) + 1,
+            )
+            self.last_restore_status = "legacy_regret_pov_reset"
+            return 0
+        if restore_history is not None:
+            restore_history(raw_entries)
         sanitized = []
         for raw in raw_entries:
             entry = dict(raw)
@@ -266,19 +280,6 @@ class RegretOpeningArchive:
             )
             entry["last_sampled_iteration"] = int(entry.get("last_sampled_iteration", -1))
             sanitized.append(entry)
-        legacy_scores = np.asarray(
-            [float(entry["regret"]) for entry in sanitized], dtype=np.float64
-        )
-        legacy_at_ceiling = (
-            version == 1
-            and legacy_scores.size > 1
-            and float(np.ptp(legacy_scores)) <= 1e-6
-            and float(np.percentile(legacy_scores, 50)) >= 4.0 - 1e-6
-        )
-        if legacy_at_ceiling:
-            self._next_id = 1
-            self.last_restore_status = "legacy_saturated_reset"
-            return 0
         sanitized.sort(
             key=lambda entry: (
                 float(entry["regret"]),
@@ -295,5 +296,5 @@ class RegretOpeningArchive:
             int(state.get("next_id", 1) or 1),
             max(self._entries, default=0) + 1,
         )
-        self.last_restore_status = "legacy_migrated" if version == 1 else "restored"
+        self.last_restore_status = "restored"
         return len(self)

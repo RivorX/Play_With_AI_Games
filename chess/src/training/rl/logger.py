@@ -7,10 +7,12 @@ from datetime import datetime
 from pathlib import Path
 
 from .log_schema import (
+    TRAINED_CORRECTION_COLUMNS,
     RL_DATA_QUALITY_COLUMNS, RL_LOG_SCHEMA_VERSION, RL_MAIN_COLUMNS,
     RL_PERFORMANCE_COLUMNS, append_csv_record, csv_row,
 )
 from .plotting import render_rl_data_quality, render_rl_main, render_rl_performance
+from .telemetry import ITERATION_COLUMNS
 from src.common.logger_helpers import (
     _CSV_CONFIG_METADATA_KEY,
     _CSV_RESUME_METADATA_KEY,
@@ -77,7 +79,7 @@ class RLLoggerMixin:
             candidates = []
             for candidate in selected.parent.glob(f"{prefix}_*.csv"):
                 if candidate in chain or candidate.name.endswith(
-                    ("_performance.csv", "_data_quality.csv")
+                    ("_performance.csv", "_data_quality.csv", "_progress.csv")
                 ):
                     continue
                 _, candidate_rows = cls._rl_history_rows(
@@ -832,8 +834,13 @@ class RLLoggerMixin:
 
         curriculum_drops = _float(selfplay_stats, 'curriculum_dropped_positions') or 0.0
         cap_drops = _float(selfplay_stats, 'cap_dropped_positions') or 0.0
+        history_drops = _float(selfplay_stats, 'history_invalid_dropped_positions') or 0.0
+        ingress_drops = _float(selfplay_stats, 'history_integrity_dropped_positions') or 0.0
         try:
-            storage_candidates = float(positions_added) + curriculum_drops + cap_drops
+            storage_candidates = (
+                float(positions_added) + curriculum_drops + cap_drops
+                + history_drops + ingress_drops
+            )
             replay_storage_keep_rate = (
                 float(positions_added) / storage_candidates if storage_candidates > 0.0 else ''
             )
@@ -877,6 +884,15 @@ class RLLoggerMixin:
                 'resize_dropped_positions_iteration',
             ),
             'replay_evicted_positions_total': _value(replay_stats, 'evicted_positions'),
+            'selfplay_history_invalid_dropped_positions': _value(
+                selfplay_stats, 'history_invalid_dropped_positions',
+            ),
+            'replay_history_ingress_dropped_positions': _value(
+                selfplay_stats, 'history_integrity_dropped_positions',
+            ),
+            'replay_history_integrity_dropped_positions_total': _value(
+                replay_stats, 'history_integrity_dropped_positions_total',
+            ),
             'replay_size': _value(replay_stats, 'size'),
             'replay_capacity': _value(replay_stats, 'capacity'),
             'replay_fill_rate': _value(replay_stats, 'fill_rate'),
@@ -1006,6 +1022,7 @@ class RLLoggerMixin:
             'replay_policy_correction_weight_share': _value(
                 replay_stats, 'policy_correction_weight_share'
             ),
+            **{name: _value(replay_stats, name) for name in TRAINED_CORRECTION_COLUMNS},
             'correction_audit_rows': _value(replay_stats, 'correction_audit_rows'),
             'correction_audit_candidate_rows': _value(replay_stats, 'correction_audit_candidate_rows'),
             'correction_audit_eligible_rows': _value(replay_stats, 'correction_audit_eligible_rows'),
@@ -1040,6 +1057,18 @@ class RLLoggerMixin:
             'correction_audit_retention': _value(replay_stats, 'correction_audit_retention'),
             'correction_audit_retention_rows': _value(
                 replay_stats, 'correction_audit_retention_rows'
+            ),
+            'correction_audit_retention_target_probability_delta': _value(
+                replay_stats, 'correction_audit_retention_target_probability_delta'
+            ),
+            'correction_audit_retention_target_kl_delta': _value(
+                replay_stats, 'correction_audit_retention_target_kl_delta'
+            ),
+            'correction_audit_retention_top1_gained': _value(
+                replay_stats, 'correction_audit_retention_top1_gained'
+            ),
+            'correction_audit_retention_top1_lost': _value(
+                replay_stats, 'correction_audit_retention_top1_lost'
             ),
             'holdout_rows': _value(replay_stats, 'holdout_rows'),
             'holdout_policy_kl_before': _value(replay_stats, 'holdout_policy_kl_before'),
@@ -1492,6 +1521,7 @@ class RLLoggerMixin:
             self.performance_log_path,
             self.plot_path,
             context_lines,
+            progress_csv_path=self.csv_path.parent / f"{self.csv_path.stem}_progress.csv",
         )
         return rendered
 
@@ -1581,6 +1611,7 @@ class RLLoggerMixin:
         record = {
             'iteration': iteration,
             'schema_version': RL_LOG_SCHEMA_VERSION,
+            **{name: (train_metrics or {}).get(name) for name in ITERATION_COLUMNS},
             'avg_loss': kwargs.get('avg_loss', ''),
             'policy_loss': kwargs.get('policy_loss', ''),
             'value_loss': kwargs.get('value_loss', ''),
@@ -1652,6 +1683,7 @@ class RLLoggerMixin:
             'policy_correction_positive_weight_fraction': train_metrics.get(
                 'policy_correction_positive_weight_fraction', ''
             ) if train_metrics else '',
+            **{name: (train_metrics or {}).get(name, '') for name in TRAINED_CORRECTION_COLUMNS},
             'correction_audit_rows': train_metrics.get('correction_audit_rows', '') if train_metrics else '',
             'correction_audit_candidate_rows': train_metrics.get('correction_audit_candidate_rows', '') if train_metrics else '',
             'correction_audit_eligible_rows': train_metrics.get('correction_audit_eligible_rows', '') if train_metrics else '',
@@ -1681,6 +1713,10 @@ class RLLoggerMixin:
             'correction_audit_bn_target_kl_closed_fraction': train_metrics.get('correction_audit_bn_target_kl_closed_fraction', '') if train_metrics else '',
             'correction_audit_retention': train_metrics.get('correction_audit_retention', '') if train_metrics else '',
             'correction_audit_retention_rows': train_metrics.get('correction_audit_retention_rows', '') if train_metrics else '',
+            'correction_audit_retention_target_probability_delta': train_metrics.get('correction_audit_retention_target_probability_delta', '') if train_metrics else '',
+            'correction_audit_retention_target_kl_delta': train_metrics.get('correction_audit_retention_target_kl_delta', '') if train_metrics else '',
+            'correction_audit_retention_top1_gained': train_metrics.get('correction_audit_retention_top1_gained', '') if train_metrics else '',
+            'correction_audit_retention_top1_lost': train_metrics.get('correction_audit_retention_top1_lost', '') if train_metrics else '',
             'holdout_rows': train_metrics.get('holdout_rows', '') if train_metrics else '',
             'holdout_policy_kl_before': train_metrics.get('holdout_policy_kl_before', '') if train_metrics else '',
             'holdout_policy_kl_after': train_metrics.get('holdout_policy_kl_after', '') if train_metrics else '',
@@ -1720,6 +1756,7 @@ class RLLoggerMixin:
             'grad_total_norm': train_metrics.get('grad_total_norm', '') if train_metrics else '',
             'grad_total_norm_max': train_metrics.get('grad_total_norm_max', '') if train_metrics else '',
             'grad_skipped_steps': train_metrics.get('grad_skipped_steps', '') if train_metrics else '',
+            'grad_no_active_objective_steps': train_metrics.get('grad_no_active_objective_steps', '') if train_metrics else '',
             'grad_clip_fraction': train_metrics.get('grad_clip_fraction', '') if train_metrics else '',
             'grad_clip_scale_mean': train_metrics.get('grad_clip_scale_mean', '') if train_metrics else '',
             'grad_backbone_norm': train_metrics.get('grad_backbone_norm', '') if train_metrics else '',
@@ -1867,6 +1904,7 @@ class RLLoggerMixin:
                 _score_lower_bound(anchor_no_mcts_score, anchor_no_mcts_games),
             ),
             'anchor_mcts_no_mcts_gap': kwargs.get('anchor_mcts_no_mcts_gap', ''),
+            'historical_eval_reference': (train_metrics or {}).get('historical_eval_reference', ''),
             'historical_eval_iteration': (train_metrics or {}).get('historical_eval_iteration', ''),
             'historical_eval_games': (train_metrics or {}).get('historical_eval_games', ''),
             'historical_eval_score_rate': (train_metrics or {}).get('historical_eval_score_rate', ''),

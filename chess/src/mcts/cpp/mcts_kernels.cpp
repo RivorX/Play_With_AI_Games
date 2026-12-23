@@ -6,6 +6,7 @@
 #include <cstring>
 #include <new>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -17,7 +18,8 @@
 
 namespace {
 
-constexpr std::int32_t kApiVersion = 30;
+constexpr std::int32_t kApiVersion = 34;
+constexpr std::int8_t kUnsolved = 2;
 
 inline bool valid_size(std::int32_t size) noexcept {
     return size > 0;
@@ -796,12 +798,16 @@ struct NativeNode {
     std::int32_t root_visits = 0;
     double root_value_sum = 0.0;
     std::int32_t root_virtual_loss = 0;
+    // Exact WDL proof from the side-to-move perspective; 2 means unknown.
+    std::int8_t solved_value = kUnsolved;
     std::vector<double> completed_q_cache;
-    // Normalized float32-rounded improved policy for interior selection.
+    // Float32-rounded improved policy, then immutable log priors. Allocate
+    // both together only for nodes actually traversed as interior nodes.
     // It depends on the same backed-up statistics as completed_q_cache, but
     // not on virtual visits, which only affect the final count-share term.
     std::vector<double> improved_policy_cache;
     bool expanded = false;
+    bool has_solved_child = false;
     bool completed_q_cache_valid = false;
     bool improved_policy_cache_valid = false;
 };
@@ -834,7 +840,8 @@ struct NativeForest {
     bool use_mixed_value = true;
     std::vector<NativeNode> nodes;
     std::vector<NativeEdge> edges;
-    std::vector<RootSelectionState> root_states;
+    // Only configured roots need a Gumbel schedule, never every leaf.
+    std::unordered_map<std::int32_t, RootSelectionState> root_states;
     std::vector<PendingSelection> selections;
     std::vector<std::int32_t> selection_paths;
     std::vector<double> improved_policy;
@@ -867,6 +874,71 @@ inline double gumbel_q_scale(const NativeForest& forest, const double max_visits
 
 inline bool valid_node(const NativeForest& forest, const std::int32_t node_id) noexcept {
     return node_id >= 0 && static_cast<std::size_t>(node_id) < forest.nodes.size();
+}
+
+inline bool valid_edge_span(const NativeForest& forest, const NativeNode& node) noexcept;
+inline const NativeEdge* node_edges(
+    const NativeForest& forest,
+    const NativeNode& node
+) noexcept;
+
+inline std::int8_t action_proof(
+    const NativeForest& forest,
+    const NativeEdge& edge
+) noexcept {
+    if (!valid_node(forest, edge.child)) {
+        return kUnsolved;
+    }
+    const auto child_value = forest.nodes[static_cast<std::size_t>(edge.child)].solved_value;
+    return child_value >= -1 && child_value <= 1
+        ? static_cast<std::int8_t>(-child_value)
+        : kUnsolved;
+}
+
+inline std::int8_t derive_node_proof(
+    const NativeForest& forest,
+    const NativeNode& node
+) noexcept {
+    if (node.edge_count <= 0 || !valid_edge_span(forest, node)) {
+        return kUnsolved;
+    }
+    const auto* edges = node_edges(forest, node);
+    if (edges == nullptr) {
+        return kUnsolved;
+    }
+    bool all_solved = true;
+    std::int8_t best_action = -1;
+    for (std::int32_t index = 0; index < node.edge_count; ++index) {
+        const auto value = action_proof(forest, edges[index]);
+        if (value == 1) {
+            // A single child loss proves a win for this side to move.
+            return 1;
+        }
+        if (value == kUnsolved) {
+            all_solved = false;
+        } else {
+            best_action = std::max(best_action, value);
+        }
+    }
+    return all_solved ? best_action : kUnsolved;
+}
+
+inline std::int32_t select_best_proven_action(
+    const NativeForest& forest,
+    const NativeNode& node
+) noexcept {
+    const auto* edges = node_edges(forest, node);
+    if (edges == nullptr) {
+        return -1;
+    }
+    // A promoted tablebase leaf can have an exact WDL before any of its
+    // actions has been proved. Keep searching until a matching action exists.
+    for (std::int32_t index = 0; index < node.edge_count; ++index) {
+        if (action_proof(forest, edges[index]) == node.solved_value) {
+            return index;
+        }
+    }
+    return -1;
 }
 
 inline bool valid_edge_span(const NativeForest& forest, const NativeNode& node) noexcept {
@@ -950,7 +1022,8 @@ template <class VisitsAt, class SumAt, class PriorAt>
 inline void normalize_completed_q(
     std::int32_t count, double raw_value, bool use_mixed_value,
     double q_range_floor, double q_confidence_visits, double* completed_q,
-    VisitsAt visits_at, SumAt sum_at, PriorAt prior_at, const double* evidence = nullptr
+    VisitsAt visits_at, SumAt sum_at, PriorAt prior_at, const double* evidence = nullptr,
+    bool normalize = true
 ) noexcept {
     raw_value = std::clamp(raw_value, -1.0, 1.0);
 
@@ -988,6 +1061,7 @@ inline void normalize_completed_q(
         q_min = std::min(q_min, q);
         q_max = std::max(q_max, q);
     }
+    if (!normalize) return;
     const double range = q_max - q_min;
     if (range > 1.0e-8) {
         const double denominator = std::max(range, q_range_floor);
@@ -1035,7 +1109,7 @@ inline const std::vector<double>& compute_completed_q(
         completed_q.size() == static_cast<std::size_t>(count)) {
         return completed_q;
     }
-    completed_q.assign(static_cast<std::size_t>(count), 0.0);
+    completed_q.resize(static_cast<std::size_t>(count));
     if (edges == nullptr || count <= 0) {
         node.completed_q_cache_valid = true;
         return completed_q;
@@ -1067,28 +1141,39 @@ inline std::int32_t select_interior(
     if (edges == nullptr || count <= 0) {
         return -1;
     }
+    if (node.solved_value != kUnsolved) {
+        const auto proven = select_best_proven_action(forest, node);
+        if (proven >= 0) {
+            return proven;
+        }
+    }
     if (count == 1) {
         return 0;
     }
     const auto& completed_q = compute_completed_q(forest, node_id);
     auto& improved_policy = node.improved_policy_cache;
-    if (!node.improved_policy_cache_valid ||
-        improved_policy.size() != static_cast<std::size_t>(count)) {
+    const auto width = static_cast<std::size_t>(count);
+    if (improved_policy.size() != 2 * width) {
+        improved_policy.resize(2 * width);
+        for (std::size_t i = 0; i < width; ++i) {
+            improved_policy[width + i] = std::log(std::max(
+                static_cast<double>(edges[i].prior), std::numeric_limits<double>::min()
+            ));
+        }
+        node.improved_policy_cache_valid = false;
+    }
+    if (!node.improved_policy_cache_valid) {
         std::int32_t max_visits = 0;
         for (std::int32_t index = 0; index < count; ++index) {
             max_visits = std::max(max_visits, edges[index].visits);
         }
         const double scale = gumbel_q_scale(forest, static_cast<double>(max_visits));
         double maximum = -std::numeric_limits<double>::infinity();
-        improved_policy.assign(static_cast<std::size_t>(count), 0.0);
         for (std::int32_t index = 0; index < count; ++index) {
             const float q_score = static_cast<float>(
                 completed_q[static_cast<std::size_t>(index)] * scale
             );
-            const double logit = std::log(std::max(
-                static_cast<double>(edges[index].prior),
-                std::numeric_limits<double>::min()
-            )) + static_cast<double>(q_score);
+            const double logit = improved_policy[width + index] + static_cast<double>(q_score);
             improved_policy[static_cast<std::size_t>(index)] = logit;
             maximum = std::max(maximum, logit);
         }
@@ -1118,6 +1203,12 @@ inline std::int32_t select_interior(
     std::int32_t selected = 0;
     double best_score = -std::numeric_limits<double>::infinity();
     for (std::int32_t index = 0; index < count; ++index) {
+        // A draw is a real defensive resource. Forcing every visit down
+        // unproved alternatives can make a drawable node look lost. A
+        // selected solved child returns its exact WDL without neural inference.
+        if (node.has_solved_child && action_proof(forest, edges[index]) == -1) {
+            continue;
+        }
         const double probability = improved_policy[static_cast<std::size_t>(index)];
         const double count_share = static_cast<double>(
             edges[index].visits + edges[index].virtual_loss
@@ -1142,6 +1233,12 @@ inline std::int32_t select_root(
     if (edges == nullptr || count <= 0) {
         return -1;
     }
+    if (node.solved_value != kUnsolved) {
+        const auto proven = select_best_proven_action(forest, node);
+        if (proven >= 0) {
+            return proven;
+        }
+    }
     if (count == 1) {
         return 0;
     }
@@ -1163,11 +1260,16 @@ inline std::int32_t select_root(
             state.sequence.size() - 1
         )]);
 
-    double max_fresh = 0.0;
     double max_q_scale_visits = 0.0;
     double min_pass_fresh = std::numeric_limits<double>::infinity();
     bool has_considered = false;
     for (std::int32_t index = 0; index < count; ++index) {
+        // A fully solved root returned above. Otherwise at least one action
+        // remains viable. Ignore refuted moves in both eligibility passes so
+        // a scheduled visit count held only by a loss cannot strand the root.
+        if (node.has_solved_child && action_proof(forest, edges[index]) == -1) {
+            continue;
+        }
         const double initial = index < static_cast<std::int32_t>(state.initial_visits.size())
             ? state.initial_visits[static_cast<std::size_t>(index)]
             : 0.0;
@@ -1182,7 +1284,6 @@ inline std::int32_t select_root(
             0.0,
             static_cast<double>(edges[index].visits + edges[index].virtual_loss) - pass_initial
         );
-        max_fresh = std::max(max_fresh, cumulative_fresh);
         const double q_scale_visits = state.q_scale_total_visits
             ? static_cast<double>(edges[index].visits + edges[index].virtual_loss)
             : cumulative_fresh;
@@ -1192,9 +1293,12 @@ inline std::int32_t select_root(
     }
     const double eligible_visit = has_considered ? considered_visit : min_pass_fresh;
     const double scale = gumbel_q_scale(forest, max_q_scale_visits);
-    std::int32_t selected = 0;
+    std::int32_t selected = -1;
     double best_score = -std::numeric_limits<double>::infinity();
     for (std::int32_t index = 0; index < count; ++index) {
+        if (node.has_solved_child && action_proof(forest, edges[index]) == -1) {
+            continue;
+        }
         const double initial = index < static_cast<std::int32_t>(state.initial_visits.size())
             ? state.initial_visits[static_cast<std::size_t>(index)]
             : 0.0;
@@ -1215,7 +1319,7 @@ inline std::int32_t select_root(
             ? state.root_base_scores[static_cast<std::size_t>(index)]
             : 0.0;
         const double score = base_score + static_cast<double>(q_score);
-        if (score > best_score) {
+        if (selected < 0 || score > best_score) {
             best_score = score;
             selected = index;
         }
@@ -1253,19 +1357,12 @@ inline std::int32_t ensure_child(
             forest.edges[edge_index].child = -1;
         }
     }
-    // Reserve both parallel node arrays only when a child really needs to be
-    // materialized. Allocation happens before changing either vector's size,
-    // so a failure leaves the forest valid without taxing the common hit path.
-    // These reservations may move the parent node and root-state vectors, so
-    // no references into either vector survive beyond this point.
     reserve_geometric(forest.nodes, 1U);
-    reserve_geometric(forest.root_states, 1U);
     NativeNode child;
     child.parent = parent_id;
     child.parent_edge = local_edge;
     child.tree_id = tree_id;
     forest.nodes.push_back(child);
-    forest.root_states.emplace_back();
     const auto child_id = static_cast<std::int32_t>(forest.nodes.size() - 1);
     forest.edges[edge_index].child = child_id;
     return child_id;
@@ -2025,6 +2122,12 @@ MCTS_API std::int32_t mcts_decode_replay_planes_f16(
         [](float value) noexcept { return float_to_half(value); });
 }
 
+MCTS_API std::int32_t mcts_encode_move_hash(std::int64_t move_hash, std::int32_t black) noexcept {
+    const auto az = move_hash_to_az_index(move_hash, black != 0);
+    const auto& table = az_to_policy_table();
+    return az >= 0 && static_cast<std::size_t>(az) < table.size() ? table[az] : -1;
+}
+
 MCTS_API std::int32_t mcts_encode_move_hashes(
     const std::int64_t* move_hashes,
     const std::int32_t* node_offsets,
@@ -2083,7 +2186,6 @@ MCTS_API void* mcts_forest_create(
         forest->use_mixed_value = use_mixed_value != 0;
         if (reserve_nodes > 0) {
             forest->nodes.reserve(static_cast<std::size_t>(reserve_nodes));
-            forest->root_states.reserve(static_cast<std::size_t>(reserve_nodes));
         }
         if (reserve_edges > 0) {
             forest->edges.reserve(static_cast<std::size_t>(reserve_edges));
@@ -2122,9 +2224,7 @@ MCTS_API std::int32_t mcts_forest_add_node(
         node.root_value_sum = root_value_sum;
         node.root_virtual_loss = root_virtual_loss;
         reserve_geometric(forest->nodes, 1U);
-        reserve_geometric(forest->root_states, 1U);
         forest->nodes.push_back(node);
-        forest->root_states.emplace_back();
         return static_cast<std::int32_t>(forest->nodes.size() - 1);
     } catch (...) {
         return -2;
@@ -2264,7 +2364,7 @@ MCTS_API std::int32_t mcts_forest_configure_root(
         return -2;
     }
     try {
-        auto& state = forest->root_states[static_cast<std::size_t>(node_id)];
+        auto& state = forest->root_states[node_id];
         state.q_scale_total_visits = q_scale_total_visits != 0;
         state.initial_visits.resize(static_cast<std::size_t>(count));
         state.pass_initial_visits.resize(static_cast<std::size_t>(count));
@@ -2288,13 +2388,11 @@ MCTS_API std::int32_t mcts_forest_configure_root(
             const auto& node = forest->nodes[static_cast<std::size_t>(node_id)];
             const auto* edges = node_edges(*forest, node);
             const double tiny = std::numeric_limits<double>::min();
-            double max_log_prior = -std::numeric_limits<double>::infinity();
+            double max_prior = tiny;
             for (std::int32_t index = 0; index < count; ++index) {
-                max_log_prior = std::max(
-                    max_log_prior,
-                    std::log(std::max(static_cast<double>(edges[index].prior), tiny))
-                );
+                max_prior = std::max(max_prior, static_cast<double>(edges[index].prior));
             }
+            const double max_log_prior = std::log(max_prior);
             for (std::int32_t index = 0; index < count; ++index) {
                 const double normalized_log_prior = std::log(std::max(
                     static_cast<double>(edges[index].prior),
@@ -2336,7 +2434,9 @@ MCTS_API std::int32_t mcts_forest_configure_root_pass(
     if (node.edge_count != count) {
         return -2;
     }
-    auto& state = forest->root_states[static_cast<std::size_t>(node_id)];
+    auto found = forest->root_states.find(node_id);
+    if (found == forest->root_states.end()) return -3;
+    auto& state = found->second;
     if (!state.configured || state.initial_visits.size() != static_cast<std::size_t>(count) ||
         state.root_base_scores.size() != static_cast<std::size_t>(count)) {
         return -3;
@@ -2380,8 +2480,45 @@ MCTS_API std::int32_t mcts_forest_reroot(
     node.root_virtual_loss = root_virtual_loss;
     node.completed_q_cache_valid = false;
     node.improved_policy_cache_valid = false;
-    forest->root_states[static_cast<std::size_t>(node_id)] = RootSelectionState{};
+    forest->root_states.erase(node_id);
     return 0;
+}
+
+// Each round keeps only roots still eligible for the next round. A sparse
+// endgame therefore costs O(games + selections), even with one game left.
+MCTS_API std::int32_t mcts_schedule_batch(
+    std::int32_t* state, std::int32_t* output, const std::int32_t games,
+    const std::int32_t capacity, std::int32_t cursor
+) noexcept {
+    if (!state || !output || games <= 0 || capacity <= 0 ||
+        cursor < 0 || cursor >= games) return -1;
+    auto* remaining = state;
+    const auto* limits = state + games;
+    const auto* roots = limits + games;
+    auto* selected = output;
+    auto* active = selected + games;
+    auto* indices = active + games;
+    auto* root_ids = indices + capacity;
+    std::fill_n(selected, games, 0);
+    std::int32_t size = 0;
+    for (std::int32_t i = 0; i < games; ++i) {
+        if (remaining[cursor] > 0) active[size++] = cursor;
+        if (++cursor == games) cursor = 0;
+    }
+    std::int32_t count = 0;
+    while (size > 0 && count < capacity) {
+        std::int32_t next_size = 0;
+        for (std::int32_t i = 0; i < size && count < capacity; ++i) {
+            const auto g = active[i];
+            indices[count] = g;
+            root_ids[count++] = roots[g];
+            ++selected[g];
+            if (--remaining[g] > 0 && (limits[g] <= 0 || selected[g] < limits[g]))
+                active[next_size++] = g;
+        }
+        size = next_size;
+    }
+    return count;
 }
 
 MCTS_API std::int32_t mcts_forest_select_batch(
@@ -2392,18 +2529,21 @@ MCTS_API std::int32_t mcts_forest_select_batch(
     std::int32_t* leaf_ids,
     std::int32_t* leaf_parent_ids,
     std::int32_t* leaf_parent_edges,
-    std::int32_t* depths
+    std::int32_t* depths,
+    std::int8_t* leaf_solved_values
 ) noexcept {
     auto* forest = static_cast<NativeForest*>(context);
     if (
         forest == nullptr || count < 0 || (count > 0 && (
             root_ids == nullptr || selection_ids == nullptr || leaf_ids == nullptr ||
-            leaf_parent_ids == nullptr || leaf_parent_edges == nullptr || depths == nullptr
+            leaf_parent_ids == nullptr || leaf_parent_edges == nullptr || depths == nullptr ||
+            leaf_solved_values == nullptr
         ))
     ) {
         return -1;
     }
     try {
+        bool any_solved = false;
         forest->selections.reserve(forest->selections.size() + static_cast<std::size_t>(count));
         forest->selection_paths.reserve(
             forest->selection_paths.size() + static_cast<std::size_t>(count) * 8U
@@ -2413,6 +2553,9 @@ MCTS_API std::int32_t mcts_forest_select_batch(
             if (!valid_node(*forest, root_id)) {
                 return -2;
             }
+            const auto state = forest->root_states.find(root_id);
+            const auto* root_state = state != forest->root_states.end() && state->second.configured
+                ? &state->second : nullptr;
             PendingSelection selection;
             selection.path_begin = static_cast<std::int32_t>(forest->selection_paths.size());
             forest->selection_paths.push_back(root_id);
@@ -2420,6 +2563,8 @@ MCTS_API std::int32_t mcts_forest_select_batch(
             auto node_id = root_id;
             while (
                 valid_node(*forest, node_id) &&
+                (node_id == root_id ||
+                 forest->nodes[static_cast<std::size_t>(node_id)].solved_value == kUnsolved) &&
                 forest->nodes[static_cast<std::size_t>(node_id)].expanded
             ) {
                 std::int32_t selected = -1;
@@ -2431,12 +2576,8 @@ MCTS_API std::int32_t mcts_forest_select_batch(
                         break;
                     }
                     edge_count = node.edge_count;
-                    const auto& root_state = forest->root_states[
-                        static_cast<std::size_t>(root_id)
-                    ];
-                    selected = (
-                        node_id == root_id && root_state.configured
-                    ) ? select_root(*forest, node_id, root_state)
+                    selected = (node_id == root_id && root_state)
+                      ? select_root(*forest, node_id, *root_state)
                       : select_interior(*forest, node_id);
                     if (selected >= 0 && selected < edge_count) {
                         edge_index = static_cast<std::size_t>(node.edge_begin + selected);
@@ -2472,8 +2613,10 @@ MCTS_API std::int32_t mcts_forest_select_batch(
             leaf_parent_ids[slot] = leaf.parent;
             leaf_parent_edges[slot] = leaf.parent_edge;
             depths[slot] = forest->selections.back().path_count;
+            leaf_solved_values[slot] = leaf.solved_value;
+            any_solved |= leaf.solved_value != kUnsolved;
         }
-        return 0;
+        return any_solved ? 1 : 0;
     } catch (...) {
         return -3;
     }
@@ -2634,6 +2777,9 @@ MCTS_API std::int32_t mcts_forest_backup_batch(
                 static_cast<std::size_t>(selection.path_begin + offset)
             ];
             auto& node = forest->nodes[static_cast<std::size_t>(node_id)];
+            if (node.solved_value != kUnsolved) {
+                value = static_cast<double>(node.solved_value);
+            }
             node.completed_q_cache_valid = false;
             node.improved_policy_cache_valid = false;
             if (node.parent >= 0) {
@@ -2643,14 +2789,19 @@ MCTS_API std::int32_t mcts_forest_backup_batch(
                 auto& edge = forest->edges[
                     static_cast<std::size_t>(parent.edge_begin + node.parent_edge)
                 ];
-                edge.value_sum = static_cast<float>(
-                    static_cast<double>(edge.value_sum) + value
-                );
                 edge.visits += 1;
+                // A proof supersedes every earlier estimate of this node,
+                // including visits inherited from a previous root. Sums are
+                // in child POV. Only the value changes, never the visit count.
+                edge.value_sum = node.solved_value != kUnsolved
+                    ? static_cast<float>(value * edge.visits)
+                    : static_cast<float>(static_cast<double>(edge.value_sum) + value);
                 edge.virtual_loss = static_cast<std::int16_t>(edge.virtual_loss - 1);
             } else {
-                node.root_value_sum += value;
                 node.root_visits += 1;
+                node.root_value_sum = node.solved_value != kUnsolved
+                    ? value * node.root_visits
+                    : node.root_value_sum + value;
                 node.root_virtual_loss -= 1;
             }
             value = -value;
@@ -2662,6 +2813,117 @@ MCTS_API std::int32_t mcts_forest_backup_batch(
     forest->selections.clear();
     forest->selection_paths.clear();
     return 0;
+}
+
+MCTS_API std::int32_t mcts_forest_mark_terminal_batch(
+    void* context,
+    const std::int32_t* selection_ids,
+    const std::int8_t* exact_values,
+    const std::int32_t count
+) noexcept {
+    auto* forest = static_cast<NativeForest*>(context);
+    if (
+        forest == nullptr || count < 0 ||
+        (count > 0 && (selection_ids == nullptr || exact_values == nullptr))
+    ) {
+        return -1;
+    }
+    // Validate the complete batch first so invalid IDs or contradictory exact
+    // results never leave a partially updated proof graph.
+    for (std::int32_t slot = 0; slot < count; ++slot) {
+        const auto value = exact_values[slot];
+        const auto selection_id = selection_ids[slot];
+        if (value < -1 || value > 1 || selection_id < 0 ||
+            static_cast<std::size_t>(selection_id) >= forest->selections.size()) {
+            return -2;
+        }
+        const auto& selection = forest->selections[static_cast<std::size_t>(selection_id)];
+        if (!selection.active || selection.path_begin < 0 || selection.path_count <= 0 ||
+            static_cast<std::size_t>(selection.path_begin + selection.path_count) >
+                forest->selection_paths.size()) {
+            return -3;
+        }
+        for (std::int32_t offset = 0; offset < selection.path_count; ++offset) {
+            const auto path_node = forest->selection_paths[
+                static_cast<std::size_t>(selection.path_begin + offset)
+            ];
+            if (!valid_node(*forest, path_node) ||
+                !valid_parent_link(*forest, forest->nodes[static_cast<std::size_t>(path_node)])) {
+                return -4;
+            }
+        }
+        const auto leaf_id = forest->selection_paths[
+            static_cast<std::size_t>(selection.path_begin + selection.path_count - 1)
+        ];
+        const auto current = forest->nodes[static_cast<std::size_t>(leaf_id)].solved_value;
+        if (current != kUnsolved && current != value) {
+            return -5;
+        }
+        for (std::int32_t previous = 0; previous < slot; ++previous) {
+            const auto& previous_selection = forest->selections[
+                static_cast<std::size_t>(selection_ids[previous])
+            ];
+            const auto previous_leaf = forest->selection_paths[
+                static_cast<std::size_t>(previous_selection.path_begin +
+                                         previous_selection.path_count - 1)
+            ];
+            if (previous_leaf == leaf_id && exact_values[previous] != value) {
+                return -5;
+            }
+        }
+    }
+
+    for (std::int32_t slot = 0; slot < count; ++slot) {
+        const auto& selection = forest->selections[static_cast<std::size_t>(selection_ids[slot])];
+        const auto leaf_offset = static_cast<std::size_t>(
+            selection.path_begin + selection.path_count - 1
+        );
+        const auto leaf_id = forest->selection_paths[leaf_offset];
+        auto& leaf = forest->nodes[static_cast<std::size_t>(leaf_id)];
+        leaf.solved_value = exact_values[slot];
+        leaf.raw_value = static_cast<double>(exact_values[slot]);
+        leaf.completed_q_cache_valid = false;
+        leaf.improved_policy_cache_valid = false;
+
+        for (std::int32_t offset = selection.path_count - 2; offset >= 0; --offset) {
+            const auto node_id = forest->selection_paths[
+                static_cast<std::size_t>(selection.path_begin + offset)
+            ];
+            auto& node = forest->nodes[static_cast<std::size_t>(node_id)];
+            node.has_solved_child = true;
+            node.completed_q_cache_valid = false;
+            node.improved_policy_cache_valid = false;
+            // Only a new proof can change the next ancestor's legal outcomes.
+            // The normal backup still updates every edge on the path.
+            if (node.solved_value != kUnsolved) break;
+            node.solved_value = derive_node_proof(*forest, node);
+            if (node.solved_value == kUnsolved) break;
+        }
+    }
+    return 0;
+}
+
+MCTS_API std::int32_t mcts_forest_export_action_proofs(
+    void* context,
+    const std::int32_t node_id,
+    std::int8_t* action_values,
+    const std::int32_t edge_capacity
+) noexcept {
+    auto* forest = static_cast<NativeForest*>(context);
+    if (forest == nullptr || !valid_node(*forest, node_id)) {
+        return -1;
+    }
+    const auto& node = forest->nodes[static_cast<std::size_t>(node_id)];
+    if (!valid_edge_span(*forest, node) || edge_capacity < node.edge_count ||
+        (node.edge_count > 0 && action_values == nullptr)) {
+        return -2;
+    }
+    if (!node.has_solved_child) return 0;
+    const auto* edges = node_edges(*forest, node);
+    for (std::int32_t index = 0; index < node.edge_count; ++index) {
+        action_values[index] = action_proof(*forest, edges[index]);
+    }
+    return node.edge_count;
 }
 
 MCTS_API std::int32_t mcts_forest_export_node(
@@ -2795,7 +3057,6 @@ MCTS_API std::int32_t mcts_forest_compact(
         std::vector<std::int32_t> pending;
         std::vector<NativeNode> compact_nodes;
         std::vector<NativeEdge> compact_edges;
-        std::vector<RootSelectionState> compact_root_states;
         std::vector<std::int32_t> compact_parents;
         std::vector<std::int32_t> compact_parent_edges;
 
@@ -2809,7 +3070,6 @@ MCTS_API std::int32_t mcts_forest_compact(
             }
             mapped = static_cast<std::int32_t>(compact_nodes.size());
             compact_nodes.emplace_back();
-            compact_root_states.emplace_back();
             compact_parents.push_back(-1);
             compact_parent_edges.push_back(-1);
             pending.push_back(old_id);
@@ -2892,7 +3152,7 @@ MCTS_API std::int32_t mcts_forest_compact(
 
         forest->nodes.swap(compact_nodes);
         forest->edges.swap(compact_edges);
-        forest->root_states.swap(compact_root_states);
+        forest->root_states.clear();
         forest->selections.clear();
         forest->selection_paths.clear();
         return static_cast<std::int32_t>(forest->nodes.size());
@@ -2928,7 +3188,8 @@ MCTS_API std::int32_t mcts_hash_positions(
             second
         );
 
-        const auto legal_count = std::max<std::int32_t>(0, legal_counts[index]);
+        const auto legal_count = static_cast<std::int32_t>(legal_counts[index]);
+        if (legal_count < 0 || legal_count > legal_stride) return -2;
         const auto* legal_row = legal_indices + static_cast<std::int64_t>(index) * legal_stride;
         hash_bytes(
             reinterpret_cast<const std::uint8_t*>(&legal_count),
@@ -2958,7 +3219,8 @@ MCTS_API std::int32_t mcts_completed_q(
     const double q_range_floor,
     const double q_confidence_visits,
     double* output,
-    const double* evidence
+    const double* evidence,
+    const std::int32_t normalize
 ) noexcept {
     if (!valid_size(size) || visit_counts == nullptr || value_sums == nullptr ||
         priors == nullptr || output == nullptr) {
@@ -2968,7 +3230,7 @@ MCTS_API std::int32_t mcts_completed_q(
         size, raw_value, use_mixed_value != 0, q_range_floor, q_confidence_visits, output,
         [visit_counts](int i) { return visit_counts[i]; },
         [value_sums](int i) { return value_sums[i]; },
-        [priors](int i) { return priors[i]; }, evidence
+        [priors](int i) { return priors[i]; }, evidence, normalize != 0
     );
     return 0;
 }

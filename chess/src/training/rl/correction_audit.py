@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
 
 import torch
 
@@ -36,16 +35,13 @@ class CorrectionAuditSnapshot:
     bn_value_brier: torch.Tensor | None = None
     bn_value_mae: torch.Tensor | None = None
     bn_root_q_error: torch.Tensor | None = None
+    wdl_calibration: dict | None = None
+    valid_policy_rows: torch.Tensor | None = None
+    target_rank: torch.Tensor | None = None
 
     @property
     def rows(self) -> int:
         return int(self.top1.numel())
-
-
-def freeze_replay_batch(batch: Iterable[torch.Tensor]) -> tuple[torch.Tensor, ...]:
-    """Detach a replay batch from reusable replay scratch buffers."""
-
-    return tuple(tensor.detach().cpu().clone() for tensor in batch)
 
 
 def _training_aux_owner(model):
@@ -63,18 +59,19 @@ def _training_aux_owner(model):
 
 
 def _model_outputs(
-    model, boards: torch.Tensor
+    model, boards: torch.Tensor, *, use_batch_stats_for_bn: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     owner = _training_aux_owner(model)
-    if bool(getattr(owner, "supports_training_aux", False)):
+    if bool(getattr(owner, "supports_training_aux", False)) and not bool(
+        getattr(owner, "_is_fvi_inference_copy", False)
+    ):
         outputs = model(
             boards,
             apply_log_softmax=False,
-            return_moves_left=True,
-            return_search_aux=True,
             return_training_aux=True,
             dropout_profile="rl",
             include_soft_policy=False,
+            diagnostic_bn_batch_stats=use_batch_stats_for_bn,
         )
         main_policy, main_value, _, _ = outputs["main"]
         bn_outputs = outputs.get("bn")
@@ -85,13 +82,48 @@ def _model_outputs(
     output = model(
         boards,
         apply_log_softmax=False,
-        return_moves_left=True,
-        return_search_aux=True,
     )
     if isinstance(output, (tuple, list)):
         value = output[1] if len(output) > 1 else None
         return output[0], value, None, None
     return output, None, None, None
+
+
+def _wdl_calibration(probabilities, outcomes, phases):
+    """Unweighted classwise ECE over ten equal-width bins on completed games."""
+    report = {}
+    finite = torch.isfinite(probabilities).all(dim=1)
+    for phase, name in ((None, "all"), (0, "opening"), (1, "middlegame"), (2, "endgame")):
+        selected = outcomes >= 0
+        if phase is not None:
+            selected &= phases == phase
+        mask = selected & finite
+        rows = int(mask.sum())
+        group = {"rows": rows, "invalid_predictions": int((selected & ~finite).sum())}
+        report[name] = group
+        if not rows:
+            continue
+        for i, label in enumerate(("win", "draw", "loss")):
+            p = probabilities[mask, i]
+            actual = (outcomes[mask] == i).float()
+            bins = (p * 10).long().clamp(0, 9)
+            errors = torch.bincount(bins, weights=p - actual, minlength=10)
+            group[label] = {
+                "predicted": float(p.mean()),
+                "observed": float(actual.mean()),
+                "ece": float(errors.abs().sum() / rows),
+            }
+        # A lower Brier score may hide a systematic side-to-move advantage.
+        score = probabilities[mask, 0] - probabilities[mask, 2]
+        result = 1.0 - outcomes[mask].float()
+        group["score_bias"] = float((score - result).mean())
+        decisive = result != 0
+        group["decisive_rows"] = int(decisive.sum())
+        if group["decisive_rows"]:
+            group["decisive_sign_accuracy"] = float(
+                (score[decisive].sign() == result[decisive]).float().mean()
+            )
+    return report
 
 
 def evaluate_correction_cohort(
@@ -105,6 +137,7 @@ def evaluate_correction_cohort(
     batch_size: int = CORRECTION_AUDIT_BATCH_SIZE,
     value_phase_opening_max: int = 12,
     value_phase_endgame_min: int = 40,
+    collect_wdl_calibration: bool = False,
 ) -> CorrectionAuditSnapshot:
     """Evaluate exactly the stored MCTS target moves without augmentation."""
 
@@ -124,6 +157,15 @@ def evaluate_correction_cohort(
     search_q_deltas = replay_batch.search_q_deltas
     search_visits = replay_batch.search_visits
     row_count = int(boards.shape[0])
+    # Value-only replay may have no sparse actions at all. Give argmax a
+    # masked slot so that calibration can still see the valid outcomes.
+    if policy_indices.size(1) == 0:
+        policy_indices = policy_indices.new_full((row_count, 1), -1)
+        policy_values = policy_values.new_zeros((row_count, 1))
+        policy_mask = policy_mask.new_zeros((row_count, 1))
+    if legal_indices.size(1) == 0:
+        legal_indices = legal_indices.new_full((row_count, 1), -1)
+        legal_mask = legal_mask.new_zeros((row_count, 1))
     if row_count <= 0:
         empty_bool = torch.empty(0, dtype=torch.bool)
         empty_float = torch.empty(0, dtype=torch.float32)
@@ -143,52 +185,11 @@ def evaluate_correction_cohort(
     # root-level flag cannot restore that mixed state.
     module_modes = tuple((module, bool(module.training)) for module in model.modules())
     model.eval()
-    owner = _training_aux_owner(model)
-    has_training_aux = bool(getattr(owner, "supports_training_aux", False))
-    old_dropout_profiles = getattr(owner, "dropout_profiles", None)
-    trunk_bn = getattr(owner, "training_trunk_bn", None)
-    old_bn_tracking = getattr(trunk_bn, "track_running_stats", None)
 
-    top1_parts = []
-    probability_parts = []
-    target_kl_parts = []
-    value_wdl_ce_parts = []
-    value_brier_parts = []
-    value_mae_parts = []
-    root_q_error_parts = []
-    phase_parts = []
-    search_q_delta_parts = []
-    target_entropy_parts = []
-    bn_top1_parts = []
-    bn_probability_parts = []
-    bn_target_kl_parts = []
-    bn_target_entropy_parts = []
-    bn_value_wdl_ce_parts = []
-    bn_value_brier_parts = []
-    bn_value_mae_parts = []
-    bn_root_q_error_parts = []
+    chunks = []
+    field_names = None
+    calibration_parts = []
     try:
-        if has_training_aux:
-            # V10 exposes the One-BN head only through its training auxiliary
-            # forward. Disable DropPath and head dropout. When the learner uses
-            # batch statistics, measure BN on the same frozen chunks before
-            # and after without updating the running calibration.
-            model.train(True)
-            for module in model.modules():
-                if module is not model:
-                    module.training = False
-            owner.training = True
-            if old_bn_tracking is not None and use_batch_stats_for_bn:
-                trunk_bn.training = True
-                trunk_bn.track_running_stats = False
-            if isinstance(old_dropout_profiles, dict):
-                owner.dropout_profiles = {
-                    key: {
-                        name: 0.0
-                        for name in value
-                    } if isinstance(value, dict) else value
-                    for key, value in old_dropout_profiles.items()
-                }
         with torch.inference_mode():
             for start in range(0, row_count, chunk_size):
                 end = min(row_count, start + chunk_size)
@@ -228,7 +229,7 @@ def evaluate_correction_cohort(
                     dtype=amp_dtype,
                 ):
                     policy_logits, value_logits, bn_policy_logits, bn_value_logits = _model_outputs(
-                        model, board_chunk
+                        model, board_chunk, use_batch_stats_for_bn=use_batch_stats_for_bn,
                     )
                     policy_logits = policy_logits.float()
                     if value_logits is not None:
@@ -243,6 +244,8 @@ def evaluate_correction_cohort(
                     policy_mask_chunk
                     & (policy_index_chunk >= 0)
                     & (policy_index_chunk < policy_size)
+                    & torch.isfinite(policy_value_chunk)
+                    & (policy_value_chunk >= 0.0)
                 )
                 valid_legal = (
                     legal_mask_chunk
@@ -297,7 +300,11 @@ def evaluate_correction_cohort(
                     legal_targets * (safe_target_logs - legal_log_probs)
                 ).sum(dim=1)
                 target_entropy = -(legal_targets * safe_target_logs).sum(dim=1)
-                valid_value_target = torch.isfinite(value_target_chunk)
+                valid_value_target = (
+                    torch.isfinite(value_target_chunk)
+                    & torch.isfinite(value_weights) & (value_weights > 0)
+                )
+                value_probs = None
                 if (
                     value_logits is not None
                     and value_logits.ndim == 2
@@ -367,14 +374,13 @@ def evaluate_correction_cohort(
                     bn_target_kl = (
                         legal_targets * (safe_target_logs - bn_legal_log_probs)
                     ).sum(dim=1)
-                    bn_target_entropy = target_entropy
                     bn_predicted_slots = bn_legal_logits.argmax(dim=1, keepdim=True)
                     bn_predicted_moves = torch.gather(
                         safe_legal_indices, 1, bn_predicted_slots
                     ).squeeze(1)
                     bn_target_probability = None
                 else:
-                    bn_target_kl = bn_target_entropy = bn_predicted_moves = bn_target_probability = None
+                    bn_target_kl = bn_predicted_moves = bn_target_probability = None
                 if bn_value_logits is not None and bn_value_logits.ndim == 2 and int(bn_value_logits.shape[1]) == 3:
                     bn_value_log_probs = torch.log_softmax(bn_value_logits, dim=1)
                     bn_value_probs = torch.softmax(bn_value_logits, dim=1)
@@ -429,6 +435,12 @@ def evaluate_correction_cohort(
                         & (fullmoves > float(value_phase_opening_max))
                         & (fullmoves < float(value_phase_endgame_min))
                     ] = 1
+                if collect_wdl_calibration and value_probs is not None:
+                    # Include value-only rows even if the policy target is masked.
+                    labels = torch.where(valid_value_target, target_class, -1)
+                    calibration_parts.append(torch.cat((
+                        value_probs, labels[:, None].float(), phase[:, None].float(),
+                    ), dim=1))
                 target_legal_matches = (
                     valid_legal & (safe_legal_indices == target_moves.unsqueeze(1))
                 )
@@ -440,9 +452,6 @@ def evaluate_correction_cohort(
                     & torch.isfinite(legal_targets).all(dim=1)
                     & (legal_targets.sum(dim=1) > 0.0)
                 )
-                if not bool(valid_rows.any()):
-                    continue
-
                 predicted_slots = legal_logits.argmax(dim=1, keepdim=True)
                 predicted_moves = torch.gather(
                     safe_legal_indices,
@@ -459,65 +468,73 @@ def evaluate_correction_cohort(
                 target_probabilities = torch.exp(
                     torch.gather(legal_log_probs, 1, target_legal_slots).squeeze(1)
                 )
-                top1_parts.append((predicted_moves == target_moves)[valid_rows].cpu())
-                probability_parts.append(target_probabilities[valid_rows].cpu())
-                target_kl_parts.append(target_kl[valid_rows].cpu())
-                value_wdl_ce_parts.append(value_wdl_ce[valid_rows].cpu())
-                value_brier_parts.append(value_brier[valid_rows].cpu())
-                value_mae_parts.append(value_mae[valid_rows].cpu())
-                root_q_error_parts.append(root_q_error[valid_rows].cpu())
-                phase_parts.append(phase[valid_rows].cpu())
-                search_q_delta_parts.append(search_q_delta_chunk[valid_rows].cpu())
-                target_entropy_parts.append(target_entropy[valid_rows].cpu())
+                target_logits = torch.gather(legal_logits, 1, target_legal_slots).squeeze(1)
+                legal_slots = torch.arange(
+                    legal_logits.shape[1], device=device
+                ).unsqueeze(0)
+                # Match argmax's deterministic first-slot tie break. Store one
+                # scalar rank per row; the full policy tensor is discarded.
+                target_rank = 1 + (
+                    valid_legal
+                    & ((legal_logits > target_logits[:, None])
+                       | ((legal_logits == target_logits[:, None])
+                          & (legal_slots < target_legal_slots)))
+                ).sum(dim=1)
+                # Pack once per chunk. Boolean indexing on CUDA separately
+                # for each metric otherwise synchronizes the device repeatedly.
+                fields = dict(
+                    valid_policy_rows=valid_rows,
+                    top1=predicted_moves == target_moves,
+                    target_probability=target_probabilities,
+                    target_kl=target_kl,
+                    target_rank=target_rank,
+                    value_wdl_ce=value_wdl_ce,
+                    value_brier=value_brier,
+                    value_mae=value_mae,
+                    root_q_error=root_q_error,
+                    phase=phase,
+                    search_q_delta=search_q_delta_chunk,
+                    target_entropy=target_entropy,
+                )
                 if bn_predicted_moves is not None:
-                    bn_top1_parts.append((bn_predicted_moves == target_moves)[valid_rows].cpu())
-                    bn_probability_parts.append(bn_target_probability[valid_rows].cpu())
-                    bn_target_kl_parts.append(bn_target_kl[valid_rows].cpu())
-                    bn_target_entropy_parts.append(bn_target_entropy[valid_rows].cpu())
+                    fields.update(
+                        bn_top1=bn_predicted_moves == target_moves,
+                        bn_target_probability=bn_target_probability,
+                        bn_target_kl=bn_target_kl,
+                    )
                 if bn_value_wdl_ce is not None:
-                    bn_value_wdl_ce_parts.append(bn_value_wdl_ce[valid_rows].cpu())
-                    bn_value_brier_parts.append(bn_value_brier[valid_rows].cpu())
-                    bn_value_mae_parts.append(bn_value_mae[valid_rows].cpu())
-                    bn_root_q_error_parts.append(bn_root_q_error[valid_rows].cpu())
+                    fields.update(
+                        bn_value_wdl_ce=bn_value_wdl_ce,
+                        bn_value_brier=bn_value_brier,
+                        bn_value_mae=bn_value_mae,
+                        bn_root_q_error=bn_root_q_error,
+                    )
+                if field_names is None:
+                    field_names = tuple(fields)
+                elif tuple(fields) != field_names:
+                    raise RuntimeError("Audit heads changed across chunks of one replay batch.")
+                chunks.append(torch.stack(tuple(fields.values()), dim=1))
     finally:
         # Restore the root through its public mode transition so architectures
         # with eval-time reparameterization can restore their training graph.
         model.train(module_modes[0][1])
         for module, was_training in module_modes[1:]:
             module.training = was_training
-        if has_training_aux and old_dropout_profiles is not None:
-            owner.dropout_profiles = old_dropout_profiles
-        if old_bn_tracking is not None:
-            trunk_bn.track_running_stats = old_bn_tracking
 
-    if not top1_parts:
-        empty_bool = torch.empty(0, dtype=torch.bool)
-        empty_float = torch.empty(0, dtype=torch.float32)
-        return CorrectionAuditSnapshot(
-            empty_bool, empty_float, empty_float, empty_float, empty_float,
-            empty_float, empty_float,
-            torch.empty(0, dtype=torch.int8),
-        )
-    return CorrectionAuditSnapshot(
-        torch.cat(top1_parts),
-        torch.cat(probability_parts),
-        torch.cat(target_kl_parts),
-        torch.cat(value_wdl_ce_parts),
-        torch.cat(value_brier_parts),
-        torch.cat(value_mae_parts),
-        torch.cat(root_q_error_parts),
-        torch.cat(phase_parts),
-        torch.cat(search_q_delta_parts),
-        torch.cat(target_entropy_parts),
-        torch.cat(bn_top1_parts) if bn_top1_parts else None,
-        torch.cat(bn_probability_parts) if bn_probability_parts else None,
-        torch.cat(bn_target_kl_parts) if bn_target_kl_parts else None,
-        torch.cat(bn_target_entropy_parts) if bn_target_entropy_parts else None,
-        torch.cat(bn_value_wdl_ce_parts) if bn_value_wdl_ce_parts else None,
-        torch.cat(bn_value_brier_parts) if bn_value_brier_parts else None,
-        torch.cat(bn_value_mae_parts) if bn_value_mae_parts else None,
-        torch.cat(bn_root_q_error_parts) if bn_root_q_error_parts else None,
-    )
+    calibration = None
+    if calibration_parts:
+        data = torch.cat(calibration_parts).cpu()
+        calibration = _wdl_calibration(data[:, :3], data[:, 3], data[:, 4])
+    packed = torch.cat(chunks).cpu()
+    valid = packed[:, 0].bool()
+    columns = dict(zip(field_names, packed[valid].unbind(1), strict=True))
+    columns['valid_policy_rows'] = valid
+    columns['phase'] = columns['phase'].to(torch.int8)
+    columns['top1'] = columns['top1'].bool()
+    if 'bn_top1' in columns:
+        columns['bn_top1'] = columns['bn_top1'].bool()
+        columns['bn_target_entropy'] = columns['target_entropy']
+    return CorrectionAuditSnapshot(**columns, wdl_calibration=calibration)
 
 
 def _finite_mean(tensor: torch.Tensor | None) -> float:
@@ -525,6 +542,163 @@ def _finite_mean(tensor: torch.Tensor | None) -> float:
         return float("nan")
     finite = tensor[torch.isfinite(tensor)]
     return float(finite.float().mean().item()) if finite.numel() else float("nan")
+
+
+def _paired_means(before, after):
+    """Missing predictions must not change the cohort between measurements."""
+    if before is None or after is None:
+        return float("nan"), float("nan")
+    valid = torch.isfinite(before) & torch.isfinite(after)
+    if not valid.any():
+        return float("nan"), float("nan")
+    return before[valid].float().mean().item(), after[valid].float().mean().item()
+
+
+def _same_policy_rows(before, after):
+    if before is None or after is None or not before.rows or before.rows != after.rows:
+        return False
+    left, right = before.valid_policy_rows, after.valid_policy_rows
+    if left is None or right is None:
+        return left is right
+    return torch.equal(left, right)
+
+
+def _audit_vector(snapshot, values, dtype):
+    """Align a vector from the original replay batch after skipping invalid rows."""
+    data = torch.as_tensor(values, dtype=dtype).reshape(-1)
+    if snapshot.valid_policy_rows is not None:
+        if data.numel() != snapshot.valid_policy_rows.numel():
+            return None
+        data = data[snapshot.valid_policy_rows]
+    return data if data.numel() == snapshot.rows else None
+
+
+def holdout_brier_change(before, after, game_ids):
+    """Paired Brier reduction with a game-clustered standard error.
+
+    Keep the position-weighted estimate used in the CSV. All positions of
+    one game share its outcome, so aggregate residuals before squaring.
+    """
+    if not _same_policy_rows(before, after):
+        return None
+    games = _audit_vector(before, game_ids, torch.long)
+    if games is None:
+        return None
+    return _game_cluster_change(before.value_brier.double() - after.value_brier.double(), games)
+
+
+def _game_cluster_change(change, games):
+    """Positions from one game share the same trajectory and are correlated."""
+    valid = torch.isfinite(change)
+    change, games = change[valid], games[valid]
+    if not change.numel() or (games < 0).any():
+        return None
+    labels, index = torch.unique(games, return_inverse=True)
+    count = labels.numel()
+    if count < 2:
+        return None
+    gain = change.mean()
+    residuals = change.new_zeros(count).scatter_add_(0, index, change - gain)
+    variance = residuals.square().sum() * (count / (count - 1)) / change.numel() ** 2
+    return {
+        "positions": change.numel(), "games": count,
+        "reduction": float(gain), "game_cluster_se": float(variance.sqrt()),
+    }
+
+
+def _missed_correction_ranks(before, after, mask):
+    """Keep the original difficulty mix visible even when top-1 barely changes."""
+    initial, final = before.target_rank, after.target_rank
+    if initial is None or final is None:
+        return {}
+    missed = mask & ~before.top1 & torch.isfinite(initial) & torch.isfinite(final)
+    buckets = {}
+    for label, ranks in (("second", initial == 2), ("third_or_lower", initial >= 3)):
+        rows = missed & ranks
+        if rows.any():
+            buckets[label] = {
+                "rows": int(rows.sum()),
+                "acquired": int(after.top1[rows].sum()),
+                "improved": int((final[rows] < initial[rows]).sum()),
+                "worsened": int((final[rows] > initial[rows]).sum()),
+                "probability_gain": _finite_mean(
+                    after.target_probability[rows] - before.target_probability[rows]
+                ),
+            }
+    return buckets
+
+
+def holdout_policy_transfer(before, after, batch, correction_mask, *, game_ids=None):
+    """Count acquired and lost winners on the same held-out positions."""
+    if not _same_policy_rows(before, after) or batch is None or correction_mask is None:
+        return {}
+    replay = ReplayBatch.from_tuple(batch)
+    corrections = _audit_vector(before, correction_mask, torch.bool)
+    if corrections is None:
+        return {}
+    # Missing search evidence is not a measured agreement with the actor.
+    agreement = _audit_vector(before, (
+        ~replay.search_changed_top.reshape(-1).bool()
+        & torch.isfinite(replay.search_q_deltas.reshape(-1))
+        & (replay.policy_sample_weights.reshape(-1) > 0)
+    ), torch.bool)
+    if agreement is None:
+        return {}
+    valid = torch.isfinite(before.target_kl) & torch.isfinite(after.target_kl)
+    games = _audit_vector(before, game_ids, torch.long) if game_ids is not None else None
+    gained = ~before.top1 & after.top1
+    lost = before.top1 & ~after.top1
+    groups = {}
+    for key, mask in (
+        ('all', valid), ('corrections', valid & corrections),
+        ('prior_agreement', valid & agreement & ~corrections),
+    ):
+        if mask.any():
+            groups[key] = {
+                'rows': int(mask.sum()),
+                'correct_before': int(before.top1[mask].sum()),
+                'correct_after': int(after.top1[mask].sum()),
+                'gained': int(gained[mask].sum()),
+                'lost': int(lost[mask].sum()),
+                'kl_reduction': float((before.target_kl[mask] - after.target_kl[mask]).mean()),
+            }
+            if key == 'corrections':
+                groups[key]['by_initial_rank'] = _missed_correction_ranks(before, after, mask)
+            if key == 'all' and before.target_rank is not None and after.target_rank is not None:
+                rank_mask = mask & torch.isfinite(before.target_rank) & torch.isfinite(after.target_rank)
+                if rank_mask.any():
+                    rank_before = before.target_rank[rank_mask].double()
+                    rank_after = after.target_rank[rank_mask].double()
+                    groups[key].update(
+                        top3_before=float((rank_before <= 3).double().mean()),
+                        top3_after=float((rank_after <= 3).double().mean()),
+                        mrr_before=float(rank_before.reciprocal().mean()),
+                        mrr_after=float(rank_after.reciprocal().mean()),
+                    )
+            if games is not None:
+                if key == 'all':
+                    kl_stats = _game_cluster_change(
+                        before.target_kl[mask].double() - after.target_kl[mask].double(),
+                        games[mask],
+                    )
+                    if kl_stats is not None:
+                        groups[key].update(
+                            kl_reduction_games=kl_stats['games'],
+                            kl_reduction_game_cluster_se=kl_stats['game_cluster_se'],
+                        )
+                delta = after.top1[mask].double() - before.top1[mask].double()
+                stats = _game_cluster_change(delta, games[mask])
+                if stats is not None:
+                    # Monitoring only. Neither this overlap metric nor this
+                    # approximate error bar is a playing-strength test.
+                    se = stats["game_cluster_se"]
+                    groups[key].update(
+                        games=stats["games"], top1_game_cluster_se=se,
+                        regression_warning=bool(
+                            stats["games"] >= 20 and stats["reduction"] < -2.0 * se
+                        ),
+                    )
+    return groups
 
 
 def holdout_metrics(
@@ -570,38 +744,31 @@ def holdout_metrics(
     }
     for phase_name in ("opening", "middlegame", "endgame"):
         metrics[f"holdout_root_q_mae_{phase_name}_reduction"] = float("nan")
-    if before is None or after is None or before.rows != after.rows or after.rows <= 0:
+    if not _same_policy_rows(before, after):
         return metrics
 
     if noncorrection_mask is not None:
-        mask = torch.as_tensor(noncorrection_mask, dtype=torch.bool).reshape(-1)
-        if mask.numel() == after.rows:
+        mask = _audit_vector(before, noncorrection_mask, torch.bool)
+        if mask is not None:
             finite = mask & torch.isfinite(before.target_kl) & torch.isfinite(after.target_kl)
             metrics["holdout_noncorrection_rows"] = int(finite.sum())
             metrics["holdout_noncorrection_kl_reduction"] = _finite_mean(
                 before.target_kl[finite] - after.target_kl[finite]
             )
 
-    policy_before = _finite_mean(before.target_kl)
-    policy_after = _finite_mean(after.target_kl)
-    policy_bn_before = _finite_mean(before.bn_target_kl)
-    policy_bn_after = _finite_mean(after.bn_target_kl)
-    value_ce_before = _finite_mean(before.value_wdl_ce)
-    value_ce_after = _finite_mean(after.value_wdl_ce)
-    value_brier_before = _finite_mean(before.value_brier)
-    value_brier_after = _finite_mean(after.value_brier)
-    value_mae_before = _finite_mean(before.value_mae)
-    value_mae_after = _finite_mean(after.value_mae)
-    root_q_mae_before = _finite_mean(before.root_q_error.abs())
-    root_q_mae_after = _finite_mean(after.root_q_error.abs())
-    value_ce_bn_before = _finite_mean(before.bn_value_wdl_ce)
-    value_ce_bn_after = _finite_mean(after.bn_value_wdl_ce)
-    value_brier_bn_before = _finite_mean(before.bn_value_brier)
-    value_brier_bn_after = _finite_mean(after.bn_value_brier)
-    value_mae_bn_before = _finite_mean(before.bn_value_mae)
-    value_mae_bn_after = _finite_mean(after.bn_value_mae)
-    root_q_bn_before = _finite_mean(before.bn_root_q_error.abs() if before.bn_root_q_error is not None else None)
-    root_q_bn_after = _finite_mean(after.bn_root_q_error.abs() if after.bn_root_q_error is not None else None)
+    policy_before, policy_after = _paired_means(before.target_kl, after.target_kl)
+    policy_bn_before, policy_bn_after = _paired_means(before.bn_target_kl, after.bn_target_kl)
+    value_ce_before, value_ce_after = _paired_means(before.value_wdl_ce, after.value_wdl_ce)
+    value_brier_before, value_brier_after = _paired_means(before.value_brier, after.value_brier)
+    value_mae_before, value_mae_after = _paired_means(before.value_mae, after.value_mae)
+    root_q_mae_before, root_q_mae_after = _paired_means(before.root_q_error.abs(), after.root_q_error.abs())
+    value_ce_bn_before, value_ce_bn_after = _paired_means(before.bn_value_wdl_ce, after.bn_value_wdl_ce)
+    value_brier_bn_before, value_brier_bn_after = _paired_means(before.bn_value_brier, after.bn_value_brier)
+    value_mae_bn_before, value_mae_bn_after = _paired_means(before.bn_value_mae, after.bn_value_mae)
+    root_q_bn_before, root_q_bn_after = _paired_means(
+        before.bn_root_q_error.abs() if before.bn_root_q_error is not None else None,
+        after.bn_root_q_error.abs() if after.bn_root_q_error is not None else None,
+    )
     metrics.update({
         "holdout_rows": int(after.rows),
         "holdout_policy_kl_before": policy_before,
@@ -636,13 +803,84 @@ def holdout_metrics(
         "holdout_root_q_mae_bn_reduction": root_q_bn_before - root_q_bn_after,
     })
     for phase_id, phase_name in enumerate(("opening", "middlegame", "endgame")):
-        before_mask = before.phase.eq(phase_id) & torch.isfinite(before.root_q_error)
-        after_mask = after.phase.eq(phase_id) & torch.isfinite(after.root_q_error)
-        if bool(before_mask.any()) and bool(after_mask.any()):
-            before_mae = float(before.root_q_error[before_mask].abs().mean().item())
-            after_mae = float(after.root_q_error[after_mask].abs().mean().item())
+        paired_mask = (
+            before.phase.eq(phase_id)
+            & after.phase.eq(phase_id)
+            & torch.isfinite(before.root_q_error)
+            & torch.isfinite(after.root_q_error)
+        )
+        if bool(paired_mask.any()):
+            before_mae = float(before.root_q_error[paired_mask].abs().mean().item())
+            after_mae = float(after.root_q_error[paired_mask].abs().mean().item())
             metrics[f"holdout_root_q_mae_{phase_name}_reduction"] = before_mae - after_mae
     return metrics
+
+
+def trained_correction_metrics(before, after, applied):
+    """Measure fit on fresh sampled corrections that reached an optimizer step."""
+    metrics = {
+        "trained_correction_rows": 0,
+        "trained_correction_top1_before": float("nan"),
+        "trained_correction_top1_after": float("nan"),
+        "trained_correction_top1_gain": float("nan"),
+        "trained_correction_probability_gain": float("nan"),
+        "trained_correction_kl_reduction": float("nan"),
+    }
+    if not _same_policy_rows(before, after):
+        return metrics
+    mask = _audit_vector(before, applied, torch.bool)
+    if mask is None:
+        return metrics
+    mask = mask.clone()
+    for snapshot in (before, after):
+        mask &= torch.isfinite(snapshot.target_probability) & torch.isfinite(snapshot.target_kl)
+    if not mask.any():
+        return metrics
+    first = before.top1[mask].float().mean().item()
+    last = after.top1[mask].float().mean().item()
+    metrics.update({
+        "trained_correction_rows": int(mask.sum().item()),
+        "trained_correction_top1_before": first,
+        "trained_correction_top1_after": last,
+        "trained_correction_top1_gain": last - first,
+        "trained_correction_probability_gain": (
+            after.target_probability[mask] - before.target_probability[mask]
+        ).mean().item(),
+        "trained_correction_kl_reduction": (
+            before.target_kl[mask] - after.target_kl[mask]
+        ).mean().item(),
+    })
+    return metrics
+
+
+def correction_transfer_by_budget(before, after, counts, nominal, *, applied=None):
+    """Compare the same corrections before/after, grouped by effective root work."""
+    if not _same_policy_rows(before, after) or not nominal:
+        return {}
+    counts = torch.as_tensor(counts, dtype=torch.long).reshape(-1)
+    expected = before.valid_policy_rows.numel() if before.valid_policy_rows is not None else before.rows
+    if counts.numel() != expected:
+        return {}
+    eligible = torch.ones_like(counts, dtype=torch.bool)
+    if applied is not None:
+        applied = torch.as_tensor(applied, dtype=torch.bool).reshape(-1)
+        if applied.numel() != expected:
+            return {}
+        eligible &= applied
+    result = {}
+    for label, group in (
+        ("unknown", counts < 0),
+        ("below_nominal", (counts >= 0) & (counts < nominal)),
+        ("nominal_to_4_3", (counts >= nominal) & (3 * counts < 4 * nominal)),
+        ("at_least_4_3", 3 * counts >= 4 * nominal),
+    ):
+        metrics = trained_correction_metrics(before, after, eligible & group)
+        if metrics["trained_correction_rows"]:
+            result[label] = {
+                name.removeprefix("trained_correction_"): value
+                for name, value in metrics.items()
+            }
+    return result
 
 
 def correction_audit_metrics(
@@ -684,22 +922,21 @@ def correction_audit_metrics(
         "correction_audit_bn_target_kl_closed_fraction": float("nan"),
         "correction_audit_retention": float("nan"),
         "correction_audit_retention_rows": 0,
+        "correction_audit_retention_target_probability_delta": float("nan"),
+        "correction_audit_retention_target_kl_delta": float("nan"),
+        "correction_audit_retention_top1_gained": float("nan"),
+        "correction_audit_retention_top1_lost": float("nan"),
     }
-    if before is not None and after is not None and before.rows == after.rows and after.rows > 0:
+    if _same_policy_rows(before, after):
         top1_before = float(before.top1.float().mean().item())
         top1_after = float(after.top1.float().mean().item())
-        probability_before = float(before.target_probability.mean().item())
-        probability_after = float(after.target_probability.mean().item())
-        target_kl_before = float(before.target_kl.mean().item())
-        target_kl_after = float(after.target_kl.mean().item())
+        probability_before, probability_after = _paired_means(before.target_probability, after.target_probability)
+        target_kl_before, target_kl_after = _paired_means(before.target_kl, after.target_kl)
         target_kl_reduction = target_kl_before - target_kl_after
 
-        bn_top1_before = _finite_mean(before.bn_top1)
-        bn_top1_after = _finite_mean(after.bn_top1)
-        bn_probability_before = _finite_mean(before.bn_target_probability)
-        bn_probability_after = _finite_mean(after.bn_target_probability)
-        bn_target_kl_before = _finite_mean(before.bn_target_kl)
-        bn_target_kl_after = _finite_mean(after.bn_target_kl)
+        bn_top1_before, bn_top1_after = _paired_means(before.bn_top1, after.bn_top1)
+        bn_probability_before, bn_probability_after = _paired_means(before.bn_target_probability, after.bn_target_probability)
+        bn_target_kl_before, bn_target_kl_after = _paired_means(before.bn_target_kl, after.bn_target_kl)
         bn_target_kl_reduction = bn_target_kl_before - bn_target_kl_after
 
         metrics.update({
@@ -734,17 +971,23 @@ def correction_audit_metrics(
             ),
         })
 
-    if (
-        previous_after is not None
-        and previous_now is not None
-        and previous_after.rows == previous_now.rows
-        and previous_now.rows > 0
-    ):
+    if _same_policy_rows(previous_after, previous_now):
         resolved = previous_after.top1.bool()
+        current = previous_now.top1.bool()
         resolved_count = int(resolved.sum().item())
         metrics["correction_audit_retention_rows"] = resolved_count
+        # Count transitions on all paired rows. Measure confidence drift only
+        # on previously correct moves, including those that have since flipped.
+        metrics["correction_audit_retention_top1_gained"] = int((~resolved & current).sum().item())
+        metrics["correction_audit_retention_top1_lost"] = int((resolved & ~current).sum().item())
         if resolved_count > 0:
             metrics["correction_audit_retention"] = float(
-                previous_now.top1[resolved].float().mean().item()
+                current[resolved].float().mean().item()
+            )
+            metrics["correction_audit_retention_target_probability_delta"] = _finite_mean(
+                (previous_now.target_probability - previous_after.target_probability)[resolved]
+            )
+            metrics["correction_audit_retention_target_kl_delta"] = _finite_mean(
+                (previous_now.target_kl - previous_after.target_kl)[resolved]
             )
     return metrics

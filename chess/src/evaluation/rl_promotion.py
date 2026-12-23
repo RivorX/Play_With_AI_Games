@@ -481,15 +481,37 @@ def promotion_confirmation_decision(
     return result
 
 
+def _promotion_stake(*, seen, excess, squared_errors, population, horizon, target_z):
+    """Approximate the slope of log P(reaching a target excess at the cap).
+
+    The normal tail only sizes the next bet from *previous* opening pairs.
+    It is not a p-value. Validity comes from the conditional null and capped
+    linear factor below, even when this variance approximation is inaccurate.
+    """
+    # Twelve pseudo-observations stabilize the first look at a paired SD of 0.30.
+    variance = (12 * 0.09 + squared_errors) / (12 + seen)
+    remaining_fraction = (population - horizon) / (population - seen)
+    scale = math.sqrt(variance * (horizon - seen) * remaining_fraction)
+    target = target_z * math.sqrt(variance * horizon * (1 - horizon / population))
+    z = (target - excess * remaining_fraction) / scale
+    # Inverse Mills ratio. Avoid 0/0 deep in the positive tail.
+    hazard = (
+        z + 1 / z if z > 8.0 else
+        math.sqrt(2 / math.pi) * math.exp(-0.5 * z * z) / math.erfc(z / math.sqrt(2))
+    )
+    return hazard * remaining_fraction / scale
+
+
 def _finite_population_linear_bet_log_evalue(
-    observations, *, null_mean, alternative_mean, population_size
+    observations, *, null_mean, alternative_mean, population_size,
+    promotion_horizon=None, alpha=0.05,
 ):
     """Return a finite-population e-process log value for one-sided superiority.
 
     At each draw the linear likelihood factor is ``1 + lambda * (x - m0)``,
     where ``m0`` is the conditional-mean upper bound implied by the finite
-    population null. The predictable stake targets the configured alternative
-    using a regularized estimate of squared residuals, and is capped so every
+    population null. The predictable stake targets the remaining promotion
+    budget or the configured rejection alternative, and is capped so every
     factor stays positive. For a finite population with mean at most ``null``
     the conditional expectation of each factor is at most one. A prefix whose
     sum already exceeds the entire null allowance is impossible under that null.
@@ -504,8 +526,16 @@ def _finite_population_linear_bet_log_evalue(
     if not math.isfinite(alternative_mean) or not null_mean < alternative_mean <= 1.0:
         raise ValueError("paired arena alternative mean must exceed its null mean")
 
-    prior_strength = 4.0
-    prior_variance = 0.25
+    # With a full census the conditional terminal variance is zero; keep
+    # the fixed alternative bet and exact finite-population boundaries.
+    if promotion_horizon is not None and (
+        not 1 <= promotion_horizon <= population_size or len(observations) > promotion_horizon
+    ):
+        raise ValueError("invalid paired promotion horizon")
+    use_horizon = promotion_horizon is not None and promotion_horizon < population_size
+    if use_horizon:
+        # Aim beyond the nominal normal quantile to leave room for overshoot.
+        target_z = -NormalDist().inv_cdf(max(1e-15, 0.60 * alpha))
     residual_square_sum = 0.0
     residual_count = 0
     log_value = 0.0
@@ -533,10 +563,15 @@ def _finite_population_linear_bet_log_evalue(
             log_value = 700.0
             break
 
-        variance_estimate = (
-            prior_strength * prior_variance + residual_square_sum
-        ) / (prior_strength + residual_count)
-        stake = (alternative_mean - null_mean) / variance_estimate
+        if use_horizon:
+            stake = _promotion_stake(
+                seen=residual_count, excess=prefix_sum - residual_count * null_mean,
+                squared_errors=residual_square_sum, population=population_size,
+                horizon=promotion_horizon, target_z=target_z,
+            )
+        else:
+            variance_estimate = (1.0 + residual_square_sum) / (4.0 + residual_count)
+            stake = (alternative_mean - null_mean) / variance_estimate
         if conditional_null_mean > 0.0:
             stake = min(stake, 0.9 / conditional_null_mean)
         else:
@@ -604,6 +639,8 @@ def paired_arena_decision(
         null_mean=null_score,
         alternative_mean=alternative_score,
         population_size=population_size,
+        promotion_horizon=max_openings,
+        alpha=alpha,
     )
     log_reject, reject_null_impossible, reject_last_stake = _finite_population_linear_bet_log_evalue(
         [1.0 - value for value in scores],
@@ -618,7 +655,7 @@ def paired_arena_decision(
         pentanomial[min(4, max(0, int(round(value * 4.0))))] += 1
     e_accept = math.exp(min(700.0, log_accept))
     e_reject = math.exp(min(700.0, log_reject))
-    accept_crossed = accept_null_impossible or e_accept >= 1.0 / alpha
+    accept_crossed = e_accept >= 1.0 / alpha and score is not None and score > null_score
     reject_crossed = reject_null_impossible or e_reject >= 1.0 / beta
     if accept_null_impossible and reject_null_impossible:
         status = "inconclusive"
@@ -650,7 +687,7 @@ def paired_arena_decision(
     return {
         "status": status,
         "reason": reason,
-        "test_method": "finite_population_predictable_linear_bets",
+        "test_method": "finite_population_horizon_bets_v2",
         "games": 2 * count,
         "unique_openings": count,
         "population_size": population_size,
@@ -683,6 +720,7 @@ def evaluate_paired_arena(
     evaluate_batch,
     population_size,
     batch_games=32,
+    batches_per_dispatch=1,
     max_games=256,
     min_games=None,
     game_index_offset=0,
@@ -692,16 +730,21 @@ def evaluate_paired_arena(
     alpha=0.05,
     beta=0.10,
 ):
-    """Evaluate paired batches and stop only at whole-batch boundaries.
+    """Evaluate the same ordered statistical looks even when dispatching ahead.
 
     ``evaluate_batch(offset_games, num_games)`` must return complete paired
-    WDL stats with exact per-game score indices. A callback error, partial batch
+    WDL stats with exact per-game score indices. When combining batches it
+    must identify unresolved games separately from draws. Extra games after
+    the first crossing count only toward compute cost. A callback error, partial batch
     or malformed evidence fails closed and leaves only previously validated
     full batches in the returned aggregate.
     """
     if not callable(evaluate_batch):
         raise TypeError("paired arena requires an evaluation batch callback")
     batch_games = int(batch_games)
+    batches_per_dispatch = int(batches_per_dispatch)
+    if batches_per_dispatch < 1:
+        raise ValueError("paired arena requires a positive dispatch size")
     max_games = int(max_games)
     game_index_offset = int(game_index_offset)
     if min_games is None:
@@ -727,6 +770,7 @@ def evaluate_paired_arena(
 
     valid_batches = []
     completed_games = 0
+    unresolved_indices = set()
 
     def _failed(error, *, batch=None, expected_games=0, offset=None):
         combined = combine_eval_stats(*valid_batches) if valid_batches else empty_eval_stats()
@@ -754,7 +798,10 @@ def evaluate_paired_arena(
         return combined, decision
 
     while completed_games < max_games:
-        requested_games = min(batch_games, max_games - completed_games)
+        requested_games = min(batch_games * batches_per_dispatch, max_games - completed_games)
+        # A final isolated pair has no estimable between-opening variance.
+        if max_games - completed_games - requested_games == 2:
+            requested_games += 2
         offset = game_index_offset + completed_games
         try:
             batch_stats = evaluate_batch(offset, requested_games)
@@ -798,6 +845,26 @@ def evaluate_paired_arena(
                 expected_games=requested_games,
                 offset=offset,
             )
+        if batches_per_dispatch > 1 or max_games % batch_games == 2:
+            try:
+                indices = tuple(batch_stats.get("unresolved_indices", ()))
+                if (
+                    len(indices) != len(set(indices))
+                    or len(indices) != int(batch_stats.get("unresolved", 0))
+                    or any(
+                        isinstance(i, bool) or not isinstance(i, int)
+                        or batch_stats["game_scores"].get(i) != 0.5
+                        for i in indices
+                    )
+                ):
+                    raise ValueError("unresolved indices disagree with game scores")
+            except (TypeError, ValueError, AttributeError) as error:
+                return _failed(
+                    f"invalid paired arena outcomes: {error}", batch=batch_stats,
+                    expected_games=requested_games, offset=offset,
+                )
+            unresolved_indices.update(indices)
+        previous_games = completed_games
         valid_batches.append(batch_stats)
         completed_games += requested_games
         try:
@@ -834,17 +901,35 @@ def evaluate_paired_arena(
             ) / 2.0
             for pair_index in range(completed_games // 2)
         ]
-        decision = paired_arena_decision(
-            pair_scores,
-            population_size=population_size,
-            max_openings=max_openings,
-            min_openings=min_openings,
-            null_score=null_score,
-            alternative_score=alternative_score,
-            alpha=alpha,
-            beta=beta,
-        )
-        if decision["status"] != "continue":
+        for start in range(previous_games, completed_games, batch_games):
+            look = min(start + batch_games, completed_games)
+            prefix = pair_scores[:look // 2]
+            decision = paired_arena_decision(
+                prefix, population_size=population_size, max_openings=max_openings,
+                min_openings=min_openings, null_score=null_score,
+                alternative_score=alternative_score, alpha=alpha, beta=beta,
+            )
+            if decision["status"] == "continue":
+                continue
+            decision.update(
+                dispatched_games=completed_games,
+                dispatches=len(valid_batches),
+                # Integer quarter-points preserve order for exact audit/replay.
+                pair_quarters=[round(x * 4) for x in prefix],
+            )
+            if look < completed_games:
+                end = game_index_offset + look
+                scores = {i: v for i, v in game_scores.items() if i < end}
+                wins = sum(v == 1 for v in scores.values())
+                losses = sum(v == 0 for v in scores.values())
+                unresolved = sum(i < end for i in unresolved_indices)
+                combined = combine_eval_stats({
+                    "num_games": look, "wins": wins, "losses": losses,
+                    "draws": look - wins - losses - unresolved, "unresolved": unresolved,
+                    "game_scores": scores, "paired_opening_count": combined["paired_opening_count"],
+                    # Runtime counters cover the whole physical dispatch.
+                    "profile": combined["profile"],
+                })
             return combined, decision
     return combined, decision
 

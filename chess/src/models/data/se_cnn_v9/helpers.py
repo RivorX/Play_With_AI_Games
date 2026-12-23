@@ -40,59 +40,7 @@ def compute_discounted_outcome(result, current_turn):
 # POV (POINT OF VIEW) BOARD REPRESENTATION
 # ==============================================================================
 
-_PIECE_TYPES_WITH_INDEX = (
-    (chess.PAWN, 0),
-    (chess.KNIGHT, 1),
-    (chess.BISHOP, 2),
-    (chess.ROOK, 3),
-    (chess.QUEEN, 4),
-    (chess.KING, 5),
-)
-
-
-def _canonical_piece_planes(board):
-    """Return white pieces followed by black pieces in board orientation."""
-    masks = np.asarray(
-        [
-            chess.piece_mask(board, piece_type, color)
-            for color in (chess.WHITE, chess.BLACK)
-            for piece_type, _piece_idx in _PIECE_TYPES_WITH_INDEX
-        ],
-        dtype='<u8',
-    )
-    return np.unpackbits(
-        masks.view(np.uint8),
-        bitorder='little',
-    ).reshape(12, 8, 8)
-
-
-def _fill_metadata_planes(tensor, board, pov_color, should_flip):
-    tensor[12:14].fill(0.0)
-
-    kingside = chess.has_kingside_castling_rights(board, pov_color)
-    queenside = chess.has_queenside_castling_rights(board, pov_color)
-    if kingside or queenside:
-        king_sq = chess.king_square(board, pov_color)
-        if king_sq is not None:
-            king_sq = chess.square_index(king_sq)
-            king_row, king_col = divmod(king_sq, 8)
-            if should_flip:
-                king_row, king_col = 7 - king_row, 7 - king_col
-            tensor[12, king_row, king_col] = 1.0
-            if kingside:
-                tensor[12, king_row, 0 if should_flip else 7] = 1.0
-            if queenside:
-                tensor[12, king_row, 7 if should_flip else 0] = 1.0
-
-    if board.en_passant_square is not None:
-        ep_square = chess.square_index(board.en_passant_square)
-        ep_row, ep_col = divmod(ep_square, 8)
-        if should_flip:
-            ep_row, ep_col = 7 - ep_row, 7 - ep_col
-        tensor[13, ep_row, ep_col] = 1.0
-
-    tensor[14].fill(min(board.halfmove_clock / 50.0, 1.0))
-    tensor[15].fill(min(board.fullmove_number / 100.0, 1.0))
+_PIECE_TYPES = (chess.PAWN, chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN, chess.KING)
 
 
 def board_to_tensor(board, flip_perspective=None, dtype=np.float32, out=None):
@@ -126,12 +74,8 @@ def board_to_tensor(board, flip_perspective=None, dtype=np.float32, out=None):
     Returns: 
         (16, 8, 8) tensor from current player's perspective (was 12, now 16)
     """
-    # Determine if we need to flip
-    if flip_perspective is None:
-        should_flip = (board.turn == chess.BLACK)
-    else:
-        should_flip = flip_perspective
-    canonical = _canonical_piece_planes(board)
+    should_flip = board.turn == chess.BLACK if flip_perspective is None else bool(flip_perspective)
+    pov_color = chess.BLACK if should_flip else chess.WHITE
     if out is None:
         tensor = np.empty((16, 8, 8), dtype=dtype)
     else:
@@ -140,28 +84,73 @@ def board_to_tensor(board, flip_perspective=None, dtype=np.float32, out=None):
             raise ValueError(
                 f"board_to_tensor out must have shape (16, 8, 8), got {tensor.shape}"
             )
-    if should_flip:
-        tensor[:6] = canonical[6:12, ::-1, ::-1]
-        tensor[6:12] = canonical[:6, ::-1, ::-1]
-        pov_color = chess.BLACK
+    if not tensor.flags.writeable:
+        raise ValueError("board_to_tensor out must be writable")
+    if tensor.flags.c_contiguous and tensor.flags.aligned and tensor.dtype in (np.float16, np.float32):
+        _encode_native_board_tensors(board, (pov_color,), tensor.reshape(1, 16, 8, 8))
     else:
-        tensor[:12] = canonical
-        pov_color = chess.WHITE
-    _fill_metadata_planes(tensor, board, pov_color, should_flip)
+        # Keep support for strided caller-owned views. Encoding stays native.
+        contiguous = np.empty((1, 16, 8, 8), dtype=np.float32)
+        _encode_native_board_tensors(board, (pov_color,), contiguous)
+        tensor[...] = contiguous[0]
     return tensor
 
 
 def board_to_tensor_pair(board, dtype=np.float32):
-    """Encode both POVs while reading and unpacking native bitboards once."""
-    canonical = _canonical_piece_planes(board)
-    white = np.empty((16, 8, 8), dtype=dtype)
-    black = np.empty((16, 8, 8), dtype=dtype)
-    white[:12] = canonical
-    black[:6] = canonical[6:12, ::-1, ::-1]
-    black[6:12] = canonical[:6, ::-1, ::-1]
-    _fill_metadata_planes(white, board, chess.WHITE, False)
-    _fill_metadata_planes(black, board, chess.BLACK, True)
+    """Encode white and black POV tensors with the required native encoder."""
+    pair = np.empty((2, 16, 8, 8), dtype=np.float16 if np.dtype(dtype) == np.float16 else np.float32)
+    _encode_native_board_tensors(board, (chess.WHITE, chess.BLACK), pair)
+    white, black = pair.astype(dtype, copy=False)
     return white, black
+
+
+def _encode_native_board_tensors(board, pov_colors, output):
+    """Prepare native encoder inputs and write one tensor per requested POV."""
+    from src.mcts.native import get_native_mcts
+
+    if output.dtype not in (np.dtype(np.float16), np.dtype(np.float32)):
+        raise ValueError(f"board tensor output must use float16 or float32, got {output.dtype}")
+    row_count = len(pov_colors)
+    piece_masks = np.empty((row_count, 12), dtype=np.uint64)
+    piece_masks[:] = [
+        chess.piece_mask(board, piece, color)
+        for color in (chess.WHITE, chess.BLACK) for piece in _PIECE_TYPES
+    ]
+    black_to_move = np.asarray([color == chess.BLACK for color in pov_colors], dtype=np.uint8)
+    castling_masks = np.zeros(row_count, dtype=np.uint64)
+    en_passant_masks = np.zeros(row_count, dtype=np.uint64)
+    for row_idx, pov_color in enumerate(pov_colors):
+        kingside = chess.has_kingside_castling_rights(board, pov_color)
+        queenside = chess.has_queenside_castling_rights(board, pov_color)
+        if kingside or queenside:
+            king_square = chess.king_square(board, pov_color)
+            if king_square is not None:
+                king_index = chess.square_index(king_square)
+                castling_mask = 1 << king_index
+                back_rank_base = (king_index >> 3) << 3
+                if kingside:
+                    castling_mask |= 1 << (back_rank_base + 7)
+                if queenside:
+                    castling_mask |= 1 << back_rank_base
+                castling_masks[row_idx] = castling_mask
+        if board.en_passant_square is not None:
+            en_passant_masks[row_idx] = 1 << chess.square_index(board.en_passant_square)
+
+    halfmove_values = np.full(
+        row_count, min(float(board.halfmove_clock) / 50.0, 1.0), dtype=np.float32
+    )
+    fullmove_values = np.full(
+        row_count, min(float(board.fullmove_number) / 100.0, 1.0), dtype=np.float32
+    )
+    get_native_mcts().encode_board_planes(
+        piece_masks,
+        black_to_move,
+        castling_masks,
+        en_passant_masks,
+        halfmove_values,
+        fullmove_values,
+        output,
+    )
 
 
 _COMPACT_PIECE_SPECS = (
@@ -447,9 +436,6 @@ _KNIGHT_DELTA_TO_INDEX = {delta: idx for idx, delta in enumerate(_KNIGHT_DELTAS)
 
 # Underpromotions: piece-major order, each with [capture-left, forward, capture-right]
 _UNDERPROMOTION_PIECES = (chess.KNIGHT, chess.BISHOP, chess.ROOK)
-_UNDERPROMOTION_PIECE_TO_INDEX = {
-    piece: idx for idx, piece in enumerate(_UNDERPROMOTION_PIECES)
-}
 _UNDERPROMOTION_DELTAS = (
     (1, -1),
     (1, 0),
@@ -464,10 +450,6 @@ _POLICY_INDEX_TO_AZ_INDEX = None
 _AZ_INDEX_TO_POLICY_INDEX = None
 
 
-def _to_pov_square(square, is_black_turn):
-    return square ^ 63 if is_black_turn else square
-
-
 def _from_pov_square(square, is_black_turn):
     return square ^ 63 if is_black_turn else square
 
@@ -480,29 +462,6 @@ def _coords_to_square(row, col):
     if row < 0 or row > 7 or col < 0 or col > 7:
         return None
     return row * 8 + col
-
-
-def _encode_queenlike_plane(dr, dc):
-    if dr == 0 and dc == 0:
-        return None
-
-    abs_dr = abs(dr)
-    abs_dc = abs(dc)
-    if not (dr == 0 or dc == 0 or abs_dr == abs_dc):
-        return None
-
-    distance = max(abs_dr, abs_dc)
-    if distance < 1 or distance > 7:
-        return None
-
-    step = (
-        0 if dr == 0 else (1 if dr > 0 else -1),
-        0 if dc == 0 else (1 if dc > 0 else -1),
-    )
-    direction_idx = _QUEENLIKE_DIRECTION_TO_INDEX.get(step)
-    if direction_idx is None:
-        return None
-    return direction_idx * 7 + (distance - 1)
 
 
 def _decode_queenlike_plane(plane):
@@ -574,63 +533,18 @@ def az_index_to_policy_index(index):
     return policy_index
 
 
+@lru_cache(maxsize=8192)
+def _native_policy_index(move_hash, black):
+    from src.mcts.native import get_native_mcts
+
+    return get_native_mcts().encode_move_hash(move_hash, black)
+
+
 def move_to_index(move, board):
-    """
-    Convert chess.Move to compact LC0-style policy index with POV rotation.
-    """
-    is_black_turn = (board.turn == chess.BLACK)
-    az_index = _move_to_az_index_cached(
-        chess.move_origin_index(move),
-        chess.move_destination_index(move),
-        move.promotion or 0,
-        is_black_turn,
-    )
-    return az_index_to_policy_index(az_index)
-
-
-@lru_cache(maxsize=65536)
-def _move_to_index_cached(from_square_raw, to_square_raw, promotion, is_black_turn):
-    az_index = _move_to_az_index_cached(from_square_raw, to_square_raw, promotion, is_black_turn)
-    return az_index_to_policy_index(az_index)
-
-
-@lru_cache(maxsize=65536)
-def _move_to_az_index_cached(from_square_raw, to_square_raw, promotion, is_black_turn):
-    from_square = _to_pov_square(from_square_raw, is_black_turn)
-    to_square = _to_pov_square(to_square_raw, is_black_turn)
-    promotion = promotion or None
-
-    from_row, from_col = _square_to_coords(from_square)
-    to_row, to_col = _square_to_coords(to_square)
-    dr = to_row - from_row
-    dc = to_col - from_col
-
-    # Underpromotions use dedicated planes.
-    if promotion in _UNDERPROMOTION_PIECE_TO_INDEX:
-        piece_idx = _UNDERPROMOTION_PIECE_TO_INDEX[promotion]
-        dir_idx = _UNDERPROMOTION_DELTA_TO_INDEX.get((dr, dc))
-        if dir_idx is None:
-            raise ValueError(
-                f"Unsupported underpromotion delta: {(dr, dc)} for move "
-                f"({from_square_raw}->{to_square_raw}, promotion={promotion})"
-            )
-        plane = 64 + piece_idx * 3 + dir_idx
-        return from_square * ACTION_PLANES + plane
-
-    # Queen-like moves (includes queen promotions by design).
-    plane = _encode_queenlike_plane(dr, dc)
-    if plane is not None:
-        return from_square * ACTION_PLANES + plane
-
-    # Knight moves.
-    knight_idx = _KNIGHT_DELTA_TO_INDEX.get((dr, dc))
-    if knight_idx is not None:
-        return from_square * ACTION_PLANES + (56 + knight_idx)
-
-    raise ValueError(
-        f"Unsupported move for AZ action encoding: "
-        f"({from_square_raw}->{to_square_raw}, promotion={promotion}) (delta={(dr, dc)})"
-    )
+    """Use the same bulletchess move encoding as batched MCTS, including promotions."""
+    if not isinstance(move, chess.Move):
+        raise TypeError("Native policy encoding requires a bulletchess Move")
+    return _native_policy_index(hash(move), board.turn == chess.BLACK)
 
 
 def index_to_move(index, is_black_turn=False, board=None):
